@@ -1,0 +1,13 @@
+[package]
+name = "chevron-dataflow"
+version = "0.1.0"
+edition = "2024"
+description = "Decides what may leave this computer, cleans it, and writes down that it left"
+
+[lib]
+name = "dataflow"
+
+[dependencies]
+chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"

@@ -1,0 +1,661 @@
+//! Work done by AI agents: what was asked, what they say, and the changes they propose.
+//!
+//! An agent never writes to a file. It proposes a new text, and only the user can accept it. Every proposal comes
+//! as a letter, see `outside`. Agents that work for a task in the window are run by `worker`: it takes requests from
+//! `outbox`, and what they say arrives through `App::hear`.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use dataflow::{Cleared, To};
+use eframe::egui::Context;
+use serde::{Deserialize, Serialize};
+use similar::{ChangeTag, TextDiff};
+
+use crate::a2a::Contact;
+use crate::app::{App, Event};
+use crate::checks::Report;
+use crate::connect::Client;
+use crate::memory::Source;
+use crate::document::Document;
+use crate::explorer::name_of;
+use crate::machine::{Expect, Fault, Machine};
+use crate::history::Decision;
+use crate::mail::Answer;
+use crate::memory::same_path;
+use crate::team::together;
+use crate::worker::{Order, Worker};
+
+/// More than this many agents without anything to do are not kept running.
+const RESTING: usize = 3;
+/// What was said before is sent again if a program had to be started anew, but no more than this.
+const EARLIER: usize = 24_000;
+
+/// An agent that can work inside the window.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum Agent {
+    Claude,
+    Copilot,
+}
+
+impl Agent {
+    pub const ALL: [Self; 2] = [Self::Claude, Self::Copilot];
+
+    pub fn name(self) -> &'static str {
+        self.client().name()
+    }
+
+    pub fn client(self) -> Client {
+        match self {
+            Self::Claude => Client::Claude,
+            Self::Copilot => Client::Copilot,
+        }
+    }
+
+    /// Where something goes that this agent gets.
+    pub fn place(self) -> To {
+        To::new(dataflow::Kind::Agent, self.name())
+    }
+}
+
+/// Who works on a task.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Who {
+    Inside(Agent),
+    /// Started elsewhere by the user. It proposes changes, but cannot be asked for them here.
+    Outside(String),
+    /// Runs somewhere else all the time, and gets tasks from here (see `errand`).
+    Elsewhere(Contact),
+}
+
+impl Who {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Inside(agent) => agent.name(),
+            Self::Outside(name) => name,
+            Self::Elsewhere(contact) => &contact.name,
+        }
+    }
+}
+
+/// How agents are started. Tests put something of their own here.
+pub type Start = Box<dyn Fn(&App, &Context, Agent, &str, &str) -> Result<Worker, String>>;
+
+#[derive(Default)]
+pub struct Agents {
+    /// Those that the user wants in the window, and that are on this computer.
+    pub connected: Vec<Agent>,
+    pub tasks: Vec<Task>,
+    /// The task on show. `None` while writing a new one.
+    pub current: Option<u64>,
+    /// Which agent gets the next new task.
+    pub chosen: usize,
+    pub draft: String,
+    /// Put the keyboard in the box for writing to an agent.
+    pub focus: bool,
+    pub outbox: Vec<Request>,
+    /// `None` keeps every question in the outbox.
+    pub start: Option<Start>,
+    /// The programs that work, one for each task.
+    workers: HashMap<u64, Worker>,
+    last_id: u64,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Request {
+    /// `context` is what Memory Alpha adds, exactly as the agent should get it. `earlier` is what was said before,
+    /// in case that the agent has to be started again.
+    Ask { task: u64, agent: Agent, text: Cleared<String>, context: Option<Cleared<String>>, earlier: Option<Cleared<String>>, looking: Option<Cleared<String>> },
+    Stop { task: u64 },
+}
+
+pub struct Task {
+    pub id: u64,
+    /// Where the work happens. Another folder may be open by the time it finishes.
+    machine: Machine,
+    pub root: String,
+    pub who: Who,
+    /// Letters from an agent in the window carry this. Nobody else knows it.
+    pub token: String,
+    /// The task on the board that it is about.
+    pub card: Option<String>,
+    pub title: String,
+    pub entries: Vec<Entry>,
+    pub changes: Vec<Change>,
+    pub working: bool,
+    /// It has a question, and goes on once the user has answered.
+    pub asks: bool,
+    /// How often the user stopped it. Work from before a stop does not count any more.
+    pub stops: usize,
+    /// The place on the page that the agent was told about last.
+    looking: Option<String>,
+    /// Whether the agent is known to have Chevron's tools.
+    equipped: bool,
+    /// What the checks say about its changes.
+    pub checks: Report,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Entry {
+    You(String),
+    Agent(String),
+    /// Something the agent did, such as reading a file.
+    Step(String),
+    /// What the agent got from Memory Alpha: passages, and how many other projects it knows by name.
+    Context { sources: Vec<Source>, projects: usize },
+    Problem(String),
+}
+
+/// What an agent in the window tells the editor. What it proposes comes as a letter.
+#[derive(Debug)]
+pub enum Message {
+    /// More of its answer. Pieces that follow each other are joined.
+    Say(String),
+    Step(String),
+    Done,
+    Failed(String),
+}
+
+pub struct Change {
+    machine: Machine,
+    /// The folder it must stay in: the task's, or the one with notes.
+    root: String,
+    pub path: String,
+    /// The path inside that folder.
+    pub name: String,
+    /// `None` for a new file.
+    pub before: Option<String>,
+    pub after: String,
+    pub lines: Vec<Line>,
+    pub added: usize,
+    pub removed: usize,
+    pub verdict: Verdict,
+    /// The letters that this comes from, and the reasons in them.
+    pub letters: Vec<String>,
+    pub why: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Verdict {
+    Waiting,
+    Saving,
+    Accepted,
+    Rejected,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Same,
+    Added,
+    Removed,
+    /// Unchanged lines left out here.
+    Gap,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Line {
+    pub kind: Kind,
+    /// Line number, counted from 1: in the old text for removed lines, otherwise in the new one.
+    pub number: usize,
+    pub text: String,
+}
+
+impl Task {
+    pub fn waiting(&self) -> usize {
+        self.changes.iter().filter(|c| c.verdict == Verdict::Waiting).count()
+    }
+}
+
+impl Agents {
+    pub fn begin(&mut self, who: Who, machine: Machine, root: String, title: String) -> u64 {
+        self.last_id += 1;
+        let token = crate::ssh::random_hex();
+        self.tasks.push(Task { id: self.last_id, machine, root, who, token, card: None, title, entries: Vec::new(), changes: Vec::new(), working: false, asks: false, stops: 0, looking: None, equipped: false, checks: Report::default() });
+        self.last_id
+    }
+
+    pub fn task(&mut self, id: u64) -> Option<&mut Task> {
+        self.tasks.iter_mut().find(|t| t.id == id)
+    }
+
+    pub fn working(&self) -> bool {
+        self.tasks.iter().any(|t| t.working)
+    }
+
+    /// Changes that need a decision, over all tasks.
+    pub fn waiting(&self) -> usize {
+        self.tasks.iter().map(Task::waiting).sum()
+    }
+}
+
+impl Change {
+    pub fn new(machine: Machine, root: String, path: String, name: String, before: Option<String>, after: String) -> Self {
+        let lines = compare(before.as_deref().unwrap_or_default(), &after);
+        let count = |kind| lines.iter().filter(|l| l.kind == kind).count();
+        Self { added: count(Kind::Added), removed: count(Kind::Removed), machine, root, path, name, before, after, lines, verdict: Verdict::Waiting, letters: Vec::new(), why: Vec::new() }
+    }
+}
+
+impl Change {
+    /// Whether it is no file of this project, but a note for Memory Alpha.
+    pub fn goes_elsewhere(&self, root: &str) -> bool {
+        self.machine.is_local() && !same_path(&self.root, root)
+    }
+}
+
+/// The changed lines, with a few unchanged ones around them.
+pub fn compare(before: &str, after: &str) -> Vec<Line> {
+    let diff = TextDiff::configure().timeout(Duration::from_millis(400)).diff_lines(before, after);
+    let mut out = Vec::new();
+    let mut expected = 0;
+    for group in diff.grouped_ops(3) {
+        for (i, change) in group.iter().flat_map(|op| diff.iter_changes(op)).enumerate() {
+            if i == 0 && change.old_index() != Some(expected) && change.old_index().is_some() {
+                out.push(Line { kind: Kind::Gap, number: 0, text: String::new() });
+            }
+            expected = change.old_index().map_or(expected, |n| n + 1);
+            let (kind, index) = match change.tag() {
+                ChangeTag::Equal => (Kind::Same, change.new_index()),
+                ChangeTag::Insert => (Kind::Added, change.new_index()),
+                ChangeTag::Delete => (Kind::Removed, change.old_index()),
+            };
+            let text = change.value().trim_end_matches(['\n', '\r']).to_owned();
+            out.push(Line { kind, number: index.unwrap_or_default() + 1, text });
+        }
+    }
+    out
+}
+
+/// The path inside the folder, or `None` for anything outside it.
+pub fn inside(machine: &Machine, root: &str, path: &str) -> Option<(String, String)> {
+    let full = if Path::new(path).is_absolute() { path.to_owned() } else { machine.join(root, path) };
+    let name = machine.relative(root, &full)?;
+    let honest = !name.is_empty() && !name.split('/').any(|part| matches!(part, "" | "." | ".."));
+    honest.then_some((full, name))
+}
+
+impl App {
+    /// Send what was written to an agent, as a new task or as part of the one on show.
+    pub fn ask(&mut self, ctx: &Context) {
+        if let Some(id) = self.agents.current.filter(|id| self.agents.tasks.iter().any(|t| t.id == *id && matches!(t.who, Who::Elsewhere(_)))) {
+            return self.reply_elsewhere(ctx, id);
+        }
+        let text = self.agents.draft.trim().to_owned();
+        let Some(chosen) = self.agents.connected.get(self.agents.chosen).copied() else { return };
+        let Some((machine, root)) = self.workspace.as_ref().map(|w| (w.machine.clone(), w.root.clone())) else { return };
+        if text.is_empty() {
+            return;
+        }
+        self.agents.draft.clear();
+        let current = self.agents.current.filter(|id| self.agents.tasks.iter().any(|t| t.id == *id && matches!(t.who, Who::Inside(_))));
+        let id = match current {
+            Some(id) => id,
+            None => {
+                let title = text.lines().next().unwrap_or_default().to_owned();
+                let id = self.agents.begin(Who::Inside(chosen), machine, root, title);
+                self.agents.current = Some(id);
+                id
+            }
+        };
+        // The conversation shows what the agent really gets.
+        let clean = self.flow.clean(&text);
+        let Some(task) = self.agents.task(id) else { return };
+        task.entries.push(Entry::You(clean.text.clone()));
+        if !clean.left_out.is_empty() {
+            let what: Vec<&str> = clean.left_out.keys().map(|w| w.name()).collect();
+            task.entries.push(Entry::Step(format!("Left out before sending: {}", together(&what))));
+        }
+        task.working = true;
+        self.gather(ctx, id, clean.text);
+    }
+
+    /// Send a question on its way, together with what Memory Alpha adds and where that is from.
+    pub fn pass_on(&mut self, id: u64, text: String, context: Option<(Vec<String>, String)>) {
+        let Some(task) = self.agents.task(id) else { return };
+        let Who::Inside(agent) = task.who else { return };
+        let root = task.root.clone();
+        let project = name_of(&root).to_owned();
+        let earlier = earlier(&task.entries, &text);
+        let looking = self.looking_at(&root);
+        let Some(task) = self.agents.task(id) else { return };
+        // Only what is new, and the user sees it too.
+        let looking = looking.filter(|l| task.looking.as_ref() != Some(l));
+        if let Some(place) = &looking {
+            task.looking = Some(place.clone());
+            task.entries.push(Entry::Step(format!("Knows that you have {place}")));
+        }
+        let clear = |what, text: &str| self.flow.text(&agent.place(), &project, what, text);
+        let context = context.map(|(names, text)| clear(names, &text)).transpose();
+        let earlier = earlier.map(|text| clear(vec!["What was said so far".into()], &text)).transpose();
+        let looking = looking.map(|place| clear(vec!["What is on the page".into()], &format!("The user has {place}."))).transpose();
+        match clear(vec!["Your message".into()], &text).and_then(|text| Ok((text, context?, earlier?, looking?))) {
+            Ok((text, context, earlier, looking)) => self.agents.outbox.push(Request::Ask { task: id, agent, text, context, earlier, looking }),
+            Err(refused) => self.stay_here(id, refused.why),
+        }
+    }
+
+    /// The page in front, if it belongs to the project: “R/load.R open, with lines 3 to 9 selected”.
+    fn looking_at(&self, root: &str) -> Option<String> {
+        let doc = self.docs.iter().find(|d| Some(d.id) == self.active).filter(|d| d.machine.is_local())?;
+        let (_, name) = inside(&Machine::Local, root, doc.path.as_ref()?)?;
+        let line = |at: usize| doc.text.chars().take(at).filter(|c| *c == '\n').count() + 1;
+        let (from, to) = (doc.cursor.start.min(doc.cursor.end), doc.cursor.start.max(doc.cursor.end));
+        Some(match (line(from), line(to)) {
+            _ if from == to => format!("{name} open"),
+            (one, other) if one == other => format!("{name} open, with a part of line {one} selected"),
+            (one, other) => format!("{name} open, with lines {one} to {other} selected"),
+        })
+    }
+
+    /// Send what is in the outbox, and take in what agents in the window say.
+    pub fn follow_agents(&mut self, ctx: &Context) {
+        if self.agents.start.is_some() {
+            for request in std::mem::take(&mut self.agents.outbox) {
+                match request {
+                    Request::Stop { task } => self.agents.workers.get_mut(&task).into_iter().for_each(Worker::stop),
+                    Request::Ask { task, agent, text, context, earlier, looking } => {
+                        if let Err(why) = self.hand_over(ctx, task, agent, [earlier, context, looking, Some(text)]) {
+                            self.stay_here(task, why);
+                        }
+                    }
+                }
+            }
+        }
+        let news: Vec<_> = self.agents.workers.iter_mut().flat_map(|(id, w)| w.poll().into_iter().map(|m| (*id, m))).collect();
+        for (id, message) in news {
+            self.hear(ctx, id, message);
+        }
+        self.agents.workers.retain(|_, w| !w.has_ended());
+        if self.agents.workers.values().any(Worker::is_stopping) {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+    }
+
+    fn hand_over(&mut self, ctx: &Context, id: u64, agent: Agent, [earlier, context, looking, text]: [Option<Cleared<String>>; 4]) -> Result<(), String> {
+        let Some(task) = self.agents.task(id) else { return Ok(()) };
+        let (root, token) = (task.root.clone(), task.token.clone());
+        if !task.machine.is_local() {
+            return Err("Agents can only work in folders on this computer.".into());
+        }
+        if !self.agents.connected.contains(&agent) {
+            return Err(format!("You have switched {} off in this window. Choose Connect Agents… to change that.", agent.name()));
+        }
+        if !self.may_agents_use(&root) {
+            return Err(format!("You do not let agents use {}. You can change that in Memory Alpha.", name_of(&root)));
+        }
+        let known = self.agents.workers.contains_key(&id);
+        if !known {
+            let start = self.agents.start.take().ok_or("Agents are switched off.")?;
+            let worker = start(self, ctx, agent, &root, &token);
+            self.agents.start = Some(start);
+            self.make_room();
+            self.agents.workers.insert(id, worker?);
+        }
+        let mut parts = Vec::new();
+        for part in [earlier.filter(|_| !known), context, looking, text].into_iter().flatten() {
+            parts.push(part.deliver(&agent.place()).map_err(|r| r.why)?);
+        }
+        if let Some(worker) = self.agents.workers.get_mut(&id) {
+            worker.ask(parts.join("\n\n"));
+        }
+        Ok(())
+    }
+
+    /// Each program takes memory. Those that rested longest go first, and start again when they are needed.
+    fn make_room(&mut self) {
+        let mut resting: Vec<_> = self.agents.workers.iter().filter(|(_, w)| !w.is_busy()).map(|(id, w)| (w.idle, *id)).collect();
+        resting.sort();
+        for (_, id) in resting.iter().rev().skip(RESTING - 1) {
+            self.agents.workers.remove(id);
+        }
+    }
+
+    /// Which agents can work in the window: those that the user has switched on, if they are there.
+    pub fn choose_agents(&mut self) {
+        let there = |a: &Agent| self.outside.links.iter().any(|l| l.client == a.client() && l.program.is_some());
+        let chosen = self.agents.connected.get(self.agents.chosen).copied();
+        self.agents.connected = Agent::ALL.into_iter().filter(|a| self.settings.inside.contains(a) && there(a)).collect();
+        self.agents.chosen = self.agents.connected.iter().position(|a| Some(*a) == chosen).unwrap_or(0);
+    }
+
+    /// The user wants this agent in the window, or not any more.
+    pub fn let_agent_in(&mut self, ctx: &Context, agent: Agent, allowed: bool) {
+        self.settings.inside.retain(|a| *a != agent);
+        if allowed {
+            self.settings.inside.push(agent);
+        } else {
+            let ids: Vec<u64> = self.agents.tasks.iter().filter(|t| t.who == Who::Inside(agent)).map(|t| t.id).collect();
+            for id in ids {
+                self.stop(id);
+                self.agents.workers.remove(&id);
+            }
+        }
+        self.save_settings(ctx);
+        self.choose_agents();
+    }
+
+    fn stay_here(&mut self, id: u64, why: String) {
+        if let Some(task) = self.agents.task(id) {
+            task.working = false;
+            task.entries.push(Entry::Problem(why));
+        }
+    }
+
+    pub fn stop(&mut self, id: u64) {
+        if let Some(task) = self.agents.task(id).filter(|t| t.working || t.asks) {
+            (task.working, task.asks) = (false, false);
+            task.stops += 1;
+            task.entries.push(Entry::Step("Stopped".into()));
+            let token = task.token.clone();
+            if matches!(task.who, Who::Elsewhere(_)) {
+                return self.call_back(&token);
+            }
+            self.agents.outbox.push(Request::Stop { task: id });
+        }
+    }
+
+    /// Take in what an agent has to say about a task.
+    pub fn hear(&mut self, ctx: &Context, id: u64, message: Message) {
+        let Some(task) = self.agents.task(id) else { return };
+        match message {
+            Message::Say(more) => match task.entries.last_mut() {
+                Some(Entry::Agent(text)) => text.push_str(&more),
+                _ => task.entries.push(Entry::Agent(more)),
+            },
+            Message::Step(text) => task.entries.push(Entry::Step(text)),
+            Message::Done => {
+                task.working = false;
+                // Without its tools an agent only talks, and does not say why.
+                if let (false, Who::Inside(agent), Some(mailbox)) = (task.equipped, &task.who, &self.outside.mailbox) {
+                    task.equipped = mailbox.has_arrived(&task.token);
+                    if !task.equipped {
+                        task.entries.push(Entry::Problem(unequipped(*agent)));
+                    }
+                }
+            }
+            Message::Failed(e) => {
+                task.working = false;
+                task.entries.push(Entry::Problem(e));
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    /// Accept or reject one change. This is the only way an agent's work reaches a file.
+    pub fn decide(&mut self, ctx: &Context, id: u64, index: usize, accept: bool) {
+        let Some(task) = self.agents.task(id) else { return };
+        let Some(change) = task.changes.get_mut(index) else { return };
+        if change.verdict != Verdict::Waiting {
+            return;
+        }
+        let letters = change.letters.clone();
+        if !accept {
+            change.verdict = Verdict::Rejected;
+            self.remember(ctx, id, index, Decision::Rejected);
+            return self.answer(ctx, &letters, &Answer::Rejected);
+        }
+        let machine = change.machine.clone();
+        let (root, path, name, before, after) = (change.root.clone(), change.path.clone(), change.name.clone(), change.before.clone(), change.after.clone());
+        if let Some(doc) = self.docs.iter_mut().find(|d| d.machine.same(&machine) && d.path.as_ref() == Some(&path)) {
+            if before.as_ref() != Some(&doc.text) {
+                return self.outdated(ctx, id, index);
+            }
+            change.verdict = Verdict::Accepted;
+            doc.text = after;
+            doc.touch();
+            let doc_id = doc.id;
+            self.remember(ctx, id, index, Decision::Accepted);
+            self.answer(ctx, &letters, &Answer::Accepted);
+            return self.save(ctx, doc_id, false);
+        }
+        change.verdict = Verdict::Saving;
+        self.job(ctx, move || {
+            let result = apply(&machine, &root, &path, &name, before, after);
+            Event::Accepted { task: id, index, result }
+        });
+    }
+
+    pub fn finish_accept(&mut self, ctx: &Context, id: u64, index: usize, result: Result<(), Fault>) {
+        let Some(change) = self.agents.task(id).and_then(|t| t.changes.get_mut(index)) else { return };
+        change.verdict = if result.is_ok() { Verdict::Accepted } else { Verdict::Waiting };
+        let (name, path, letters, local) = (change.name.clone(), change.path.clone(), change.letters.clone(), change.machine.is_local());
+        match result {
+            Ok(()) => {
+                self.remember(ctx, id, index, Decision::Accepted);
+                self.answer(ctx, &letters, &Answer::Accepted);
+                if local {
+                    self.noticed(ctx, &path);
+                }
+                self.tell(ctx, format!("Saved {name}"));
+                self.check_files(ctx);
+            }
+            Err(Fault::Changed | Fault::Exists) => self.outdated(ctx, id, index),
+            Err(Fault::Other(e)) => self.fail(ctx, format!("Could not save {name}: {e}")),
+        }
+        // Some may have waited for this file.
+        self.open_letters(ctx);
+    }
+
+    fn outdated(&mut self, ctx: &Context, id: u64, index: usize) {
+        let Some(task) = self.agents.task(id) else { return };
+        let who = task.who.clone();
+        let Some(change) = task.changes.get_mut(index) else { return };
+        let (name, letters) = (change.name.clone(), change.letters.clone());
+        change.verdict = Verdict::Rejected;
+        self.remember(ctx, id, index, Decision::Unfit("You wanted this, but the file had changed since.".into()));
+        self.answer(ctx, &letters, &Answer::Failed("The user wanted this, but the file has changed since. Read it again and propose it again.".into()));
+        self.fail(ctx, match who {
+            Who::Inside(agent) => format!("{name} has changed since this was proposed. Ask {} to look at it again.", agent.name()),
+            Who::Outside(who) => format!("{name} has changed since this was proposed. {who} hears that it has to look at it again."),
+            Who::Elsewhere(contact) => format!("{name} has changed since this was proposed. Write to {}, and it gets the file as it is now.", contact.name),
+        });
+    }
+}
+
+fn unequipped(agent: Agent) -> String {
+    let why = match agent {
+        Agent::Claude => "Your organisation may allow only certain MCP servers.",
+        Agent::Copilot => "Your organisation may have switched them off: the policy is called “MCP servers in Copilot”, and an administrator can change it on GitHub.",
+    };
+    format!("{} did not start Chevron's tools, so it could not see your project or propose anything. {why}", agent.name())
+}
+
+/// What was said before this question, for an agent that had to be started again.
+fn earlier(entries: &[Entry], question: &str) -> Option<String> {
+    let until = entries.iter().rposition(|e| matches!(e, Entry::You(text) if text == question)).unwrap_or(entries.len());
+    let said = entries[..until].iter().rev().filter_map(|e| match e {
+        Entry::You(text) => Some(format!("User: {text}")),
+        Entry::Agent(text) => Some(format!("You: {text}")),
+        _ => None,
+    });
+    let mut size = 0;
+    let mut parts: Vec<String> = said.take_while(|p| { size += p.len(); size <= EARLIER }).collect();
+    parts.reverse();
+    (!parts.is_empty()).then(|| format!("This conversation goes on. What was said so far:\n\n{}\n\nNow the user says:", parts.join("\n\n")))
+}
+
+/// Start the program that the user has installed.
+pub fn start(folder: PathBuf) -> Start {
+    Box::new(move |app, ctx, agent, root, token| {
+        let computer = app.outside.computer.as_ref().ok_or("Chevron doesn't know where it is itself.")?;
+        let name = agent.name();
+        let program = computer.program(agent.client()).ok_or_else(|| format!("{name} was not found on this computer."))?;
+        std::fs::create_dir_all(&folder).map_err(|e| format!("{name} has no place to start in: {e}"))?;
+        let others = computer.servers(agent.client());
+        let order = Order { agent, program: &program, desk: &folder, chevron: &computer.chevron, root, token, others: &others };
+        let again = ctx.clone();
+        Ok(Worker::start(order.command(), agent, order.tongue(), move || again.request_repaint()))
+    })
+}
+
+pub fn load(machine: &Machine, path: &str) -> Result<(Document, String), String> {
+    let (bytes, stamp) = machine.read(path)?;
+    Ok((Document::load(0, machine.clone(), path.to_owned(), bytes, stamp.clone())?, stamp))
+}
+
+/// Write an accepted change, but only if the file is still what the agent saw.
+fn apply(machine: &Machine, root: &str, path: &str, name: &str, before: Option<String>, after: String) -> Result<(), Fault> {
+    let Some(before) = before else {
+        // Make the folders it needs. Those that exist already are fine; real trouble shows up below.
+        for (end, _) in name.match_indices('/') {
+            let _ = machine.create_folder(&machine.join(root, &name[..end]));
+        }
+        return machine.write(path, after.as_bytes(), &Expect::New).map(drop);
+    };
+    let (mut doc, stamp) = load(machine, path).map_err(Fault::Other)?;
+    if doc.text != before {
+        return Err(Fault::Changed);
+    }
+    doc.text = after;
+    machine.write(path, &doc.encode(), &Expect::Version(stamp)).map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comparing_shows_changes_with_their_surroundings() {
+        let before: String = (1..=20).map(|i| format!("line {i}\n")).collect();
+        let after = before.replace("line 10\n", "line ten\nand a half\n");
+        let lines = compare(&before, &after);
+        let brief: Vec<_> = lines.iter().map(|l| (l.kind, l.number, l.text.as_str())).collect();
+        assert_eq!(
+            brief,
+            [
+                (Kind::Gap, 0, ""),
+                (Kind::Same, 7, "line 7"),
+                (Kind::Same, 8, "line 8"),
+                (Kind::Same, 9, "line 9"),
+                (Kind::Removed, 10, "line 10"),
+                (Kind::Added, 10, "line ten"),
+                (Kind::Added, 11, "and a half"),
+                (Kind::Same, 12, "line 11"),
+                (Kind::Same, 13, "line 12"),
+                (Kind::Same, 14, "line 13"),
+            ]
+        );
+        assert!(compare("same\n", "same\n").is_empty());
+        assert_eq!(compare("", "a\nb").len(), 2);
+    }
+
+    #[test]
+    fn only_files_inside_the_folder_can_be_changed() {
+        let machine = Machine::Local;
+        let root = std::env::temp_dir().join("project").to_string_lossy().into_owned();
+        let name = |path: &str| inside(&machine, &root, path).map(|(_, name)| name);
+        assert_eq!(name("src/a.rs").as_deref(), Some("src/a.rs"));
+        assert_eq!(name(&machine.join(&root, "b.rs")).as_deref(), Some("b.rs"));
+        let sibling = format!("{root}-other/a.rs");
+        for path in ["../a.rs", "src/../../a.rs", "", ".", "/etc/passwd", "/a.rs", sibling.as_str()] {
+            assert_eq!(name(path), None, "{path}");
+        }
+        if cfg!(windows) {
+            for path in [r"..\a.rs", r"C:\Windows\a.rs", r"\a.rs", "D:a.rs", r"src\..\..\a.rs"] {
+                assert_eq!(name(path), None, "{path}");
+            }
+        }
+    }
+}

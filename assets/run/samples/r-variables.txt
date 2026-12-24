@@ -1,0 +1,2 @@
+table	cars	data.frame	32 × 3	mpg, wt, cyl	mpgwtcyl
+value	fit	lm			

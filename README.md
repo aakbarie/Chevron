@@ -1,0 +1,545 @@
+# Chevron
+
+A code editor written in Rust, designed for working with AI agents. Files are on the left, the page is in the middle, and agents are on the right.
+
+Type does most of the work: Garamond for titles and prose, Inter for the interface, Geist Mono for code. Keywords are set in a heavier weight instead of a colour, and Markdown is set like a page. Light and dark follow the system.
+
+Three details come from television. A ring dials when you open a folder, a red light glides along the top edge while something is working, and an amber dot means an agent is waiting for you.
+
+Colours are soft, and only as strong as what they say matters: mistakes are stronger than hints, and code stays quiet. The rules, with the studies behind them, are at the top of `src/theme.rs`, and the tests hold the colours to them.
+
+## Run it
+
+```
+cargo run --release
+cargo run --release -- path/to/folder
+```
+
+**Windows:** the project is set up for Rust's GNU toolchain, which needs no administrator rights. It needs `dlltool.exe` on the PATH: run `rustup component add llvm-tools`, then copy `llvm-ar.exe` from the toolchain to `%USERPROFILE%\.cargo\bin\dlltool.exe`.
+
+**Linux:** `scripts/linux.sh install` tests, builds and installs it for the current user. The script lists the packages it needs.
+
+## Shortcuts
+
+| Keys | Action |
+|---|---|
+| Ctrl+Shift+P | Show all commands, with their shortcuts |
+| Ctrl+P | Go to a file |
+| Ctrl+G | Go to a line |
+| Ctrl+F, F3 | Find, find next |
+| Ctrl+H | Replace in the file |
+| Ctrl+Shift+F, Ctrl+Shift+H | Search, or replace, in the whole project |
+| Ctrl+\, Ctrl+Shift+\ | Show one or two pages, go to the other page |
+| Ctrl+Space, F1 | Offer names, explain the name at the cursor |
+| F12, Shift+F12, Alt+Left | Go to the definition, find all uses, go back |
+| F2 | Rename everywhere |
+| F8, Ctrl+Shift+M | Go to the next problem, show or hide all problems |
+| Ctrl+Shift+T | Tidy up the file |
+| Ctrl+S | Save |
+| Ctrl+/ | Comment or uncomment |
+| Ctrl+Enter | Run the selection, or the statement at the cursor |
+| Ctrl+Shift+Enter | Run the whole file |
+| Ctrl+Alt+Enter | Run the chunk at the cursor and go to the next |
+| Ctrl+. | Stop the running code |
+| F5, F9 | Debug the file, set or remove a breakpoint. [More](#finding-mistakes-step-by-step) |
+| Ctrl+B, Ctrl+J, Ctrl+` | Show or hide files, agents, or results |
+| Ctrl+Shift+` | Go to the terminal |
+| Ctrl+L | Ask an agent |
+| Ctrl+R | Review the changes or the plan an agent proposes |
+| Ctrl+Shift+K | Show or hide all projects |
+| Ctrl+K, Ctrl+T | Show or hide the board, add a task |
+| Ctrl+Shift+G | Show or hide Git |
+| Ctrl+E | Show or hide the explorer |
+| Ctrl+Shift+B | Show or hide Memory Alpha |
+| Ctrl+Shift+D | Deploy to Posit Connect |
+| Ctrl+Shift+I | Show or hide integrations |
+| Ctrl+Shift+N | New note |
+| Alt+Enter, Ctrl+click | Open the link or tag at the cursor. In code, Ctrl+click goes to the definition. |
+
+## Editing
+
+- **Search and replace** work in one file or in the whole project, with whole words, exact case or a regular expression. Before replacing in the project, you see every place and can leave files out. Undo brings all files back, as long as nobody has changed them since.
+- **Two pages** can be beside each other: two files, or two places in the same one.
+- **A project opens the way you left it.** To turn that off, use "Reopen Files with Their Project: On or Off" in the list of commands.
+- **Work that you haven't saved survives a crash.** Chevron keeps a copy of it in its own folder (`%APPDATA%\Chevron\Unsaved` on Windows, `~/.config/chevron/Unsaved` on Linux) until you save the file or close it without saving. The next start brings it back.
+- **Screen readers** get the names of all buttons, lists and fields.
+
+## Code help
+
+For R and Python files, Chevron offers names while you type, marks mistakes, explains functions, and shows the parameters of a call. It also goes to definitions, finds every use, renames, and tidies up.
+
+- The answers come from the language servers that other editors use too: `python-lsp-server` with `pyflakes` and `black`, and `languageserver` with `lintr` and `styler`. They run on your computer, and your code stays there.
+- If they are among your packages already, Chevron uses those. Otherwise, choose **Set Up Code Help…** below the page. You see the exact command first. The packages go to a folder of Chevron's own (`Helpers`), so yours stay as they are.
+- A server runs in the R or Python that you agreed to for the folder. Without that, Chevron starts nothing.
+- Waves mark errors and warnings. Dots mark matters of style, which don't count as problems.
+- Renaming changes open files on the page, and saves the others. "Undo Last Change in Closed Files" in the list of commands takes that back. Names that belong to a package can't be renamed.
+- Without a server, Ctrl+Space offers the words of the file.
+- To turn it off, use "Code Help: On or Off".
+
+R's server renames only within the file. Files over 1 MB get no code help.
+
+**How far this is tested:** the window is tested with a pretend server. Two more tests go the whole way with the real ones, from the installation to renaming, and passed with R 4.6.2 and Python 3.14.11 on Windows. They only run when asked for: `cargo test real_ -- --ignored`.
+
+## R and Python
+
+Chevron runs R and Python code with the versions installed on your computer. It needs no extension, Jupyter or extra package.
+
+- Each language has one session, so variables stay from one run to the next. The session ends when you close the folder.
+- What the code prints and draws appears under the page. Click a plot to enlarge it. At the prompt, the up arrow brings back earlier code.
+- Code runs as it is on the page, saved or not.
+- Before Chevron starts a program in a folder for the first time, it shows the full path and asks. A `.venv` in the folder is offered first.
+- To change the program later, choose "Choose R or Python Version…" from the list of commands.
+- Keys and passwords come from [Integrations](#integrations), so they don't have to be in your code.
+
+Stopping Python keeps your variables. Stopping R ends its session, so its variables are lost. Code cannot ask for input yet: `input()` in Python reports an error.
+
+**How far this is tested:** the window is tested with a recorded R session and a pretend one. Two tests start the real programs, and passed with R 4.6.2 and Python 3.14.11 on Windows. They only run when asked for: `cargo test -- --ignored with_the_installed`. `tables_of_the_installed` does the same for tables, and passed with data frames of R, pandas and polars.
+
+## Variables and tables
+
+The list beside the results shows what your session holds: tables first, then values and functions. **Variables** hides it.
+
+- Click a table to look at it. Click the name of a column to sort by it, type to see only the rows that contain a word, and rest the pointer on a name for a summary of the column.
+- A `.csv` or `.tsv` file opens the same way, up to 1 GB. **Open as Text** shows it as a page.
+- Only the rows on show are read, so size hardly matters: two million rows sort in less than a tenth of a second.
+- After `visits$` in R, or `visits["` in R and Python, Chevron offers the names of the columns.
+
+Tables can't be changed here, only looked at. Agents never see variables or tables.
+
+## Finding mistakes step by step
+
+Click beside a line number, or press F9, to set a breakpoint. **F5** runs the file and pauses there. While it is paused, you see the variables of that function, and the prompt runs code as if it stood in it.
+
+| Key | What it does |
+|---|---|
+| F5 | Run the file and pause at breakpoints, or go on to the next one |
+| F10 | Go one line further. Without a breakpoint, this starts the file at its first line |
+| F11, Shift+F11 | Go into the function that this line calls, or out of this one |
+| F9, Shift+F9 | Set or remove a breakpoint, or say when it counts |
+| Ctrl+. | Stop. Your variables stay |
+
+- A breakpoint can have a condition, such as `i == 500`. Then the code pauses only when that is true. Right-click the breakpoint to set it.
+- An error that nothing in the code handles pauses as well, right where it happened. The variables are still there to look at.
+- The path above the results shows which function called which. Click one to see its variables.
+- Breakpoints also work in files that yours brings in: with `source()` in R, and with `import` in Python as long as they are in the open folder. They stay with their lines while you type, and come back with the project.
+- In R, arguments that the function has not used yet are listed as "not used yet", because looking at one would evaluate it.
+- `breakpoint()` in Python code pauses even when you run the file normally. In R, `browser()` does so while you debug.
+- It works on servers in the same way. Reports, packages that are loaded with `library()`, and Python code in other threads run without pausing.
+
+Debugging makes code slower: in R by about a millionth of a second for every statement, in Python only in functions with breakpoints.
+
+**How far this is tested:** `cargo test -- --ignored debugging_with_the_installed` goes through the same steps with the real programs, and passed with R 4.6.2 and Python 3.14.11 on Windows.
+
+## Reports and notebooks
+
+Quarto (`.qmd`), R Markdown (`.Rmd`) and Jupyter (`.ipynb`) files open as pages, with the code in chunks of its own.
+
+- Press the arrow beside a chunk to run it. Ctrl+Alt+Enter runs the chunk at the cursor and goes to the next one.
+- Ctrl+Shift+Enter runs all chunks except those with `eval=FALSE` or `#| eval: false`.
+- In a script, a line that starts with `# %%` begins a chunk.
+- A notebook is saved in its own format. Cells you didn't change stay exactly as they were, with their results. A cell you did change loses its old results.
+
+**What is missing:** results appear below the page and not under each chunk, and results saved in a notebook are kept but not shown. Reports are not rendered. Code help doesn't work inside of chunks yet. Jupyter's own commands, which start with `%` or `!`, are left out.
+
+## Terminal
+
+Ctrl+Shift+` opens a terminal in the project's folder. **New Terminal** offers the shells on your computer: PowerShell, the Command Prompt and Git Bash on Windows, or your own shell on Linux.
+
+- Programs that use the whole screen work, such as `vim`, `less` or a coding agent. They get every key except those with Ctrl+Shift and Ctrl+`, which stay with Chevron.
+- Ctrl+C copies what is selected. If nothing is, it stops the program. Ctrl+V pastes. If you paste several lines into a shell that would run them at once, Chevron shows them first.
+- Hold Ctrl and click a file name to open it, at its line if there is one.
+- If a program is still running, Chevron asks before it closes the terminal.
+
+A terminal does not get your keys from [Integrations](#integrations), because an agent that you start there could read them. Programs in it can't read or change the clipboard by themselves.
+
+**How far this is tested:** the window is tested with pretend terminals. One test starts the real Windows PowerShell: `cargo test with_the_installed_shell -- --ignored`.
+
+## Servers
+
+**Open Folder on a Server…** works with folders on a Linux server, over SSH. Enter the server and the folder. Names from your `~/.ssh/config` are offered.
+
+- Chevron uses the SSH program of your computer, so your keys, your settings and the servers you know already apply. If a server asks for a password or is new to you, Chevron asks you in the window. A password is never saved. If you like, Chevron remembers it until you close the folder.
+- Files, search and saving work like they do here. If somebody else changed a file in the meantime, Chevron tells you before it saves.
+- R and Python run on the server, next to the data, and you see results, plots, variables and tables here. Chevron asks before it starts a program there. Your keys from Integrations stay on this computer.
+- A new terminal is one on the server.
+
+Nothing is installed on the server. To run code, Chevron puts three small scripts into `~/.cache/chevron/run` there.
+
+**What only works for folders on this computer:** the board, Git, agents, Memory Alpha, code help, Deploy, and sharing with the team. A file with a table opens as text, up to 5 MB. To look at a larger one, read it with R or Python on the server.
+
+**How far this is tested:** a shell on the same computer plays the server. The real R and Python passed that way too, and the real OpenSSH programs ask for a password through Chevron. It has not been tried with a real server yet.
+
+## Agents
+
+Agents can work in the window, you can start them elsewhere on this computer, or they run on a server. Either way you decide about every change.
+
+### In the window
+
+GitHub Copilot and Claude Code can work here. They have to be installed, and they use your own account.
+
+1. Choose **Connect Agents…** and switch one on. The sheet shows the program that Chevron will start.
+2. Write what you want in the agents' column and press Enter. The agent also learns which file is open and which lines you selected. The column shows what it is told, what it does and what it says.
+3. Press Ctrl+R to review what it proposes.
+
+Chevron talks with Copilot over the Agent Client Protocol (`copilot --acp`), and with Claude Code in its own format. Each task has a program of its own, started in an empty folder. It gets the tools below and no others: commands, files, web pages and other MCP servers are switched off.
+
+**With a Copilot licence from your organisation**, two of its policies have to be on: “Copilot CLI” and “MCP servers in Copilot”. If an agent works without Chevron's tools, Chevron tells you.
+
+### Started elsewhere
+
+Chevron is a server for the Model Context Protocol (MCP), so agents in a terminal or in another editor can work with it.
+
+1. Choose **Connect Agents…**, and press **Connect** beside Claude Code, Codex, GitHub Copilot or Copilot in VS Code. The sheet shows the command that this runs. Chevron changes nothing before you press the button.
+2. Start the agent in the folder of a project, and tell it to use Chevron.
+3. What it proposes appears in the agents' column, with its reasons. Press Ctrl+R to review it. If Chevron is closed, proposals wait until you open it.
+
+### On a server
+
+An agent that runs on a server all the time can take a task from the board, if it speaks A2A, the common protocol between agents.
+
+1. Open **Integrations** and choose **Agent on a Server**. Type its address. Chevron reads its public card, which says who runs it and what it can do.
+2. Paste the access token that its owners gave you, if it needs one. The token goes where the other keys go, and only to the address on that card.
+3. Open a task in the **To Do** column and choose **Give It to …**. Pick the files that go with it. **Show What It Gets** shows the complete text.
+4. The agent's questions and answers appear in the agents' column. What it changes arrives as a proposal, and you review it like any other.
+
+- **It gets only what you send**: the task, its specification, earlier decisions about it and the files you picked. Passwords, keys and labelled personal numbers are taken out first, data files can't be picked, and each transfer is listed under **What Left This Computer**. Chevron can't control what happens to the text on the server.
+- It has none of Chevron's tools. It sees no other file, and it can't write to the board.
+- Connections need https, except to an agent on this computer. Chevron follows no redirects, and it doesn't open links in the answers.
+- You can close Chevron while the agent works. The next window asks how it went.
+- A2A 1.0 (JSON-RPC and HTTP) and 0.3 (JSON-RPC) work. Agents that ask for a sign-in in the browser, a client certificate or gRPC don't. Chevron asks for news every few seconds, and doesn't check signatures on cards.
+
+This has been tried with a pretend agent only, not with one on a real server.
+
+### What agents can do
+
+| Tools | What the agent can do |
+|---|---|
+| `list_files`, `read_file`, `search_files` | Look at the project's code, without passwords, keys and private numbers. Data files never open. |
+| `search_memory`, `read_memory` | Ask Memory Alpha about your other projects and notes, except those you switched off |
+| `read_board`, `propose_plan` | See the project's board, and propose milestones, epics and tasks |
+| `take_task`, `update_task` | Work on a task from the board, and say how it is going |
+| `propose_edit`, `propose_file`, `propose_note` | Propose a change or a note |
+| `check_proposals` | See what you decided, and wait for it |
+
+These tools don't write to your files, with one exception: an agent keeps its own task on the board up to date. `App::decide` in `src/agent.rs` is the only way a proposed change can be saved, and only you can start it:
+
+- A change is refused if the file is different from what the agent saw.
+- A change to anything outside the project is refused.
+- An agent can edit a file whose passwords it was not shown. They stay in place, and it can't move or change those lines.
+
+### Checks before you review
+
+A proposal says at the top whether it works, in one sentence: "All 42 tests pass with this change."
+
+- **Mistakes in the code** are found by themselves. R or Python only reads the proposed files for that, and runs nothing.
+- **Tests** run when you press **Run Tests**, with pytest or unittest, or with testthat for R. They run what the agent wrote before you have read it, so Chevron waits for you. **Always Run** changes that for one project.
+- Tests that fail run a second time without the change, so you can see which ones the change broke and which failed before.
+- **Ask Claude Code to Correct It**, or the name of whichever agent made the change, sends it the failures. For an agent that works elsewhere you copy them. That one can also ask `check_proposals` which tests failed. It gets only their names, because messages can hold data.
+- Ruff and lintr have a say about the new lines if the project has settings for them.
+
+Tests run on a copy of the project, on this computer, and the copy goes away afterwards. Files with passwords stay out of it, and so do data files outside the tests, unless you choose **Copy These Too**. Keys from Integrations and other variables that look like keys are not passed on. This is no locked room: tests can still use the network and other files, just as if you ran them yourself. Tests end after 15 minutes at the latest.
+
+Projects on a server aren't checked. R tests have to be in `tests/testthat`.
+
+### History
+
+**Show or Hide History** in the menu lists every proposal: who made it, for which task and why, what the checks said, and what you decided. Click one to see the change again, also if you rejected it. A task on the board leads to its own part of the list.
+
+An agent gets the last decisions about a task when it takes it, so that it doesn't propose again what you rejected.
+
+The history stays on this computer, in `%LOCALAPPDATA%\Chevron\History`, or `~/.local/share/chevron/History` on Linux. There is one file for every month, and Chevron never deletes any. Passwords, keys and labelled personal numbers are taken out before a change is written down. What was decided before December 2026 isn't in it.
+
+**The own tools of an agent that you start elsewhere don't go through Chevron.** Claude Code, Codex and Copilot can then also read files and run commands by themselves, including data files. You can start Claude Code without those tools, so that it has nothing but Chevron's:
+
+```
+claude --tools=
+```
+
+**What is tested:** the real Claude Code, GitHub Copilot and VS Code add Chevron to their lists, and Claude Code connects and gets the tools. `scripts/test-agents.sh` repeats the first part with lists of its own. For the window, the tests use pretend agents with Chevron's real tools. The real Copilot answers Chevron's greeting over ACP, and the real Claude Code gets Chevron's tools and no others: `cargo test worker::real -- --ignored`. Neither had an account in these tests, so no agent has worked on a real task yet. Codex can't work in the window, and it hasn't been tried elsewhere, because it isn't installed here.
+
+Any other agent that speaks MCP can start `chevron mcp <folder>`. Without a folder, it uses the one the agent works in.
+
+## Board
+
+Each project has a board with milestones, epics and tasks. It is made for work that you share with agents.
+
+- A **milestone** is a result that people can use, with a date if you like. An **epic** is a part of the work. A **task** is what one person or agent does in one go, and it says how to tell that it is finished.
+- The plan starts with the project. "What should be ready first?" in the New Project window becomes the first milestone, and the board opens.
+- Add a task in the first column, or press Ctrl+T. Drag tasks from column to column.
+
+**One page for each epic.** Choose an epic and press **Write Specification**. The page asks what the epic is for, what it does, what it leaves out and what is still open. An agent gets the page with every task of the epic, and is told to ask you about questions without an answer. **Ask Claude Code to Plan It** puts the request in the agents' column, and you send it. An agent can propose the page as well. It is a Markdown file such as `board/FS-3-spec.md`.
+
+**With an agent.** Tell a connected agent to plan the project, or copy the words for it from an empty board or a task.
+
+1. It reads the project and proposes a plan. You tick what you want, and only that goes on the board.
+2. It takes a task. Nobody else can take the same one, and a task that waits for another one can't start.
+3. Its changes arrive together under the name of the task. The task's page shows what it says about its progress.
+4. It hands the task over in the **Review** column. Only you can move it to **Done**.
+
+**The files.** Every item is a small Markdown file in the project's `board` folder, such as `board/FS-4.md`. The board therefore goes along when you share the project or push it to GitHub, and people without Chevron can read it. It stays behind when you deploy an app.
+
+## All projects
+
+**All Projects** (Ctrl+Shift+K) shows every project in one place, wherever its plan is kept: in Chevron, Azure DevOps, TeamDynamix or Wrike.
+
+- **Projects** has a line for each one, with its progress, its next milestone, and what waits for you. Click a line to open its board.
+- **Board** shows the tasks of all projects together. Drag a card to change its state. **Only Mine** shows the tasks with your name.
+
+**Bring plans in.** Choose **Add Projects…**, then the service, sign in once, and tick what you want. Each plan becomes a project in Chevron, with the same board as any other. To use a plan for a project that you have already, choose **Connect a Plan…** on its board.
+
+| Service | What you can choose | What you need to sign in |
+|---|---|---|
+| Azure DevOps | Projects, the boards of teams, saved queries | A personal access token for one organisation, with the scope Work Items: Read & write |
+| TeamDynamix | Project plans, card walls | A token from your company account, which lasts one day. For longer, a service account, or the BEID and key from your administrator. |
+| Wrike | Projects, folders, spaces | A permanent access token |
+
+Windows keeps these keys in the Credential Manager. On Linux, Chevron forgets them when you close it.
+
+**What it becomes.** Work becomes tasks. What holds tasks together becomes an epic, or a milestone if it holds epics. Finished work comes along if it is not older than 90 days, or all of it if you like.
+
+**Staying in step.** Chevron asks for news when you open a board or All Projects, at most every ten minutes, and whenever you press **Update**. If the same thing has changed on both sides, the service wins, and a comment on the card says what was here before. A description that you changed is kept.
+
+**Sending changes back.** Nothing goes back by itself. **Send Changes…** lists what is different here, and sends what has a tick:
+
+| Goes back | Stays here |
+|---|---|
+| State, title, due date | People, descriptions, "Done when", comments |
+| New tasks, with their description. Not to TeamDynamix. | Removing a task, which only takes it off your board |
+
+- New tasks start without a tick, because some are only meant for you.
+- If somebody has changed the same thing there meanwhile, Chevron doesn't overwrite it.
+- Agents can work on tasks and propose new ones, but they can't send anything to a service.
+- A change with a password or a patient's number in it is refused.
+- TeamDynamix knows only percentages in a plan, so work that has started counts as 50%.
+
+**How far this is tested:** against pretend servers on the same computer, built from the public documentation. It has not been tried with a real account of any of the three. TeamDynamix is the least certain, because parts of its documentation could not be looked up.
+
+## Integrations
+
+**Integrations** (Ctrl+Shift+I) keeps the keys for your scripts and for the services that Chevron uses. R and Python find them in their environment. Coding agents get neither the keys nor the names of the variables.
+
+| Kind | What you enter |
+|---|---|
+| API Key or Token | The key, and an address if your scripts need one |
+| User Name and Password | Both, and the server if your scripts need it |
+| OAuth | The provider's address, the client ID and the scopes. Then you sign in with your browser. |
+| Other Variables | Any names and values. You can paste all lines of a `.Renviron` or `.env` file at once. |
+
+Each one is on in the projects you choose, or in every project. The sheet shows the code that reads it:
+
+```
+key <- Sys.getenv("REDCAP_API_KEY")     # R
+key = os.environ["REDCAP_API_KEY"]      # Python
+```
+
+A change reaches R and Python with the next run, and they keep running.
+
+**Where the keys are.** Windows keeps them in the Credential Manager, under your account. Chevron's own settings hold only the names. On Linux, Chevron forgets the keys when you close it.
+
+**OAuth.** Register `http://localhost:17010/callback` with the provider, as a redirect for a desktop app. Chevron uses PKCE. It gets a new token before your code runs if the old one has run out or is about to. During a run the token stays the same. **Sign in as the app, and not as a person** is for scripts that run without a person, if the provider allows it.
+
+**What keeps the keys from agents**
+
+- None of the tools for agents opens this page or runs your code.
+- Before a file or a text goes to an agent, Chevron looks for every key it keeps, also as it is written in a web address or in base64, and takes it out.
+- A file with such a key can't be pushed to GitHub, shared with the team or deployed. If the key has fewer than 12 characters, Chevron only warns you, because it could be part of an ordinary word.
+
+**What Chevron can't prevent**
+
+- An agent with a terminal of its own works under your account. It could ask Windows for the keys. Start it with [nothing but Chevron's tools](#agents).
+- Your scripts do get the keys. Read a script from an agent before you run it.
+- A key with fewer than six characters can't be told apart from ordinary text, so Chevron doesn't look for it.
+- On Linux, agents talk to a program of their own that doesn't know your keys. It only takes out lines that look like a password or a key.
+
+**How far this is tested:** OAuth has only been tried with a pretend provider on the same computer, not with Microsoft, Google, GitHub or any other. The tests keep keys in memory. One test uses the real Credential Manager with a made-up key, and it has not been run yet: `cargo test a_key_is_really_kept -- --ignored`.
+
+## What may leave this computer
+
+Everything that Chevron sends to an agent, to the team's folder, to Posit Connect, to GitHub or to a service with plans is checked by one library, in the folder `dataflow`. In short:
+
+- Agents never get data files or results. They get code and text without passwords and without numbers that point at a person.
+- Data goes to the team, to a server or to GitHub only if you chose it. Files with passwords or keys never go.
+- Every key from [Integrations](#integrations) is looked for by its exact value.
+- Azure DevOps, TeamDynamix and Wrike get only the changes you ticked, never a file.
+- **What Left This Computer…** in the list of commands shows what went where, and what was refused.
+- An organisation can make the rules stricter in `defaults.json`.
+
+It can't recognise people's names in a text. [dataflow/README.md](dataflow/README.md) has the full table, the rules and the limits.
+
+## Projects
+
+**New Project…** asks for a name, one sentence about it, what should be ready first, and a kind: R, Python, empty or [from GitHub](#github). For the first three it shows every folder and file it will create, writes only those and starts no program.
+
+| Created | What belongs there |
+|---|---|
+| `data/raw` | Original data. Never edit it. |
+| `data/clean` | Data made by the scripts. |
+| `scripts` | Numbered in the order they run. |
+| `output` | Tables and plots. The scripts can make them again. |
+| `README.md` | Your sentence. Memory Alpha and agents use it as the project's description. |
+| `board` | The first milestone, if you named one. |
+| `.gitignore` | Keeps `/data/` out of git and out of Memory Alpha. |
+
+A Python project also gets a `requirements.txt`.
+
+Projects go into `Projects` in Chevron's own folder. That is the folder the program is in, or this folder while you build it from source. If Chevron is installed where programs usually go, such as `Program Files` or `/usr`, it uses `Chevron` in your home folder instead. **Change…** in the New Project window picks another folder.
+
+The project's name at the top of the files opens a list of all projects.
+
+## GitHub
+
+Chevron works with github.com and with GitHub Enterprise. It uses the Git that is installed on this computer.
+
+**Start from a repository.** Choose **From GitHub** in the New Project window, and paste the address of the repository's page. `team/project` is enough for the server you used last. You get every file and the whole history. If the project has no board yet, the first milestone goes on a new one.
+
+**Publish a project.** On the Git page, choose **Start a History**, commit, and then **Publish to GitHub…**. Chevron opens the page where you make the repository, and you paste its address.
+
+**The Git page** (Ctrl+Shift+G) has everything else:
+
+- Tick the files for a commit, and open a file to see its changes. If the changes came from a task on the board, its name is suggested as the message.
+- **Pull** and **Push** say how many commits are waiting. Other branches are under **Branch**.
+- If a pull changes the same lines as you did, the page lists those files. Decide in the editor and commit, or go back to how it was.
+- Chevron never overwrites what is on the server.
+
+**Signing in.** Git opens a window of its own when it needs you to sign in, and remembers you. Chevron never sees your password. If Git doesn't know your name and email address yet, the first commit asks for them, and they apply to all your projects.
+
+**Before anything leaves.** A push sends every version of every file in your commits, and people keep what they already have. So Chevron looks at all of them first:
+
+- Files for passwords or keys, such as `.Renviron`, can't be committed here. If a commit from elsewhere contains one, Chevron doesn't push.
+- Files that may hold data are not ticked, and neither are files with a line that looks like a password. If a commit contains one, Chevron shows its name before the push and asks.
+
+Commits made in a terminal are checked too when you push them here. A push from a terminal is not.
+
+**Projects that start programs.** A project's own Git settings and hooks can start programs on your computer. Chevron lists them and waits for your yes before it uses Git in that project.
+
+**How far this is tested:** with the real Git, against a pretend server in a folder on the same computer: copying, committing, pushing, pulling, publishing, and changes to the same lines. It has not been tried with github.com or GitHub Enterprise, so signing in is untested. A list of your repositories, issues and pull requests are not included.
+
+## Explorer
+
+The explorer shows every folder on this computer and on shared drives. It also takes the place of the system's windows for opening and saving.
+
+- Type to filter the folder. Type or paste a path to go there.
+- Drag files onto a folder, or use Cut, Copy and Paste. F2 renames, and Ctrl+Z takes back the last change.
+- Nothing is replaced without asking. A copy gets a new name instead.
+- Delete puts files into the Recycle Bin. On a drive without one, such as a shared drive, the files stay where they are: Chevron never deletes anything for good.
+- **Open as Project** in the bottom row opens the folder you are looking at.
+
+## Shared projects
+
+A team can work in the same project. There is no server: the projects are ordinary folders in a place that everyone can open, such as a shared drive. **Team Folder…** in the list of commands sets that place.
+
+- **Share Project with Team…** copies a project there. It lists what goes and what stays. Data and results stay with you unless you decide otherwise.
+- Chevron shows who else is in the project and which file they have open.
+- When two people change different lines of a file, saving combines both. When they change the same lines, Chevron asks. **Keep Both** saves your version beside theirs.
+- To show who is there, each Chevron keeps a small file in `.chevron/people` inside the project. It holds your name and the name of the open file, and goes away when you leave.
+
+Changes appear after about eight seconds, not letter by letter. Everyone who can open the folder can read the projects in it.
+
+**A folder for everyone.** To give every copy of Chevron the same team folder, put a file named `defaults.json` next to the program:
+
+```json
+{ "team": { "windows": "S:/Team/Chevron Projects", "linux": "/srv/team/Chevron Projects" } }
+```
+
+Chevron makes the last folder in that path when the first project is shared, and nothing above it. Anyone can choose another folder, or none.
+
+## Deploy to Posit Connect
+
+The **Deploy** button appears at the top as soon as a project has something that Posit Connect can run:
+
+| In the project | Recognised by |
+|---|---|
+| Shiny in R, Plumber | `app.R`, `server.R`, `plumber.R` |
+| Shiny in Python, Streamlit, Dash, Gradio, FastAPI, Flask | The Python file that makes the app |
+| Quarto, R Markdown | Each `.qmd` and `.Rmd`, or `index.qmd` with `_quarto.yml` |
+| Finished pages | `.html` |
+
+Notebooks can't be deployed yet.
+
+1. The first time, enter the address of your server and an API key. You make the key on the server, under your name. Windows keeps it in the Credential Manager. On Linux, Chevron forgets it when you close it.
+2. Chevron lists every file with a tick if it goes. Code goes. Files that may hold data stay until you tick them, and files with passwords or keys never go. A list below the files says what could go wrong, such as code that reads a file which stays behind.
+3. Nothing leaves this computer before you press **Deploy**. A new app can only be opened by you, until you decide otherwise on the server. The next time, the button says **Update** and replaces the same app.
+
+**Automation.** "Automate Posit Connect…" in the list of commands offers two ways to use the same connection without the window:
+
+- **In your scripts.** A switch gives the address and key to R and Python as `CONNECT_SERVER` and `CONNECT_API_KEY`, the names that Posit's own packages look for. It is off, and each project has its own switch. The key goes to the session, never into a file.
+- **On a schedule.** `chevron deploy <folder>` deploys without a window, for the Task Scheduler or a build server. It uses the key that Windows keeps, or the same two variables. The first time, use the Deploy button or name the app with `--content`. The command sends the files you chose in the window. If there is anything you would have to decide, it stops and says so.
+
+```
+chevron deploy "C:/Projects/Flu Watch" [--file app.R] [--content <id of the app on the server>]
+```
+
+**Packages.** For R, the server gets the list of packages your code uses, with the versions installed here. They have to be installed on this computer, from CRAN, Bioconductor or GitHub. For Python, `requirements.txt` counts. Without one, Chevron makes a list from your imports for the upload. It asks you about packages it does not know, because anyone can publish a package under the name of your own file.
+
+Chevron finds all of this in the folders of R and Python, and starts neither. It talks to the server over Windows' own web connection, which uses your organisation's proxy and certificates. On Linux it uses `curl`.
+
+**How far this is tested:** against a pretend server on the same computer, not yet against a real Posit Connect.
+
+## Memory Alpha
+
+What you learn in one project helps with the next. Chevron reads your projects and your notes. When you give an agent a task, it adds the few passages that fit. It is off until you turn it on.
+
+**Notes** are ordinary Markdown files in one folder, which can be an Obsidian vault or notes saved from Nevisel.
+
+- `[[Name]]` links to another note or to a project. Type `[[` to choose from a list.
+- `#tag` groups notes. Opening a tag shows its notes.
+- A link to a note that does not exist yet starts that note.
+- **Keep as Note…** under an agent's answer saves it for every later project.
+
+**The page** has a search over everything and two maps. **Links** shows projects, notes, tags and notes you have not written yet. **Clusters** shows which projects belong together. Every project in Chevron's `Projects` folder is included by itself.
+
+### Clusters and the small world
+
+- **Ties.** Two projects are tied when they are about the same things, or when a note links to both. Resemblance is the cosine of their tf-idf word weights. Each project is tied to at most the three it resembles most, if the resemblance is 0.1 or more. Common words and words found in most programs don't count.
+- **Clusters** come from the Louvain method: the best of ten runs. Each cluster is named after the words its projects share.
+- **Small world.** From 12 connected projects on, Chevron measures clustering and the average number of steps between projects. It compares both with 100 random networks in which each project keeps its number of ties.
+
+| Result | When |
+|---|---|
+| Small world | Fewer than 5 of the random networks are as clustered, the index is above 1, and the steps are at most twice those by chance |
+| Clusters far apart | As above, but with more steps |
+| No more than chance | Everything else |
+
+The index is (clustering / clustering by chance) / (steps / steps by chance). Networks built from resemblance tend to be clustered, so the result describes your projects and proves nothing. `cargo test network` checks the measures against the published ones for Zachary's karate club.
+
+**What an agent gets** for a task:
+
+1. Up to five passages: the best matches from other projects, a note about the project each one comes from, and up to two notes that link to the project you are in.
+2. Once for each conversation, the names of your other projects and one line about each.
+
+The conversation lists all of it under "Shared from Memory Alpha", and each passage opens to show its exact text.
+
+**Every passage has its age**, for you and for the agent. An agent is told that the newer one of two passages that disagree is more likely to be right, and that an old one is worth a check. The age is the date of the file. A project that was copied or cloned yesterday therefore looks new.
+
+**What stays private:**
+
+- Data files are never read. `readable` in `src/memory.rs` lists what may be read, and csv, json, xlsx, txt, log and html are not on it. Neither are files listed in `.gitignore` or the output of notebooks.
+- Passwords, keys, Social Security numbers, and labelled dates of birth and medical record numbers are taken out before anything is shared. This is pattern matching. It cannot recognise names, so don't rely on it for patient information.
+- Each project has a switch, and so do your notes. An agent sees nothing of a project that is switched off, even if its folder lies inside another project.
+- The search runs on this computer. Only an agent that you connected can ask it something.
+
+## Tests
+
+| Kind | How to run it | What it does |
+|---|---|---|
+| Smoke | `cargo test smoke` | Opens every screen, dialog and command at several window sizes |
+| Regression | `cargo test --workspace` | Clicks and types in the real interface, then checks the screen and the files on disk. Also tests the data library. |
+| UAT | see below | Photographs every screen of the real app into `uat/`, for a person to review |
+
+On Windows, set `CHEVRON_SHOTS` to the full path of an existing folder, then run `cargo run --features shot`. On Linux, run `scripts/linux.sh uat`.
+
+`scripts/test-agents.sh` checks the connection with the agents on this computer. It doesn't change your settings for them.
+
+The Git tests need Git. They use settings and folders of their own, and no network.
+
+Tests that start real programs, such as R, Python or a shell, are left out of a plain `cargo test`, because security software may report them. `cargo test -- --ignored with_the_installed` runs them. `with_the_installed_ssh` needs a `cargo build` before it.
+
+`CHEVRON_FIRST=40` starts the pictures at scene 40, which is where Memory Alpha begins. Its projects are made up, and are written to `target/uat-demo/`. `CHEVRON_LAST=38` stops after scene 38.
+
+## When Chevron uses the network
+
+Only for Posit Connect, GitHub, Azure DevOps, TeamDynamix, Wrike, your servers and the OAuth providers you enter, and only once you connect them. Installing code help uses it too, after you choose Install. Agents use it by themselves.
+
+## Fonts
+
+EB Garamond, Inter and Geist Mono are included under the SIL Open Font License. The licences are in `assets/fonts`.

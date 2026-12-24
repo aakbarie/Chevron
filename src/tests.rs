@@ -1,0 +1,6311 @@
+//! Drives the real interface without a window: finds things by their label, clicks, types,
+//! and checks what ends up on screen and on disk.
+
+use std::fs;
+use std::time::{Duration, Instant, SystemTime};
+
+use dataflow::{Flow, Journal, Rules};
+use eframe::egui::{self, Context, Event, Key, Modifiers, PointerButton, RawInput, Rect, ViewportCommand, ViewportEvent, ViewportId, pos2, vec2};
+
+use crate::agent::{Agent, Entry, Message, Request, Verdict};
+use crate::app::{App, Command, Dialog, Pick};
+use crate::editor;
+use crate::explorer::{Done, Order, Preview, Which, Work};
+use crate::history::{self, History};
+use crate::machine::Machine;
+use crate::machine::tests::TempDir;
+use crate::memory::same_path;
+use crate::running::Starting;
+use crate::session::{Language, Output, Session, State, recording};
+use crate::settings::Settings;
+use crate::mail::{Answer, Letter, Mailbox, What};
+use crate::theme::Appearance;
+use crate::{theme, view};
+
+struct Ui {
+    ctx: Context,
+    app: App,
+    time: f64,
+    size: egui::Vec2,
+    dir: TempDir,
+    /// Labels and places of everything on screen in the last frame.
+    nodes: Vec<(String, Rect)>,
+    commands: Vec<ViewportCommand>,
+    /// What was put on the clipboard last.
+    copied: String,
+    /// Every page that would have been opened in the browser.
+    opened: Vec<String>,
+}
+
+impl Ui {
+    /// An editor with a small project open: `main.rs`, `notes.txt` and `src/lib.rs`.
+    fn new() -> Self {
+        let mut ui = Self::empty();
+        ui.write("main.rs", "fn main() {\n    let a = 1;\n    let b = a;\n}\n");
+        ui.write("notes.txt", "alpha\nbeta\nAlpha beta\n");
+        fs::create_dir(ui.dir.0.join("src")).unwrap();
+        ui.write("src/lib.rs", "pub fn lib() {}\n");
+        ui.app.open_folder(&ui.ctx, ui.dir.0.to_string_lossy().into());
+        ui.settle();
+        ui
+    }
+
+    fn empty() -> Self {
+        let ctx = Context::default();
+        theme::install(&ctx, Appearance::Light);
+        ctx.enable_accesskit();
+        let mut settings = Settings::default();
+        settings.animations = false;
+        let dir = TempDir::new();
+        settings.home = Some(dir.0.join("Projects").to_string_lossy().into_owned());
+        let mut ui = Self {
+            ctx,
+            app: App::new(settings),
+            time: 0.0,
+            size: vec2(1280.0, 800.0),
+            dir,
+            nodes: Vec::new(),
+            commands: Vec::new(),
+            copied: String::new(),
+            opened: Vec::new(),
+        };
+        ui.settle();
+        ui
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        fs::write(self.dir.0.join(name), text).unwrap();
+    }
+
+    fn disk(&self, name: &str) -> String {
+        fs::read_to_string(self.dir.0.join(name)).unwrap()
+    }
+
+    /// Change a file the way another program would, some time later.
+    fn write_elsewhere(&self, name: &str, text: &str) {
+        self.write(name, text);
+        let file = fs::File::options().write(true).open(self.dir.0.join(name)).unwrap();
+        file.set_modified(SystemTime::now() + Duration::from_secs(5)).unwrap();
+    }
+
+    fn frame(&mut self, events: Vec<Event>) {
+        self.frame_with(events, false);
+    }
+
+    fn frame_with(&mut self, events: Vec<Event>, close: bool) {
+        self.time += 1.0 / 60.0;
+        let mut input = RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), self.size)), time: Some(self.time), events, ..Default::default() };
+        if close {
+            input.viewports.entry(ViewportId::ROOT).or_default().events.push(ViewportEvent::Close);
+        }
+        let app = &mut self.app;
+        let mut output = self.ctx.run_ui(input, |ui| view::draw(app, ui));
+        // Nothing is painted here, and egui complains if textures are ignored by accident.
+        output.textures_delta.clear();
+        for command in std::mem::take(&mut output.platform_output.commands) {
+            match command {
+                egui::OutputCommand::CopyText(text) => self.copied = text,
+                egui::OutputCommand::OpenUrl(page) => self.opened.push(page.url),
+                _ => {}
+            }
+        }
+        self.commands = output.viewport_output.into_values().flat_map(|v| v.commands).collect();
+        if let Some(update) = output.platform_output.accesskit_update {
+            let place = |b: egui::accesskit::Rect| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32));
+            let text = |n: &egui::accesskit::Node| n.label().or(n.value()).map(str::to_owned);
+            self.nodes = update.nodes.iter().filter_map(|(_, n)| Some((text(n)?, place(n.bounds()?)))).collect();
+        }
+    }
+
+    /// Let background work and focus changes finish.
+    fn settle(&mut self) {
+        let start = Instant::now();
+        self.frame(vec![]);
+        while self.app.busy > 0 || self.app.dial.is_some() || self.app.memory.busy() || self.app.team_is_busy() || self.app.board_is_busy() || self.app.overview_is_busy() || self.app.services_are_busy() || self.app.git_is_busy() || self.app.search_is_busy() || self.app.help_is_busy() || self.app.errands.busy() || self.previewing() {
+            assert!(start.elapsed() < Duration::from_secs(60), "background work did not finish");
+            // Each frame counts as a moment for messages that go away again, so long waits need longer pauses.
+            std::thread::sleep(if start.elapsed() < Duration::from_millis(200) { Duration::from_millis(1) } else { Duration::from_millis(25) });
+            self.frame(vec![]);
+        }
+        for _ in 0..3 {
+            self.frame(vec![]);
+        }
+    }
+
+    /// Whether the explorer still reads what it will show beside the list.
+    fn previewing(&self) -> bool {
+        matches!(&self.app.explorer.preview, Some((_, Preview::Nothing(text))) if text.is_empty())
+    }
+
+    fn asked_for(&self) -> Option<Pick> {
+        self.app.picker.as_ref().map(|p| p.pick)
+    }
+
+    fn press(&mut self, modifiers: Modifiers, key: Key) {
+        let event = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+        self.frame(vec![event(true)]);
+        self.frame(vec![event(false)]);
+        self.settle();
+    }
+
+    fn ctrl(&mut self, key: Key) {
+        self.press(Modifiers::COMMAND | Modifiers::CTRL, key);
+    }
+
+    fn typing(&mut self, text: &str) {
+        for c in text.chars() {
+            self.frame(vec![Event::Text(c.into())]);
+        }
+        self.settle();
+    }
+
+    fn sees(&self, label: &str) -> bool {
+        self.nodes.iter().any(|(l, _)| l == label)
+    }
+
+    fn click(&mut self, label: &str) {
+        let Some((_, rect)) = self.nodes.iter().rfind(|(l, _)| l == label) else {
+            let all: Vec<_> = self.nodes.iter().map(|(l, _)| l).collect();
+            panic!("nothing called {label:?} on screen, only {all:?}");
+        };
+        self.click_at(rect.center());
+    }
+
+    /// Wait until the page has stopped gliding.
+    fn rest(&mut self) {
+        for _ in 0..200 {
+            let before: Vec<_> = self.nodes.iter().map(|n| n.1).collect();
+            self.frame(vec![]);
+            if self.nodes.iter().map(|n| n.1).eq(before) {
+                return;
+            }
+        }
+        panic!("the page never rests");
+    }
+
+    fn click_at(&mut self, pos: egui::Pos2) {
+        let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        self.frame(vec![Event::PointerMoved(pos)]);
+        self.frame(vec![button(true)]);
+        self.frame(vec![button(false)]);
+        self.settle();
+    }
+
+    fn open(&mut self, name: &str) {
+        let path = Machine::Local.join(&self.dir.0.to_string_lossy(), name);
+        self.app.open(&self.ctx, path);
+        self.settle();
+    }
+
+    fn text(&mut self) -> String {
+        self.app.active_doc().expect("a document is open").text.clone()
+    }
+
+    fn cursor(&mut self) -> std::ops::Range<usize> {
+        self.app.active_doc().expect("a document is open").cursor.clone()
+    }
+
+    fn go(&mut self, at: usize) {
+        let doc = self.app.active_doc().unwrap();
+        doc.jump = Some(at..at);
+        doc.focus = true;
+        self.settle();
+    }
+
+    /// Connect a pretend agent and give it a task.
+    fn ask(&mut self, text: &str) {
+        if self.app.agents.connected.is_empty() {
+            self.app.agents.connected = vec![Agent::Claude, Agent::Copilot];
+        }
+        self.app.run(&self.ctx.clone(), Command::AskAgent);
+        self.settle();
+        self.typing(text);
+        self.press(Modifiers::NONE, Key::Enter);
+    }
+
+    /// Open a file and put a pretend session behind it, which repeats each request as its result.
+    fn echo(&mut self, language: Language, name: &str, text: &str) {
+        use std::io::{BufRead, BufReader, Write, pipe};
+        self.write(name, text);
+        self.open(name);
+        let (requests, input) = pipe().unwrap();
+        let (output, mut replies) = pipe().unwrap();
+        std::thread::spawn(move || {
+            let desk = crate::table::pretend::Desk::new(include_str!("../assets/run/samples/cars.csv"));
+            // Code that is debugged pauses at its second line, in a function that the fifth line called.
+            let mut debugged: Option<(String, String, usize)> = None;
+            let mut frame = "0".to_owned();
+            for request in BufReader::new(requests).lines().map_while(Result::ok) {
+                let parts: Vec<&str> = request.split('\t').collect();
+                if parts.get(1) == Some(&"debug") {
+                    debugged = Some((parts[0].to_owned(), parts[2].to_owned(), 2));
+                }
+                let paused = |why: &str, (_, path, line): &(String, String, usize)| format!("\u{1e}paused {why}\\n{line}\\touter\\t{path}\\n5\\t\\t{path}\n", path = path.replace("\\\\", "\\\\"));
+                let _ = match parts[..] {
+                    [_, "marks", ..] => Ok(()),
+                    [_, "debug", _, _, code] => {
+                        let why = if code.contains("fail") { "\u{1e}error it broke\n" } else { "" };
+                        write!(replies, "\u{1e}out before\\n\n{why}{}", paused(if why.is_empty() { "stop" } else { "error" }, debugged.as_ref().unwrap()))
+                    }
+                    [_, "frame", _, _, which] => {
+                        frame = which.to_owned();
+                        Ok(())
+                    }
+                    [_, "names", ..] if debugged.is_some() => {
+                        let name = if frame == "0" { "inside" } else { "outside" };
+                        write!(replies, "\u{1e}names value\\t{name}\\tint\\t\\t{}\\t\n", debugged.as_ref().unwrap().2)
+                    }
+                    [_, "go", _, _, how] => {
+                        frame = "0".to_owned();
+                        let (id, _, line) = debugged.as_mut().expect("nothing is paused");
+                        *line += 1;
+                        if how == "on" {
+                            let end = format!("\u{1e}out after\\n\n\u{1e}done {id}\n");
+                            debugged = None;
+                            write!(replies, "{end}")
+                        } else {
+                            write!(replies, "{}", paused("step", debugged.as_ref().unwrap()))
+                        }
+                    }
+                    ["stop"] if debugged.is_some() => write!(replies, "\u{1e}error Stopped\n\u{1e}done {}\n", debugged.take().unwrap().0),
+                    // It knows of one table.
+                    [_, "names", ..] => write!(replies, "\u{1e}names {}\n", crate::session::escape(&desk.line("sample"))),
+                    [_, kind @ ("table" | "about"), name, _, code] => {
+                        let code = crate::session::unescape(code);
+                        let nothing = || ("nothing", format!("{}\nIt is not there any more.", code.lines().next().unwrap_or_default()));
+                        let (kind, text) = if name == "sample" { desk.answer(kind, &code) } else { nothing() };
+                        write!(replies, "\u{1e}{kind} {}\n", crate::session::escape(&text))
+                    }
+                    [id, kind, _, _, code] if code != "wait" => write!(replies, "\u{1e}out {kind} <{code}>\n\u{1e}done {id}\n"),
+                    // Asked to stop what never answered.
+                    [_] => write!(replies, "\u{1e}error Stopped\n\u{1e}done 1\n"),
+                    _ => Ok(()),
+                };
+            }
+        });
+        let folder = self.dir.0.to_string_lossy().into_owned();
+        self.app.sessions.push(Session::pretend(language, folder, input, output, || {}));
+    }
+
+    /// Let running code finish.
+    fn finish(&mut self) {
+        let start = Instant::now();
+        while self.app.code_is_running() {
+            assert!(start.elapsed() < Duration::from_secs(20), "the code did not finish");
+            std::thread::sleep(Duration::from_millis(1));
+            self.frame(vec![]);
+        }
+        self.settle();
+    }
+
+    /// Everything the pretend sessions printed.
+    fn printed(&self) -> Vec<String> {
+        let runs = self.app.sessions.iter().flat_map(|s| &s.runs);
+        let text = |o: &Output| match o {
+            Output::Text(t) | Output::Note(t) | Output::Error(t) => t.clone(),
+            Output::Picture(_) => "a picture".into(),
+        };
+        runs.flat_map(|r| r.output.iter().map(text)).collect()
+    }
+
+    /// Three projects and Memory Alpha. The new project `fresh` is open.
+    fn with_memory() -> Self {
+        let mut ui = Self::empty();
+        ui.make("weather/README.md", "# Weather\n\nForecasts for the coast.\n");
+        ui.make("weather/clean.py", &format!("{}def drop_duplicate_stations(frame):\n    # Stations report twice around midnight.\n    return frame\n", "x = 1\n".repeat(60) + "\n"));
+        ui.make("clinic/visits.R", "load_visits <- function() 1\n");
+        ui.make("clinic/patients.csv", "zebra,1950-01-01\n");
+        ui.make("fresh/main.py", "print(1)\n");
+        ui.app.settings.recent = vec![ui.at("weather"), ui.at("clinic")];
+        ui.app.turn_on_memory(&ui.ctx.clone(), ui.at("notes"));
+        ui.app.open_folder(&ui.ctx.clone(), ui.at("fresh"));
+        ui.settle();
+        ui
+    }
+
+    /// Notice projects that were created by the test itself.
+    fn look(&mut self) {
+        self.app.look_for_projects(&self.ctx.clone());
+        let there = fs::read_dir(self.dir.0.join("Projects")).unwrap().count();
+        let start = Instant::now();
+        while self.app.projects.len() != there {
+            assert!(start.elapsed() < Duration::from_secs(20), "projects were not noticed");
+            std::thread::sleep(Duration::from_millis(1));
+            self.frame(vec![]);
+        }
+        self.settle();
+    }
+
+    fn at(&self, name: &str) -> String {
+        self.dir.0.join(name).to_string_lossy().into_owned()
+    }
+
+    fn make(&self, name: &str, text: &str) {
+        fs::create_dir_all(self.dir.0.join(name).parent().unwrap()).unwrap();
+        self.write(name, text);
+    }
+
+    /// What was sent to an agent along with the last question.
+    fn context(&self) -> &str {
+        let last = self.app.agents.outbox.iter().rev().find_map(|r| if let Request::Ask { context, .. } = r { Some(context.as_ref().map_or("", |c| c.look())) } else { None });
+        last.expect("something was asked")
+    }
+
+    /// Every question so far: its task, the agent, the text and whether Memory Alpha added something.
+    fn asked(&self) -> Vec<(u64, Agent, &str, bool)> {
+        let all = self.app.agents.outbox.iter();
+        all.filter_map(|r| if let Request::Ask { task, agent, text, context, .. } = r { Some((*task, *agent, text.look().as_str(), context.is_some())) } else { None }).collect()
+    }
+
+    /// Something the agent says about the current task.
+    fn hear(&mut self, message: Message) {
+        let id = self.app.agents.current.unwrap();
+        self.app.hear(&self.ctx.clone(), id, message);
+        self.settle();
+    }
+
+    /// Something the agent proposes for the current task.
+    fn propose(&mut self, path: &str, text: &str) {
+        self.post(What::File { name: path.into(), text: text.into() });
+    }
+
+    fn post(&mut self, what: What) {
+        let current = self.app.agents.current.unwrap();
+        let task = self.app.agents.task(current).unwrap();
+        let (agent, root, by) = (task.who.name().to_owned(), task.root.clone(), Some(task.token.clone()));
+        self.send(Letter { id: Mailbox::new_id(), agent, by, root, why: String::new(), task: None, what, answer: Answer::Waiting, checks: None });
+    }
+
+    fn send(&mut self, letter: Letter) {
+        let mailbox = self.app.outside.mailbox.get_or_insert_with(|| Mailbox { folder: self.dir.0.join("Agents") }).clone();
+        mailbox.post(&letter).unwrap();
+        self.app.receive(&self.ctx.clone(), mailbox.all());
+        self.settle();
+    }
+
+    fn verdicts(&self) -> Vec<Verdict> {
+        self.app.agents.tasks.iter().flat_map(|t| &t.changes).map(|c| c.verdict).collect()
+    }
+
+    fn titles(&self) -> Vec<String> {
+
+        self.app.docs.iter().map(|d| d.title()).collect()
+    }
+
+    fn message(&self) -> &str {
+        self.app.notice.as_ref().map_or("", |n| &n.text)
+    }
+}
+
+// ---- Smoke tests: does everything open without crashing?
+
+#[test]
+fn smoke_every_screen_at_every_size() {
+    for size in [vec2(720.0, 460.0), vec2(1280.0, 800.0), vec2(3840.0, 2160.0), vec2(200.0, 120.0)] {
+        let mut ui = Ui::empty();
+        ui.size = size;
+        ui.settle();
+        let mut ui = Ui { size, ..Ui::new() };
+        ui.open("main.rs");
+        ui.ctrl(Key::F);
+        ui.typing("a");
+        for query in ["", ">", ":", "main", ">zzzz"] {
+            ui.app.run(&ui.ctx.clone(), Command::GoToFile);
+            ui.app.palette.as_mut().unwrap().query = query.into();
+            ui.settle();
+            ui.press(Modifiers::NONE, Key::Escape);
+        }
+        let id = ui.app.active.unwrap();
+        ui.ask("Do something");
+        for message in [Message::Say("Fine. ".repeat(80)), Message::Step("Read main.rs".into()), Message::Failed("It broke".into())] {
+            ui.hear(message);
+        }
+        ui.propose("main.rs", &"long line ".repeat(500));
+        ui.propose("new/file.rs", "a\nb\n");
+        ui.app.run(&ui.ctx.clone(), Command::ReviewChanges);
+        ui.settle();
+        ui.press(Modifiers::NONE, Key::Escape);
+        assert!(ui.app.review.is_none());
+        for dialog in [Dialog::Close(id), Dialog::Quit, Dialog::Conflict(id), Dialog::Create { parent: "x".into(), folder: true, name: String::new() }] {
+            ui.app.dialog = Some(dialog);
+            ui.settle();
+            ui.app.dialog = None;
+        }
+    }
+}
+
+#[test]
+fn smoke_every_command_with_and_without_a_file() {
+    for command in Command::ALL {
+        for with_file in [false, true] {
+            let mut ui = if with_file { Ui::new() } else { Ui::empty() };
+            if with_file {
+                ui.open("main.rs");
+            }
+            ui.app.run(&ui.ctx.clone(), *command);
+            ui.settle();
+        }
+    }
+}
+
+#[test]
+fn smoke_odd_documents_can_be_shown_and_edited() {
+    let long_line = "x".repeat(20_000);
+    let many_lines = "let x = 1; // hello\n".repeat(5_000);
+    for text in ["", "\n", "\n\n\n", "日本語 🚀 é\u{301}\nنص", "\t\ta\tb", &long_line, &many_lines] {
+        let mut ui = Ui::new();
+        ui.write("odd.rs", text);
+        ui.open("odd.rs");
+        let end = text.chars().count();
+        ui.go(end);
+        ui.typing("z");
+        assert_eq!(ui.text(), format!("{text}z"));
+        ui.go(0);
+        ui.press(Modifiers::NONE, Key::Tab);
+        assert!(ui.text().ends_with('z'));
+    }
+}
+
+// ---- Regression tests: does it still do the right thing?
+
+#[test]
+fn open_from_the_palette_edit_and_save() {
+    let mut ui = Ui::new();
+    ui.ctrl(Key::P);
+    ui.typing("notes");
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert_eq!(ui.titles(), ["notes.txt"]);
+    ui.typing("new ");
+    assert!(ui.app.active_doc().unwrap().dirty);
+    assert_eq!(ui.disk("notes.txt"), "alpha\nbeta\nAlpha beta\n", "nothing is written before saving");
+    ui.ctrl(Key::S);
+    assert_eq!(ui.disk("notes.txt"), "new alpha\nbeta\nAlpha beta\n");
+    assert!(!ui.app.active_doc().unwrap().dirty);
+    assert_eq!(ui.message(), "Saved notes.txt");
+}
+
+#[test]
+fn enter_tab_and_comment_keys_understand_code() {
+    let mut ui = Ui::new();
+    ui.open("main.rs");
+    ui.go(11);
+    ui.press(Modifiers::NONE, Key::Enter);
+    ui.typing("x");
+    assert!(ui.text().starts_with("fn main() {\n    x\n    let a"), "{:?}", ui.text());
+    ui.press(Modifiers::NONE, Key::Tab);
+    assert!(ui.text().contains("    x   \n"), "tab goes to the next stop: {:?}", ui.text());
+    ui.press(Modifiers::SHIFT, Key::Tab);
+    assert!(ui.text().contains("{\nx   \n"), "{:?}", ui.text());
+    ui.ctrl(Key::Slash);
+    assert!(ui.text().contains("{\n// x   \n"), "{:?}", ui.text());
+}
+
+#[test]
+fn undo_and_redo_cover_typing_and_smart_edits() {
+    let mut ui = Ui::new();
+    ui.open("main.rs");
+    let original = ui.text();
+    ui.go(0);
+    ui.time += 5.0;
+    ui.settle();
+    ui.ctrl(Key::Slash);
+    let commented = ui.text();
+    assert_ne!(commented, original);
+    ui.time += 5.0;
+    ui.settle();
+    ui.ctrl(Key::Z);
+    assert_eq!(ui.text(), original);
+    assert!(!ui.app.active_doc().unwrap().dirty, "back to what is on disk");
+    ui.ctrl(Key::Y);
+    assert_eq!(ui.text(), commented);
+}
+
+#[test]
+fn find_counts_steps_and_wraps_without_touching_the_text() {
+    let mut ui = Ui::new();
+    ui.open("notes.txt");
+    let before = ui.text();
+    ui.ctrl(Key::F);
+    ui.typing("alpha");
+    assert!(ui.sees("2 results"));
+    for (place, range) in [("1 of 2", 0..5), ("2 of 2", 11..16), ("1 of 2", 0..5)] {
+        ui.press(Modifiers::NONE, Key::Enter);
+        assert!(ui.sees(place), "{place}");
+        assert_eq!(ui.cursor(), range);
+    }
+    ui.press(Modifiers::SHIFT, Key::Enter);
+    assert_eq!(ui.cursor(), 11..16);
+    assert_eq!(ui.text(), before);
+    ui.typing("zz");
+    assert!(ui.sees("No results"));
+    ui.press(Modifiers::NONE, Key::Escape);
+    assert!(ui.app.find.is_none(), "escape closes the find bar");
+    ui.typing("!");
+    assert_ne!(ui.text(), before, "the keyboard is back in the editor");
+}
+
+#[test]
+fn find_results_follow_edits() {
+    let mut ui = Ui::new();
+    ui.open("notes.txt");
+    ui.ctrl(Key::F);
+    ui.typing("alpha");
+    ui.go(0);
+    ui.typing("alpha ");
+    assert_eq!(ui.app.find.as_ref().unwrap().hits.len(), 3);
+}
+
+#[test]
+fn replacing_goes_one_by_one_or_all_at_once_and_can_be_undone() {
+    let mut ui = Ui::new();
+    ui.open("notes.txt");
+    let before = ui.text();
+    ui.ctrl(Key::H);
+    ui.typing("alpha");
+    ui.app.find.as_mut().unwrap().with = Some("gamma".into());
+    ui.click("Replace");
+    assert_eq!(ui.text(), before, "the first click only shows what is going to change");
+    ui.click("Replace");
+    assert_eq!(ui.text(), "gamma\nbeta\nAlpha beta\n");
+    assert_eq!(ui.cursor(), 11..16, "and goes on");
+    ui.click("Match Large and Small Letters");
+    assert!(ui.sees("No results"));
+    ui.click("Match Large and Small Letters");
+    ui.app.find.as_mut().unwrap().query.text = "a".into();
+    ui.settle();
+    ui.click("Replace All");
+    assert_eq!(ui.text(), "ggammammgamma\nbetgamma\ngammalphgamma betgamma\n");
+    assert_eq!(ui.message(), "Replaced 6 places");
+    ui.press(Modifiers::NONE, Key::Escape);
+    ui.click("Close Find");
+    ui.ctrl(Key::Z);
+    assert_eq!(ui.text(), "gamma\nbeta\nAlpha beta\n");
+    ui.ctrl(Key::H);
+    let find = ui.app.find.as_mut().unwrap();
+    (find.query.text, find.query.pattern) = ("(".into(), true);
+    ui.settle();
+    assert!(ui.sees("Not a pattern"));
+    ui.click("Replace All");
+    assert_eq!(ui.text(), "gamma\nbeta\nAlpha beta\n");
+}
+
+/// The words in the row under the search box.
+fn found(ui: &Ui) -> Vec<String> {
+    ui.app.search.found.iter().flat_map(|f| f.lines.iter().map(|l| format!("{}:{} {}", f.name, l.line + 1, l.text))).collect()
+}
+
+#[test]
+fn the_whole_project_can_be_searched_and_changed() {
+    let mut ui = Ui::new();
+    ui.write(".gitignore", "secret/\n");
+    ui.make("secret/a.txt", "alpha\n");
+    ui.make("sub/windows.txt", "one\r\nALPHA two alpha\r\n");
+    ui.make("sub/picture.png", "alpha\0");
+    ui.open("main.rs");
+    let doc = ui.app.active_doc().unwrap();
+    doc.text.push_str("// alpha, not saved\n");
+    doc.touch();
+    ui.press(Modifiers::COMMAND | Modifiers::CTRL | Modifiers::SHIFT, Key::F);
+    ui.typing("alpha");
+    wait(&mut ui);
+    assert_eq!(found(&ui), ["main.rs:5 // alpha, not saved", "notes.txt:1 alpha", "notes.txt:3 Alpha beta", "sub/windows.txt:2 ALPHA two alpha"]);
+    assert!(ui.sees("5 places in 3 files"));
+    ui.click("Line 2: ALPHA two alpha");
+    assert_eq!(ui.titles(), ["main.rs", "windows.txt"]);
+    assert_eq!(ui.cursor(), 4..9, "the word is selected");
+
+    ui.press(Modifiers::COMMAND | Modifiers::CTRL | Modifiers::SHIFT, Key::H);
+    ui.app.search.query.text = "alpha".into();
+    ui.app.search.with = "omega".into();
+    wait(&mut ui);
+    ui.click("Replace in notes.txt");
+    ui.click("Replace 3 Places");
+    wait(&mut ui);
+    assert_eq!(ui.disk("sub/windows.txt"), "one\r\nomega two omega\r\n", "line endings stay");
+    assert_eq!(ui.disk("notes.txt"), "alpha\nbeta\nAlpha beta\n", "it had no tick");
+    assert!(!ui.disk("main.rs").contains("omega"), "a page with changes is not saved behind somebody's back");
+    assert!(ui.app.docs[0].text.contains("// omega, not saved"));
+    assert_eq!(ui.app.docs[1].text, "one\nomega two omega\n", "the open page follows");
+    ui.click("Undo");
+    wait(&mut ui);
+    assert_eq!(ui.disk("sub/windows.txt"), "one\r\nALPHA two alpha\r\n");
+}
+
+/// A search waits until nobody types any more.
+fn wait(ui: &mut Ui) {
+    std::thread::sleep(Duration::from_millis(260));
+    ui.settle();
+}
+
+#[test]
+fn the_palette_leads_to_the_search() {
+    let mut ui = Ui::new();
+    ui.ctrl(Key::P);
+    ui.typing("lib()");
+    ui.click("Find “lib()” in All Files");
+    wait(&mut ui);
+    assert_eq!(found(&ui), ["src/lib.rs:1 pub fn lib() {}"]);
+    ui.press(Modifiers::NONE, Key::Escape);
+    ui.press(Modifiers::NONE, Key::Escape);
+    assert!(ui.app.page_shown());
+}
+
+#[test]
+fn two_pages_can_be_beside_each_other() {
+    let mut ui = Ui::new();
+    ui.open("notes.txt");
+    ui.open("main.rs");
+    ui.go(3);
+    ui.ctrl(Key::Backslash);
+    let names = |ui: &Ui| { let title = |id: Option<u64>| ui.app.docs.iter().find(|d| Some(d.id) == id).map(|d| d.title()); (title(ui.app.beside), title(ui.app.active)) };
+    let both = |a: &str, b: &str| (Some(a.to_owned()), Some(b.to_owned()));
+    assert_eq!(names(&ui), both("main.rs", "main.rs"), "first the same one, to see two places of it");
+    ui.typing("X");
+    assert!(ui.text().starts_with("fn Xmain"), "the keyboard is in the new one");
+    // Another file takes the place of the second one.
+    ui.click("notes.txt");
+    assert_eq!(names(&ui), both("main.rs", "notes.txt"));
+    assert!(ui.app.right);
+    // A click in the left one goes there.
+    ui.click_at(pos2(400.0, 300.0));
+    assert_eq!(names(&ui), both("notes.txt", "main.rs"));
+    ui.typing("Y");
+    assert!(ui.text().contains('Y') && ui.app.active_doc().unwrap().title() == "main.rs");
+    ui.press(Modifiers::COMMAND | Modifiers::CTRL | Modifiers::SHIFT, Key::Backslash);
+    assert_eq!(names(&ui), both("main.rs", "notes.txt"));
+    ui.typing("Z");
+    assert!(ui.text().contains('Z'));
+    // Closing one leaves the other.
+    ui.ctrl(Key::Z);
+    let id = ui.app.active.unwrap();
+    ui.app.remove(id);
+    ui.settle();
+    assert_eq!(names(&ui), (None, Some("main.rs".into())));
+    for size in [vec2(720.0, 460.0), vec2(300.0, 200.0), vec2(40.0, 40.0)] {
+        ui.ctrl(Key::Backslash);
+        ui.size = size;
+        ui.settle();
+    }
+}
+
+#[test]
+fn a_project_opens_the_way_it_was_left() {
+    let mut ui = Ui::new();
+    let keep = ui.dir.0.join("keep");
+    ui.app.keep_safe(&ui.ctx.clone(), &keep);
+    ui.open("main.rs");
+    ui.open("notes.txt");
+    ui.open("src/lib.rs");
+    ui.click("notes.txt");
+    ui.go(7);
+    ui.ctrl(Key::Backslash);
+    ui.click("lib.rs");
+    fs::remove_file(ui.dir.0.join("main.rs")).unwrap();
+    ui.app.clear_desk();
+
+    let root = ui.dir.0.to_string_lossy().into_owned();
+    let start = |root: Option<&str>| {
+        let mut again = Ui::empty();
+        again.app.keep_safe(&again.ctx.clone(), &keep);
+        match root {
+            Some(root) => again.app.open_folder(&again.ctx.clone(), root.into()),
+            None => again.app.open_last(&again.ctx.clone()),
+        }
+        again.settle();
+        again
+    };
+    for from in [None, Some(root.as_str())] {
+        let mut again = start(from);
+        assert_eq!(again.titles(), ["notes.txt", "lib.rs"], "a file that is gone is not mentioned");
+        assert_eq!(again.app.active_doc().unwrap().title(), "lib.rs");
+        assert_eq!(again.app.beside, Some(again.app.docs[0].id));
+        assert_eq!(again.app.docs[0].cursor, 6..6, "at the same line");
+        again.app.clear_desk();
+    }
+    let mut again = Ui::empty();
+    again.app.settings.reopen = false;
+    again.app.keep_safe(&again.ctx.clone(), &keep);
+    again.app.open_last(&again.ctx.clone());
+    again.settle();
+    assert!(again.app.workspace.is_none());
+}
+
+#[test]
+fn work_that_was_not_saved_comes_back_after_a_crash() {
+    let mut ui = Ui::new();
+    let keep = ui.dir.0.join("keep");
+    ui.app.keep_safe(&ui.ctx.clone(), &keep);
+    ui.open("notes.txt");
+    ui.typing("precious ");
+    ui.ctrl(Key::N);
+    ui.typing("never saved");
+    // Everything is safe after a second.
+    std::thread::sleep(Duration::from_millis(1_050));
+    ui.app.tend(&ui.ctx.clone());
+    let root = ui.dir.0.to_string_lossy().into_owned();
+    // The program disappears without a word.
+    drop(std::mem::take(&mut ui.app.keeper));
+
+    let mut again = Ui::empty();
+    again.app.keep_safe(&again.ctx.clone(), &keep);
+    again.settle();
+    assert_eq!(again.app.docs.len(), 2);
+    assert!(again.message().starts_with("Here are the 2 pages again that had not been saved: notes.txt, Untitled"), "{}", again.message());
+    let text = again.app.docs.iter().map(|d| (d.text.lines().next().unwrap().to_owned(), d.dirty)).collect::<Vec<_>>();
+    assert_eq!(text, [("precious alpha".to_owned(), true), ("never saved".to_owned(), true)]);
+    // Somebody else has changed the file since. That is noticed as always.
+    ui.write_elsewhere("notes.txt", "other\n");
+    again.app.open_folder(&again.ctx.clone(), root);
+    again.settle();
+    again.click("notes.txt");
+    again.ctrl(Key::S);
+    assert!(matches!(again.app.dialog, Some(Dialog::Conflict(_))));
+    again.app.dialog = None;
+    // Saving or closing takes the copy away.
+    let copies = || fs::read_dir(keep.join("Unsaved")).unwrap().flatten().flat_map(|f| fs::read_dir(f.path()).unwrap().flatten()).filter(|f| f.path().extension().is_some()).count();
+    std::thread::sleep(Duration::from_millis(1_050));
+    again.app.tend(&again.ctx.clone());
+    assert_eq!(copies(), 2);
+    for id in again.app.docs.iter().map(|d| d.id).collect::<Vec<_>>() {
+        again.app.remove(id);
+    }
+    std::thread::sleep(Duration::from_millis(1_050));
+    again.app.tend(&again.ctx.clone());
+    assert_eq!(copies(), 0);
+    again.app.clear_desk();
+    assert_eq!(fs::read_dir(keep.join("Unsaved")).unwrap().count(), 0);
+}
+
+#[test]
+fn go_to_line() {
+    let mut ui = Ui::new();
+    ui.open("main.rs");
+    ui.ctrl(Key::G);
+    ui.typing("3");
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert!(ui.sees("Line 3, Column 1"));
+    ui.typing("//");
+    assert!(ui.text().contains("\n//    let b"));
+}
+
+#[test]
+fn closing_an_unsaved_file_asks_first() {
+    let mut ui = Ui::new();
+    let start = |ui: &mut Ui| {
+        ui.open("notes.txt");
+        ui.typing("X");
+        ui.ctrl(Key::W);
+        assert!(ui.sees("Save changes to notes.txt?"));
+    };
+    start(&mut ui);
+    ui.click("Cancel");
+    assert_eq!(ui.titles(), ["notes.txt"]);
+    ui.ctrl(Key::W);
+    ui.click("Don't Save");
+    assert!(ui.titles().is_empty());
+    assert!(ui.disk("notes.txt").starts_with("alpha"));
+    start(&mut ui);
+    ui.click("Save");
+    assert!(ui.titles().is_empty(), "{:?}", ui.message());
+    assert!(ui.disk("notes.txt").starts_with("Xalpha"));
+}
+
+#[test]
+fn quitting_with_unsaved_files_asks_first() {
+    let mut ui = Ui::new();
+    ui.open("notes.txt");
+    ui.frame_with(vec![], true);
+    assert!(!ui.commands.contains(&ViewportCommand::CancelClose), "nothing to save, so just quit");
+    ui.typing("X");
+    ui.open("main.rs");
+    ui.typing("Y");
+    ui.frame_with(vec![], true);
+    assert!(ui.commands.contains(&ViewportCommand::CancelClose));
+    ui.settle();
+    assert!(ui.sees("Not saved yet: notes.txt, main.rs"));
+    ui.click("Cancel");
+    assert!(!ui.app.may_quit);
+    ui.frame_with(vec![], true);
+    ui.settle();
+    ui.click("Save All");
+    assert!(ui.app.may_quit);
+    assert!(ui.disk("notes.txt").starts_with('X') && ui.disk("main.rs").starts_with('Y'));
+}
+
+#[test]
+fn quitting_without_saving_leaves_files_alone() {
+    let mut ui = Ui::new();
+    ui.open("notes.txt");
+    ui.typing("X");
+    ui.frame_with(vec![], true);
+    ui.settle();
+    ui.click("Don't Save");
+    assert!(ui.app.may_quit);
+    assert!(ui.disk("notes.txt").starts_with("alpha"));
+}
+
+#[test]
+fn a_file_changed_elsewhere_is_never_overwritten_silently() {
+    let mut ui = Ui::new();
+    ui.open("notes.txt");
+    ui.typing("mine ");
+    ui.write_elsewhere("notes.txt", "theirs");
+    ui.ctrl(Key::S);
+    assert!(ui.sees("notes.txt changed on disk"));
+    assert_eq!(ui.disk("notes.txt"), "theirs");
+    ui.click("Cancel");
+    ui.ctrl(Key::S);
+    ui.click("Keep My Version");
+    assert!(ui.disk("notes.txt").starts_with("mine alpha"));
+    ui.typing("again ");
+    ui.write_elsewhere("notes.txt", "theirs 2");
+    ui.ctrl(Key::S);
+    ui.click("Use the One on Disk");
+    assert_eq!(ui.text(), "theirs 2");
+    assert!(!ui.app.active_doc().unwrap().dirty);
+}
+
+#[test]
+fn returning_to_the_window_picks_up_outside_changes() {
+    let mut ui = Ui::new();
+    ui.open("notes.txt");
+    ui.open("main.rs");
+    ui.typing("unsaved ");
+    ui.write_elsewhere("notes.txt", "fresh");
+    ui.write_elsewhere("main.rs", "also fresh");
+    ui.write("added.txt", "");
+    ui.frame(vec![Event::WindowFocused(true)]);
+    ui.settle();
+    assert!(ui.text().starts_with("unsaved fn main"), "unsaved work is kept");
+    assert_eq!(ui.app.docs[0].text, "fresh");
+    assert!(ui.sees("added.txt"));
+}
+
+#[test]
+fn browse_folders_with_the_mouse() {
+    let mut ui = Ui::new();
+    assert!(!ui.sees("lib.rs"));
+    ui.click("src");
+    ui.click("lib.rs");
+    assert_eq!(ui.text(), "pub fn lib() {}\n");
+    ui.click("src");
+    assert!(!ui.nodes.iter().any(|(l, r)| l == "lib.rs" && r.right() < 250.0));
+    ui.click("main.rs");
+    ui.click("Close lib.rs");
+    assert_eq!(ui.titles(), ["main.rs"]);
+}
+
+#[test]
+fn create_files_and_folders() {
+    let mut ui = Ui::new();
+    ui.click("Add");
+    ui.click("New File…");
+    ui.typing("fresh.py");
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert_eq!(ui.titles(), ["fresh.py"], "{}", ui.message());
+    assert_eq!(ui.disk("fresh.py"), "");
+    ui.click("Add");
+    ui.click("New Folder…");
+    ui.typing("things");
+    ui.click("Create");
+    assert!(ui.dir.0.join("things").is_dir());
+    ui.click("Add");
+    ui.click("New File…");
+    ui.typing("main.rs");
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert_eq!(ui.message(), "Something with that name already exists");
+    assert!(ui.disk("main.rs").starts_with("fn main"));
+}
+
+#[test]
+fn the_same_file_opens_only_once_and_tabs_cycle() {
+    let mut ui = Ui::new();
+    for name in ["main.rs", "notes.txt", "main.rs"] {
+        ui.open(name);
+    }
+    assert_eq!(ui.titles(), ["main.rs", "notes.txt"]);
+    let active = |ui: &mut Ui| ui.app.active_doc().unwrap().title();
+    assert_eq!(active(&mut ui), "main.rs");
+    ui.ctrl(Key::Tab);
+    assert_eq!(active(&mut ui), "notes.txt");
+    ui.ctrl(Key::Tab);
+    assert_eq!(active(&mut ui), "main.rs");
+    assert_eq!(ui.text(), ui.disk("main.rs"), "switching tabs types nothing");
+}
+
+#[test]
+fn switching_tabs_keeps_the_cursor_and_the_keyboard() {
+    let mut ui = Ui::new();
+    ui.open("notes.txt");
+    ui.go(5);
+    ui.open("main.rs");
+    ui.ctrl(Key::Tab);
+    ui.typing("!");
+    assert!(ui.text().starts_with("alpha!\n"), "{:?}", ui.text());
+}
+
+#[test]
+fn line_endings_can_be_switched_and_are_saved() {
+    let mut ui = Ui::new();
+    ui.open("notes.txt");
+    ui.click("LF");
+    assert!(ui.app.active_doc().unwrap().dirty);
+    ui.ctrl(Key::S);
+    assert_eq!(ui.disk("notes.txt"), "alpha\r\nbeta\r\nAlpha beta\r\n");
+    assert!(ui.sees("CRLF"));
+}
+
+#[test]
+fn problems_are_explained() {
+    let mut ui = Ui::new();
+    fs::write(ui.dir.0.join("photo.bin"), [0, 159, 146, 150]).unwrap();
+    ui.open("photo.bin");
+    assert!(ui.message().ends_with("it is not UTF-8 text"), "{}", ui.message());
+    ui.open("missing.txt");
+    assert!(ui.message().starts_with("Could not open"));
+    assert!(ui.titles().is_empty());
+    ui.app.open_folder(&ui.ctx.clone(), "no such folder".into());
+    ui.settle();
+    assert!(ui.message().starts_with("Could not open the folder"));
+    assert!(ui.app.workspace.is_some(), "the current folder stays open");
+}
+
+#[test]
+fn new_files_ask_where_to_go() {
+    let mut ui = Ui::new();
+    ui.ctrl(Key::N);
+    ui.typing("hello");
+    ui.ctrl(Key::S);
+    let id = ui.app.active.unwrap();
+    assert_eq!(ui.asked_for(), Some(Pick::SaveAs(id)));
+    assert_eq!(ui.text(), "hello");
+    // The name is selected without its ending, so typing replaces it.
+    ui.typing("greeting");
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert_eq!((ui.disk("greeting.txt").as_str(), ui.titles()), ("hello", vec!["greeting.txt".to_owned()]));
+    assert!(ui.app.picker.is_none() && !ui.app.has_unsaved());
+}
+
+#[test]
+fn the_ring_dials_once_and_any_key_skips_it() {
+    let mut ui = Ui::empty();
+    ui.app.settings.animations = true;
+    let folder = ui.dir.0.to_string_lossy().into_owned();
+    for skip in [false, true] {
+        ui.app.open_folder(&ui.ctx.clone(), folder.clone());
+        while ui.app.dial.is_none() {
+            ui.frame(vec![]);
+        }
+        let start = ui.time;
+        ui.frame(vec![]);
+        if skip {
+            let key = Event::Key { key: Key::A, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+            ui.frame(vec![key]);
+            assert!(ui.app.dial.is_none());
+        } else {
+            ui.settle();
+            assert!((1.2..2.0).contains(&(ui.time - start)), "took {}", ui.time - start);
+        }
+        ui.settle();
+    }
+}
+
+#[test]
+fn hiding_files_and_changing_text_size_are_remembered() {
+    let mut ui = Ui::new();
+    ui.open("main.rs");
+    ui.ctrl(Key::B);
+    assert!(!ui.sees("notes.txt"));
+    ui.ctrl(Key::B);
+    assert!(ui.sees("notes.txt"));
+    ui.ctrl(Key::Equals);
+    assert_eq!(ui.app.settings.font_size, 15.0);
+    assert_eq!(ui.app.settings.recent.len(), 1);
+}
+
+#[test]
+fn quick_steps_through_results_do_not_get_stuck() {
+    let mut ui = Ui::new();
+    ui.open("notes.txt");
+    ui.ctrl(Key::F);
+    ui.typing("a");
+    for _ in 0..3 {
+        ui.app.find_step(true);
+    }
+    ui.settle();
+    assert_eq!(ui.app.find.as_ref().unwrap().current, Some(2));
+}
+
+#[test]
+fn the_command_list_runs_commands_with_the_keyboard() {
+    let mut ui = Ui::new();
+    ui.open("main.rs");
+    ui.press(Modifiers::COMMAND | Modifiers::CTRL | Modifiers::SHIFT, Key::P);
+    assert!(ui.sees("Go to Line…") && !ui.sees("Show All Commands"));
+    ui.typing("larger");
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert_eq!(ui.app.settings.font_size, 15.0);
+    assert!(ui.app.palette.is_none());
+    ui.typing("!");
+    assert!(ui.text().starts_with('!'), "the keyboard is back in the editor");
+}
+
+#[test]
+fn errors_name_the_file_and_lead_with_what_matters() {
+    let mut ui = Ui::new();
+    ui.open("missing.txt");
+    assert!(ui.message().starts_with("Could not open missing.txt: ") && !ui.message().contains("os error"), "{}", ui.message());
+}
+
+#[test]
+fn switching_between_palettes_keeps_typing_in_the_right_place() {
+    let mut ui = Ui::new();
+    ui.open("main.rs");
+    ui.ctrl(Key::P);
+    ui.ctrl(Key::G);
+    ui.typing("2");
+    assert_eq!(ui.app.palette.as_ref().unwrap().query, ":2");
+}
+
+#[test]
+fn appearance_follows_the_choice_and_is_remembered() {
+    let mut ui = Ui::new();
+    ui.open("main.rs");
+    for (command, theme) in [(Command::DarkAppearance, egui::Theme::Dark), (Command::LightAppearance, egui::Theme::Light)] {
+        ui.app.run(&ui.ctx.clone(), command);
+        ui.settle();
+        assert_eq!(ui.ctx.theme(), theme);
+    }
+    assert_eq!(ui.app.settings.appearance, Appearance::Light);
+}
+
+#[test]
+fn markdown_wraps_and_is_edited_like_any_other_file() {
+    let mut ui = Ui::new();
+    let long = "word ".repeat(200);
+    ui.write("page.md", &format!("# Title\n\n{long}\nlast **bold** line\n"));
+    ui.open("page.md");
+    assert!(ui.nodes.iter().any(|(l, _)| l.contains("Markdown") && l.contains("205 words")));
+    ui.ctrl(Key::F);
+    ui.typing("last");
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert!(ui.sees("1 of 1"));
+    assert!(ui.sees("Line 4, Column 5"), "wrapped rows do not count as lines");
+    ui.press(Modifiers::NONE, Key::Escape);
+    ui.typing("final");
+    assert!(ui.text().ends_with("\nfinal **bold** line\n"));
+}
+
+#[test]
+fn menus_and_the_search_field_work_with_the_mouse() {
+    let mut ui = Ui::new();
+    ui.click("More");
+    ui.click("New File Ctrl+N");
+    assert_eq!(ui.app.docs.len(), 1);
+    ui.click("Search Files and Commands");
+    ui.typing("lib");
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert_eq!(ui.text(), "pub fn lib() {}\n");
+}
+
+#[test]
+fn files_and_agents_make_room_for_each_other_in_a_narrow_window() {
+    let mut ui = Ui::new();
+    ui.size = vec2(760.0, 500.0);
+    ui.settle();
+    assert!(ui.sees("Hide Files") && !ui.sees("Hide Agents"));
+    ui.click("Show Agents");
+    assert!(ui.sees("Hide Agents") && !ui.sees("Hide Files"));
+    ui.click("Show Files");
+    assert!(ui.sees("Hide Files") && !ui.sees("Hide Agents"));
+    ui.size = vec2(1280.0, 800.0);
+    ui.settle();
+    ui.click("Show Agents");
+    assert!(ui.sees("Hide Files") && ui.sees("Hide Agents"));
+}
+
+// ---- Agents
+
+#[test]
+fn without_a_connection_nothing_pretends_to_work() {
+    let mut ui = Ui::new();
+    assert!(ui.sees("Connect Agents…") && !ui.sees("Send"));
+    ui.app.agents.draft = "hello".into();
+    ui.app.ask(&ui.ctx.clone());
+    assert!(ui.app.agents.tasks.is_empty() && ui.app.agents.outbox.is_empty());
+}
+
+#[test]
+fn ask_an_agent_and_follow_its_answer() {
+    let mut ui = Ui::new();
+    ui.open("main.rs");
+    ui.ask("Rename a to count");
+    assert_eq!(ui.asked(), [(1, Agent::Claude, "Rename a to count", false)]);
+    assert!(ui.app.agents.working() && ui.sees("Claude Code is working"));
+    assert!(ui.text().starts_with("fn main() {\n    let a"), "what you ask is not typed into the file");
+    ui.hear(Message::Say("One ".into()));
+    ui.hear(Message::Say("moment.".into()));
+    ui.hear(Message::Step("Read main.rs".into()));
+    ui.hear(Message::Done);
+    let task = &ui.app.agents.tasks[0];
+    let expected = [Entry::You("Rename a to count".into()), Entry::Step("Knows that you have main.rs open".into()), Entry::Agent("One moment.".into()), Entry::Step("Read main.rs".into())];
+    assert_eq!(task.entries, expected);
+    assert!(!ui.app.agents.working() && ui.sees("One moment."));
+
+    // A reply goes to the same task, a new task can go to another agent.
+    ui.ask("Thanks");
+    ui.click("Stop");
+    assert_eq!(ui.app.agents.outbox.last(), Some(&Request::Stop { task: 1 }));
+    ui.click("New Task");
+    ui.click("Claude Code");
+    ui.click("GitHub Copilot");
+    ui.typing("Second");
+    ui.click("Send");
+    assert_eq!(ui.asked().last(), Some(&(2, Agent::Copilot, "Second", false)));
+    ui.click("Rename a to count");
+    assert_eq!(ui.app.agents.current, Some(1));
+}
+
+#[test]
+fn an_agent_changes_nothing_until_it_is_accepted() {
+    let mut ui = Ui::new();
+    let before = ui.disk("notes.txt");
+    ui.ask("Improve my notes");
+    ui.propose("notes.txt", "better\n");
+    ui.propose("docs/deep/new.md", "# New\n");
+    ui.propose("main.rs", "fn main() {}\n");
+    ui.hear(Message::Done);
+    assert_eq!(ui.disk("notes.txt"), before);
+    assert!(!ui.dir.0.join("docs").exists());
+    ui.click("Review 3 Changes");
+    ui.click("Reject main.rs");
+    assert_eq!(ui.disk("notes.txt"), before);
+    ui.click("Accept notes.txt");
+    assert_eq!(ui.disk("notes.txt"), "better\n");
+    ui.click("Accept new.md");
+    assert_eq!(ui.disk("docs/deep/new.md"), "# New\n");
+    assert!(ui.disk("main.rs").contains("let a = 1;"), "rejected changes stay out");
+    assert_eq!(ui.verdicts(), [Verdict::Accepted, Verdict::Accepted, Verdict::Rejected]);
+    assert!(ui.titles().is_empty(), "accepting does not open files");
+    assert!(ui.sees("You have decided on every change."));
+}
+
+#[test]
+fn accepting_everything_keeps_line_endings_and_updates_open_files() {
+    let mut ui = Ui::new();
+    ui.write("windows.txt", "a\r\nb\r\n");
+    ui.open("notes.txt");
+    ui.typing("unsaved ");
+    ui.ask("Do both");
+    ui.propose("windows.txt", "a\nB\n");
+    let mine = ui.text();
+    ui.propose("notes.txt", &mine.replace("beta", "gamma"));
+    ui.app.run(&ui.ctx.clone(), Command::ReviewChanges);
+    ui.settle();
+    ui.click("Accept All");
+    assert_eq!(ui.disk("windows.txt"), "a\r\nB\r\n");
+    assert_eq!(ui.disk("notes.txt"), "unsaved alpha\ngamma\nAlpha gamma\n");
+    assert_eq!(ui.text(), "unsaved alpha\ngamma\nAlpha gamma\n");
+    assert!(!ui.app.active_doc().unwrap().dirty);
+}
+
+#[test]
+fn accepting_never_overwrites_newer_work() {
+    let mut ui = Ui::new();
+    ui.open("main.rs");
+    ui.ask("Change both");
+    ui.propose("main.rs", "fn main() {}\n");
+    ui.propose("notes.txt", "theirs\n");
+    ui.propose("new.txt", "theirs\n");
+    ui.write("notes.txt", "mine, written later\n");
+    ui.write("new.txt", "mine too\n");
+    ui.go(0);
+    ui.typing("// mine");
+    ui.press(Modifiers::NONE, Key::Enter);
+    ui.app.run(&ui.ctx.clone(), Command::ReviewChanges);
+    ui.settle();
+    for name in ["main.rs", "notes.txt", "new.txt"] {
+        ui.click(&format!("Accept {name}"));
+        assert!(ui.message().starts_with(&format!("{name} has changed since")), "{}", ui.message());
+    }
+    assert!(ui.text().starts_with("// mine\nfn main() {\n    let a"));
+    assert_eq!(ui.disk("notes.txt"), "mine, written later\n");
+    assert_eq!(ui.disk("new.txt"), "mine too\n");
+    assert_eq!(ui.verdicts(), [Verdict::Rejected; 3]);
+    assert!(ui.answers().iter().all(|a| matches!(a, Answer::Failed(why) if why.contains("Read it again"))), "the agent learns why");
+}
+
+#[test]
+fn an_agent_cannot_reach_outside_the_folder() {
+    let mut ui = Ui::new();
+    ui.ask("Escape");
+    ui.propose("../outside.txt", "x");
+    ui.propose("src/../../outside.txt", "x");
+    let elsewhere = std::env::temp_dir().join("outside.txt").to_string_lossy().into_owned();
+    ui.propose(&elsewhere, "x");
+    assert!(ui.app.agents.tasks[0].changes.is_empty());
+    assert_eq!(ui.answers(), vec![Answer::Failed("This file is not inside the project.".into()); 3]);
+}
+
+#[test]
+fn a_task_stays_with_its_folder() {
+    let mut ui = Ui::new();
+    ui.ask("Change the notes");
+    let other = TempDir::new();
+    fs::write(other.0.join("notes.txt"), "other").unwrap();
+    ui.app.open_folder(&ui.ctx.clone(), other.0.to_string_lossy().into());
+    ui.settle();
+    ui.propose("notes.txt", "better\n");
+    ui.app.run(&ui.ctx.clone(), Command::ReviewChanges);
+    ui.settle();
+    ui.click("Accept notes.txt");
+    assert_eq!(ui.disk("notes.txt"), "better\n");
+    assert_eq!(fs::read_to_string(other.0.join("notes.txt")).unwrap(), "other");
+}
+
+#[test]
+fn jumping_scrolls_sideways_only_when_it_has_to() {
+    let mut ui = Ui::new();
+    let text = format!("{}{}\n{}end\n", "x\n".repeat(200), "word ".repeat(12), "long ".repeat(100));
+    ui.write("wide.txt", &text);
+    ui.open("wide.txt");
+    let left = |ui: &Ui| ui.nodes.iter().find(|(l, _)| *l == text).expect("the page is on screen").1.left();
+    let start = left(&ui);
+    ui.go(400 + 55);
+    ui.time += 2.0;
+    ui.settle();
+    assert_eq!(left(&ui), start, "the start of the line stays in view");
+    ui.go(text.len() - 2);
+    ui.time += 2.0;
+    ui.settle();
+    assert!(left(&ui) < start - 500.0, "the end of a long line comes into view");
+}
+
+// ---- Running R and Python
+
+const CTRL: Modifiers = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+const CTRL_SHIFT: Modifiers = Modifiers { shift: true, ..CTRL };
+
+#[test]
+fn ctrl_enter_runs_statement_after_statement() {
+    let mut ui = Ui::new();
+    let text = "# start\nf(1,\n  2)\n\ng(3)\n";
+    ui.echo(Language::R, "a.R", text);
+    ui.press(CTRL, Key::Enter);
+    ui.finish();
+    assert_eq!(ui.printed(), ["part <\nf(1,\n  2)>"], "the empty line in front keeps line numbers right");
+    assert_eq!(ui.cursor(), 19..19, "the cursor went on to g(3)");
+    ui.press(CTRL, Key::Enter);
+    ui.finish();
+    assert!(ui.printed()[1].ends_with("g(3)>"));
+    ui.press(CTRL, Key::Enter);
+    ui.finish();
+    assert_eq!(ui.message(), "There is no code below the cursor");
+    assert_eq!(ui.printed().len(), 2);
+    assert_eq!(ui.text(), text, "nothing was typed into the file");
+    assert!(ui.sees("part <\nf(1,\n  2)>"), "the result is on screen");
+}
+
+#[test]
+fn a_selection_or_the_whole_file_can_run_without_saving() {
+    let mut ui = Ui::new();
+    ui.echo(Language::Python, "a.py", "def f():\n    a = 1\n    return a\n");
+    let doc = ui.app.active_doc().unwrap();
+    doc.jump = Some(13..18);
+    ui.settle();
+    ui.press(CTRL, Key::Enter);
+    ui.finish();
+    assert_eq!(ui.cursor(), 13..18, "the selection stays");
+    ui.go(0);
+    ui.typing("#");
+    ui.press(CTRL_SHIFT, Key::Enter);
+    ui.finish();
+    assert_eq!(ui.printed(), ["part <\na = 1>", "file <#def f():\n    a = 1\n    return a\n>"]);
+    assert!(ui.sees("All of a.py"));
+    assert!(ui.disk("a.py").starts_with("def"), "running does not save");
+    ui.click("Run File");
+    ui.finish();
+    assert_eq!(ui.printed().len(), 3);
+}
+
+#[test]
+fn a_program_is_only_started_after_asking() {
+    let mut ui = Ui::new();
+    ui.write("a.R", "1 + 1\n");
+    ui.open("a.R");
+    ui.press(CTRL, Key::Enter);
+    // What is offered depends on this computer, but something always is.
+    assert!(matches!(&ui.app.dialog, Some(Dialog::Start(s)) if s.language == Language::R && s.code.len() == 1));
+    assert!(ui.app.sessions.is_empty());
+    ui.click("Cancel");
+    assert!(ui.app.dialog.is_none() && ui.app.sessions.is_empty() && ui.app.settings.programs.is_empty());
+
+    // A file that is no program at all, so that nothing starts here either.
+    let program = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml").to_owned();
+    let offer = |ui: &mut Ui| {
+        ui.app.dialog = None;
+        ui.app.offer(Starting { language: Language::R, programs: vec!["other".into(), program.clone()], chosen: 0, host: None, typed: String::new(), code: Vec::new() });
+        ui.settle();
+    };
+    offer(&mut ui);
+    assert!(ui.sees("other") && ui.sees(&program), "the full path is on screen");
+    ui.click(&program);
+    ui.click("Use This One");
+    assert!(ui.app.dialog.is_none() && ui.app.sessions.is_empty(), "choosing alone starts nothing");
+    ui.go(0);
+    ui.press(CTRL, Key::Enter);
+    ui.finish();
+    assert!(ui.app.dialog.is_none(), "the choice is remembered for this folder");
+    assert!(ui.printed()[0].starts_with("R could not be started: "), "{:?}", ui.printed());
+    offer(&mut ui);
+    ui.press(Modifiers::NONE, Key::Escape);
+    assert!(ui.app.dialog.is_none());
+}
+
+#[test]
+fn enter_agrees_but_holding_it_down_does_not() {
+    let mut ui = Ui::new();
+    ui.open("notes.txt");
+    let before = ui.text();
+    let enter = |pressed, modifiers| Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers };
+    // The keys that ran the code are still down when the question appears, and Ctrl is let go first.
+    ui.frame(vec![enter(true, CTRL)]);
+    ui.app.offer(Starting { language: Language::R, programs: vec!["missing".into()], chosen: 0, host: None, typed: String::new(), code: Vec::new() });
+    ui.settle();
+    ui.frame(vec![enter(true, CTRL)]);
+    ui.frame(vec![enter(true, Modifiers::NONE)]);
+    assert!(ui.app.dialog.is_some());
+    ui.frame(vec![enter(false, Modifiers::NONE)]);
+    ui.frame(vec![enter(true, Modifiers::NONE)]);
+    assert!(ui.app.dialog.is_none());
+    ui.settle();
+    assert_eq!(ui.text(), before);
+}
+
+#[test]
+fn a_missing_language_is_explained_and_can_be_pointed_at() {
+    let mut ui = Ui::new();
+    ui.write("a.py", "1\n");
+    ui.open("a.py");
+    ui.app.offer(Starting { language: Language::Python, programs: Vec::new(), chosen: 0, host: None, typed: String::new(), code: Vec::new() });
+    ui.settle();
+    assert!(ui.sees("Python was not found on this computer"));
+    ui.click("Choose Program…");
+    assert_eq!(ui.asked_for(), Some(Pick::Program(Language::Python)));
+    ui.make("tools/python-here", "");
+    let folder = ui.at("tools");
+    ui.app.browse(&ui.ctx.clone(), Which::Sheet, folder);
+    ui.settle();
+    ui.click("python-here");
+    ui.click("Choose");
+    assert!(ui.sees(&ui.at("tools/python-here").replace('/', std::path::MAIN_SEPARATOR_STR)) && ui.sees("Use This One"), "{:?}", ui.nodes);
+}
+
+#[test]
+fn the_prompt_runs_code_and_remembers_it() {
+    let mut ui = Ui::new();
+    ui.echo(Language::R, "a.R", "x\n");
+    ui.press(CTRL, Key::Backtick);
+    ui.typing("one");
+    ui.press(Modifiers::NONE, Key::Enter);
+    ui.typing("two");
+    ui.press(CTRL, Key::Enter);
+    ui.finish();
+    assert_eq!(ui.printed(), ["part <one>", "part <two>"]);
+    ui.press(Modifiers::NONE, Key::ArrowUp);
+    ui.press(Modifiers::NONE, Key::ArrowUp);
+    ui.press(Modifiers::NONE, Key::ArrowUp);
+    assert_eq!(ui.app.results.prompt, "one");
+    ui.typing("!");
+    assert_eq!(ui.app.results.prompt, "one!", "typing goes on at the end");
+    ui.press(Modifiers::NONE, Key::ArrowDown);
+    assert_eq!(ui.app.results.prompt, "two");
+    ui.press(Modifiers::NONE, Key::Escape);
+    ui.typing("z");
+    assert_eq!(ui.text(), "zx\n", "escape leads back to the page");
+    ui.press(CTRL, Key::Backtick);
+    assert!(!ui.sees("Hide Results"));
+}
+
+#[test]
+fn ctrl_enter_in_the_ask_box_sends_instead_of_running() {
+    let mut ui = Ui::new();
+    ui.echo(Language::R, "a.R", "x\n");
+    ui.app.agents.connected = vec![Agent::Claude];
+    ui.app.run(&ui.ctx.clone(), Command::AskAgent);
+    ui.settle();
+    ui.typing("hello");
+    ui.press(CTRL, Key::Enter);
+    assert_eq!(ui.app.agents.tasks.len(), 1);
+    assert!(ui.printed().is_empty());
+}
+
+#[test]
+fn stop_restart_and_clear() {
+    let mut ui = Ui::new();
+    ui.echo(Language::Python, "a.py", "wait\nnext\n");
+    ui.press(CTRL, Key::Enter);
+    assert!(ui.app.code_is_running() && !ui.sees("Run File"));
+    ui.click("Stop");
+    ui.finish();
+    assert_eq!(ui.printed(), ["Stopped"]);
+    ui.press(CTRL, Key::Enter);
+    ui.finish();
+    assert_eq!(ui.printed().len(), 2, "the session goes on");
+    ui.click("Restart");
+    assert_eq!(ui.printed()[2], "Python starts again with the next run, without your variables.");
+    ui.click("Clear");
+    assert!(ui.printed().is_empty());
+}
+
+#[test]
+fn sessions_end_with_their_folder() {
+    let mut ui = Ui::new();
+    ui.echo(Language::R, "a.R", "x\n");
+    let own = ui.dir.0.to_string_lossy().into_owned();
+    ui.app.open_folder(&ui.ctx.clone(), own);
+    ui.settle();
+    assert_eq!(ui.app.sessions.len(), 1, "opening the same folder again changes nothing");
+    let other = TempDir::new();
+    ui.app.open_folder(&ui.ctx.clone(), other.0.to_string_lossy().into());
+    ui.settle();
+    assert!(ui.app.sessions.is_empty());
+}
+
+#[test]
+fn files_that_cannot_run_say_why() {
+    let mut ui = Ui::new();
+    ui.press(CTRL, Key::Enter);
+    assert_eq!(ui.message(), "Open an R or Python file to run it");
+    ui.open("main.rs");
+    ui.press(CTRL, Key::Enter);
+    assert_eq!(ui.message(), "Only R and Python files can run");
+    assert!(ui.text().starts_with("fn main() {\n    let a"), "no line break is typed instead");
+    assert!(!ui.sees("Run File"));
+    ui.ctrl(Key::N);
+    ui.press(CTRL_SHIFT, Key::Enter);
+    assert!(ui.message().starts_with("Save the file as .R or .py first"));
+}
+
+#[test]
+fn a_recorded_r_session_looks_right_at_every_size() {
+    for size in [vec2(720.0, 460.0), vec2(1280.0, 800.0), vec2(3840.0, 2160.0), vec2(200.0, 120.0)] {
+        let mut ui = Ui::new();
+        ui.write("analysis.R", include_str!("../assets/run/samples/analysis.R"));
+        ui.open("analysis.R");
+        let folder = ui.dir.0.to_string_lossy().into_owned();
+        ui.app.sessions.push(recording::play(folder, || {}));
+        ui.size = size;
+        ui.settle();
+        for _ in 0..4 {
+            ui.press(CTRL, Key::Enter);
+            ui.finish();
+        }
+        assert!(ui.printed()[1].starts_with("(Intercept)"), "{:?}", ui.printed());
+        if size.y > 500.0 {
+            let left = |start: &str| ui.nodes.iter().find(|(l, r)| l.starts_with(start) && r.top() > 200.0).unwrap().1.left();
+            // The code is on the page, too.
+            let lowest = |start: &str| ui.nodes.iter().filter(|(l, _)| l.starts_with(start)).max_by(|a, b| a.1.top().total_cmp(&b.1.top())).unwrap().1.left();
+            assert_eq!(left("(Intercept)"), lowest("round(coef"), "results line up with their code");
+        }
+        let doc = ui.app.active_doc().unwrap();
+        let text = doc.text.clone();
+        doc.jump = Some(text.find("plot(").unwrap()..text.find("\n\nmean").unwrap());
+        ui.settle();
+        ui.press(CTRL, Key::Enter);
+        ui.finish();
+        assert_eq!(ui.printed().last().map(String::as_str), Some("a picture"));
+        if size.y > 500.0 {
+            ui.click("Plot");
+            assert!(ui.sees("Large Plot"));
+            ui.press(Modifiers::NONE, Key::Escape);
+            assert!(!ui.sees("Large Plot") && ui.sees("4.6.2"));
+            let bottom = ui.nodes.iter().filter(|(l, _)| l == "Plot").map(|(_, r)| r.bottom()).next().unwrap();
+            assert!(bottom <= size.y, "the newest result is in view");
+        }
+        let id = editor::id(ui.app.active_doc().unwrap());
+        assert!(ui.ctx.memory(|m| m.has_focus(id)), "the keyboard stays on the page at {size:?}");
+        assert!(ui.app.sessions[0].runs.iter().all(|r| r.state == State::Done));
+    }
+}
+
+#[test]
+fn the_keyboard_goes_where_it_is_expected() {
+    let mut ui = Ui::new();
+    ui.open("notes.txt");
+    ui.typing("a");
+    ui.ctrl(Key::W);
+    ui.click("Cancel");
+    ui.typing("b");
+    assert!(ui.text().starts_with("abalpha"), "back to the page after a dialog: {:?}", ui.text());
+
+    // Commands that lead somewhere else, chosen from the list.
+    ui.app.agents.connected = vec![Agent::Claude];
+    let choose = |ui: &mut Ui, name: &str| {
+        ui.press(CTRL_SHIFT, Key::P);
+        ui.typing(name);
+        ui.press(Modifiers::NONE, Key::Enter);
+        ui.typing("x");
+    };
+    choose(&mut ui, "find in");
+    assert_eq!(ui.app.find.as_ref().unwrap().query.text, "x");
+    choose(&mut ui, "ask an");
+    assert_eq!(ui.app.agents.draft, "x");
+    ui.app.results.language = Some(Language::R);
+    choose(&mut ui, "hide results");
+    assert_eq!(ui.app.results.prompt, "x");
+    assert!(ui.text().starts_with("abalpha"), "{:?}", ui.text());
+}
+
+// ---- Memory Alpha
+
+#[test]
+fn the_second_memory_is_off_until_it_is_turned_on() {
+    let mut ui = Ui::empty();
+    ui.make("weather/README.md", "Forecasts for the coast.\n");
+    ui.app.settings.recent = vec![ui.at("weather")];
+    ui.app.notes_folder = ui.at("my notes");
+    ui.app.open_folder(&ui.ctx.clone(), ui.at("weather"));
+    ui.settle();
+    assert!(ui.app.memory.index.places.is_empty(), "nothing is read before the user agrees");
+    ui.ask("Anything known?");
+    assert_eq!(ui.context(), "");
+    ui.click("Memory Alpha");
+    assert!(ui.sees("Turn On") && !ui.dir.0.join("my notes").exists());
+    ui.click("Turn On");
+    assert!(ui.dir.0.join("my notes").is_dir());
+    assert!(ui.sees("weather") && ui.sees("Let agents use weather"));
+    ui.click("Turn Off Memory Alpha");
+    assert!(ui.sees("Turn On") && ui.app.memory.index.places.is_empty());
+    assert!(ui.dir.0.join("my notes").is_dir(), "notes are never deleted");
+    ui.press(Modifiers::NONE, Key::Escape);
+    assert!(!ui.sees("Turn On"));
+}
+
+#[test]
+fn an_agent_in_a_new_project_gets_what_earlier_ones_know() {
+    let mut ui = Ui::with_memory();
+    ui.ask("How do I drop duplicate stations?");
+    let context = ui.context().to_owned();
+    assert!(context.contains("def drop_duplicate_stations") && context.contains("- weather: Forecasts for the coast."), "{context}");
+    assert!(!context.contains("zebra") && !context.contains("- fresh"));
+    // The user sees exactly what was shared.
+    assert!(ui.sees("weather/clean.py"));
+    ui.click("weather/clean.py");
+    let Entry::Context { sources, projects } = &ui.app.agents.tasks[0].entries[1] else { panic!("the passages are shown") };
+    assert_eq!((sources.len(), *projects), (1, 2));
+    assert!(context.contains(&sources[0].text) && ui.sees(&sources[0].text.clone()));
+    ui.click("Open File");
+    assert_eq!(ui.titles(), ["clean.py"]);
+    assert!(ui.sees("Line 62, Column 1"), "{:?}", ui.cursor());
+    // What it knows already is not sent again.
+    ui.ask("Which duplicate stations again?");
+    assert_eq!(ui.context(), "");
+}
+
+#[test]
+fn a_project_that_is_switched_off_stays_private() {
+    let mut ui = Ui::with_memory();
+    ui.click("Memory Alpha");
+    ui.click("Let agents use weather");
+    ui.ask("How do I drop duplicate stations?");
+    assert!(!ui.context().contains("weather") && !ui.context().contains("duplicate"), "{}", ui.context());
+
+    // Taken off the list and opened again, it is still private.
+    ui.app.forget_project(&ui.ctx.clone(), &ui.at("weather"));
+    ui.settle();
+    assert_eq!(ui.app.memory.index.places.len(), 3);
+    ui.app.open_folder(&ui.ctx.clone(), ui.at("weather"));
+    ui.settle();
+    assert!(!ui.app.may_agents_use(&ui.at("weather")));
+    // The user finds everything, of course.
+    ui.app.show_memory(&ui.ctx.clone());
+    ui.settle();
+    ui.typing("duplicate stations");
+    assert!(ui.sees("weather/clean.py"));
+}
+
+#[test]
+fn a_task_can_leave_the_second_memory_out() {
+    let mut ui = Ui::with_memory();
+    ui.app.agents.connected = vec![Agent::Claude];
+    ui.settle();
+    ui.click("Use Memory Alpha");
+    ui.ask("How do I drop duplicate stations?");
+    assert_eq!(ui.context(), "");
+}
+
+#[test]
+fn what_leaves_is_cleaned_shown_and_written_down() {
+    let mut ui = Ui::with_memory();
+    let journal = Journal { folder: ui.dir.0.join("journal") };
+    ui.app.flow = Flow::new(Rules::default(), Some(journal.clone()));
+    ui.app.agents.connected = vec![Agent::Claude];
+    ui.settle();
+    ui.ask("Why does mrn 1234567 drop duplicate stations? password = 'hunter2'");
+    let clean = "Why does mrn [left out] drop duplicate stations? password = '[left out]'";
+    assert_eq!(ui.asked(), [(1, Agent::Claude, clean, true)]);
+    assert!(ui.sees(clean), "the conversation shows what the agent gets");
+    assert!(ui.sees("Left out before sending: a password or key and a medical record number"));
+    assert!(journal.recent(9).is_empty(), "nothing has left yet");
+
+    let Some(Request::Ask { agent, text, context, .. }) = ui.app.agents.outbox.last().cloned() else { panic!() };
+    text.deliver(&agent.place()).unwrap();
+    context.unwrap().deliver(&agent.place()).unwrap();
+    ui.app.run(&ui.ctx.clone(), Command::WhatLeft);
+    ui.settle();
+    for part in ["Claude Code: Your message", "Claude Code: weather/clean.py and Names of other projects"] {
+        assert!(ui.nodes.iter().any(|n| n.0.ends_with(part)), "{part}: {:?}", ui.nodes);
+    }
+    ui.click("Show the Files");
+    assert!(ui.app.exploring && ui.app.dialog.is_none());
+}
+
+#[test]
+fn the_organisation_can_keep_everything_from_agents() {
+    let mut ui = Ui::new();
+    ui.app.flow = Flow::new(Rules::default().stricter(&serde_json::json!({"agents": "never"})), None);
+    ui.ask("Hello");
+    assert!(ui.asked().is_empty() && !ui.app.agents.working());
+    assert!(ui.sees("This stays here. Your organisation's rules keep it from agents."), "{:?}", ui.nodes);
+}
+
+#[test]
+fn an_agent_cannot_replace_what_it_was_not_shown() {
+    let mut ui = Ui::new();
+    ui.write("db.R", "connect(password = 'hunter2')\n");
+    ui.ask("Add a comment");
+    ui.propose("db.R", "login('[left out]')\n");
+    assert!(ui.app.agents.tasks[0].changes.is_empty());
+    assert!(matches!(&ui.answers()[..], [Answer::Failed(_)]), "{:?}", ui.answers());
+    ui.propose("db.R", "# Database\nconnect(password = '[left out]')\n");
+    ui.ctrl(Key::R);
+    ui.click("Accept db.R");
+    assert_eq!(ui.disk("db.R"), "# Database\nconnect(password = 'hunter2')\n", "what was left out stays in its line");
+}
+
+// ---- Agents that work in the window
+
+impl Ui {
+    /// Let a pretend Claude Code work in the window. It has the real tools of Chevron, and does what the function
+    /// says: with the text of each question, a way to use a tool, and a way to say something.
+    fn with_worker(act: impl Fn(&str, &dyn Fn(&str, serde_json::Value) -> String, &mut dyn FnMut(serde_json::Value)) + Send + Sync + 'static) -> Self {
+        use serde_json::{Value, json};
+        let mut ui = Self::new();
+        let mailbox = Mailbox { folder: ui.dir.0.join("Agents") };
+        ui.app.watch_mail(&ui.ctx.clone(), mailbox.clone());
+        ui.app.agents.connected = vec![Agent::Claude];
+        let act = std::sync::Arc::new(act);
+        ui.app.agents.start = Some(Box::new(move |_, ctx, agent, root, token| {
+            let server = crate::mcp::Server::new(Ok((root.to_owned(), mailbox.clone())), Flow::default(), Settings::default).for_task(Some(token.to_owned()));
+            let (ctx, act) = (ctx.clone(), act.clone());
+            Ok(crate::worker::pretend::agent(agent, move || ctx.request_repaint(), move |m, say| {
+                let Some(text) = crate::worker::pretend::question(m) else { return true };
+                server.serve(&b""[..], std::io::sink());
+                let tool = |name: &str, given: Value| {
+                    let hello = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "clientInfo": { "name": "claude-code" } } });
+                    let call = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": name, "arguments": given } });
+                    let mut out = Vec::new();
+                    server.serve(format!("{hello}\n{call}\n").as_bytes(), &mut out);
+                    String::from_utf8(out).unwrap()
+                };
+                if text.ends_with("vanish") {
+                    return false;
+                }
+                act(text, &tool, say);
+                say(crate::worker::pretend::done());
+                true
+            }))
+        }));
+        ui
+    }
+
+    /// Wait until no agent works any more.
+    fn answered(&mut self) {
+        self.wait_for(|ui| !ui.app.agents.working());
+        self.settle();
+    }
+}
+
+#[test]
+fn an_agent_works_in_the_window_from_question_to_accepted_change() {
+    use crate::worker::pretend::{text, tool};
+    use serde_json::json;
+    let mut ui = Ui::with_worker(|asked, act, say| {
+        say(text("Asked: "));
+        say(text(asked));
+        if asked.contains("Rename") {
+            say(tool("propose_edit", json!({ "path": "main.rs" })));
+            let answer = act("propose_edit", json!({ "path": "main.rs", "old_text": "    let a = 1;", "new_text": "    let count = 1;", "why": "A better name." }));
+            assert!(answer.contains("The user will see this in Chevron"), "{answer}");
+        } else {
+            say(text(if act("check_proposals", json!({})).contains("accepted and saved") { " And it is saved." } else { " Hm." }));
+        }
+    });
+    ui.open("main.rs");
+    ui.go(0);
+    ui.press(Modifiers::SHIFT, Key::ArrowDown);
+    ui.ask("Rename a to count");
+    ui.answered();
+    ui.wait_for(|ui| ui.sees("Review Change"));
+    let task = &ui.app.agents.tasks[0];
+    assert_eq!(ui.app.agents.tasks.len(), 1, "the proposal belongs to the task that asked for it");
+    assert_eq!(
+        task.entries,
+        [
+            Entry::You("Rename a to count".into()),
+            Entry::Step("Knows that you have main.rs open, with lines 1 to 2 selected".into()),
+            Entry::Agent("Asked: The user has main.rs open, with lines 1 to 2 selected.\n\nRename a to count".into()),
+            Entry::Step("Proposed a change to main.rs".into()),
+        ]
+    );
+    ui.click("Review Change");
+    assert!(ui.sees("A better name."));
+    ui.click("Accept main.rs");
+    assert!(ui.disk("main.rs").contains("let count = 1;"));
+    // It is the same agent, and it knows how that went.
+    ui.ask("Is it there?");
+    ui.answered();
+    assert!(matches!(ui.app.agents.tasks[0].entries.last(), Some(Entry::Agent(t)) if t.ends_with("Is it there? And it is saved.")), "{:?}", ui.app.agents.tasks[0].entries);
+}
+
+#[test]
+fn an_agent_without_the_tools_of_chevron_is_noticed() {
+    use crate::worker::pretend::{agent, done, text};
+    let mut ui = Ui::with_worker(|_, _, _| ());
+    ui.app.agents.connected = vec![Agent::Copilot];
+    ui.app.agents.start = Some(Box::new(|_, ctx, _, _, _| {
+        let ctx = ctx.clone();
+        Ok(agent(Agent::Claude, move || ctx.request_repaint(), |_, say| {
+            say(text("I have no tools."));
+            say(done());
+            true
+        }))
+    }));
+    ui.ask("Hello");
+    ui.answered();
+    assert!(matches!(ui.app.agents.tasks[0].entries.last(), Some(Entry::Problem(p)) if p.contains("“MCP servers in Copilot”")), "{:?}", ui.app.agents.tasks[0].entries);
+}
+
+#[test]
+fn an_agent_that_went_away_comes_back_with_what_was_said() {
+    use crate::worker::pretend::text;
+    let mut ui = Ui::with_worker(|asked, _, say| say(text(&format!("<{asked}>"))));
+    ui.ask("One");
+    ui.answered();
+    ui.ask("Now vanish");
+    ui.answered();
+    assert!(ui.sees("Claude Code ended without saying why. Ask again to start it anew."));
+    ui.ask("Two");
+    ui.answered();
+    let Some(Entry::Agent(said)) = ui.app.agents.tasks[0].entries.last() else { panic!() };
+    assert_eq!(said, "<This conversation goes on. What was said so far:\n\nUser: One\n\nYou: <One>\n\nUser: Now vanish\n\nNow the user says:\n\nTwo>");
+    // A new task knows nothing of that.
+    ui.click("New Task");
+    ui.ask("Three");
+    ui.answered();
+    assert_eq!(ui.app.agents.tasks[1].entries.last(), Some(&Entry::Agent("<Three>".into())));
+}
+
+#[test]
+fn agents_in_the_window_are_switched_on_and_off_by_the_user() {
+    let mut ui = Ui { size: vec2(1280.0, 1100.0), ..Ui::with_worker(|_, _, say| say(crate::worker::pretend::text("Hello"))) };
+    let dir = TempDir::new();
+    ui.app.agents.connected.clear();
+    ui.app.outside.computer = Some(crate::connect::tests::made_up(&dir));
+    ui.app.look_for_agents(&ui.ctx.clone());
+    ui.wait_for(|ui| ui.sees("Claude Code: Ready to use"));
+    assert!(!ui.sees("Send"));
+    ui.click("Connect Agents…");
+    ui.wait_for(|ui| ui.sees("GitHub Copilot in this window: Not found here"));
+    assert!(!ui.sees("Use GitHub Copilot in this window"));
+    let path = dir.0.join("home").join(".local/bin").join(if cfg!(windows) { "claude.exe" } else { "claude" });
+    assert!(ui.sees(&format!("Claude Code in this window: {}", path.display())), "the user sees what will be started: {:?}", ui.nodes);
+    ui.click("Use Claude Code in this window");
+    ui.click("Done");
+    assert_eq!(ui.app.settings.inside, [Agent::Claude]);
+    ui.ask("Hi");
+    ui.answered();
+    assert!(ui.sees("Hello"));
+    // Switched off, it stops, and nothing starts it again.
+    ui.app.let_agent_in(&ui.ctx.clone(), Agent::Claude, false);
+    ui.settle();
+    assert!(ui.app.agents.connected.is_empty() && !ui.sees("Send"));
+}
+
+#[test]
+fn an_agent_is_not_even_asked_about_a_closed_project() {
+    let mut ui = Ui::with_worker(|_, _, _| panic!("nobody should ask"));
+    let root = ui.dir.0.to_string_lossy().into_owned();
+    ui.app.let_agents_use(&ui.ctx.clone(), &root, false);
+    ui.ask("Hello");
+    ui.answered();
+    assert!(matches!(ui.app.agents.tasks[0].entries.last(), Some(Entry::Problem(p)) if p.starts_with("You do not let agents use")));
+}
+
+#[test]
+fn a_letter_for_a_task_that_is_gone_is_not_lost() {
+    let mut ui = Ui::new();
+    let root = ui.dir.0.to_string_lossy().into_owned();
+    ui.send(Letter { id: Mailbox::new_id(), agent: "Claude Code".into(), by: Some("from yesterday".into()), root, why: "Later.".into(), task: None, what: What::File { name: "late.txt".into(), text: "1\n".into() }, answer: Answer::Waiting, checks: None });
+    assert!(ui.sees("Later."));
+    ui.ctrl(Key::R);
+    ui.click("Accept late.txt");
+    assert_eq!((ui.disk("late.txt").as_str(), &ui.answers()[..]), ("1\n", &[Answer::Accepted][..]));
+}
+
+// ---- Agents that were started elsewhere
+
+impl Ui {
+    /// Something that an agent outside the window proposes for a project.
+    fn letter(&mut self, root: &str, what: What) -> String {
+        let letter = Letter { id: Mailbox::new_id(), agent: "Claude Code".into(), by: None, root: root.into(), why: "Test it.".into(), task: None, what, answer: Answer::Waiting, checks: None };
+        self.send(letter.clone());
+        letter.id
+    }
+
+    fn edit_letter(&mut self, name: &str, old: &str, new: &str) -> String {
+        let root = self.dir.0.to_string_lossy().into_owned();
+        self.letter(&root, What::Edit { name: name.into(), old: old.into(), new: new.into() })
+    }
+
+    /// The user's answers, in the order of the letters.
+    fn answers(&self) -> Vec<Answer> {
+        self.app.outside.mailbox.as_ref().unwrap().all().into_iter().map(|l| l.answer).collect()
+    }
+}
+
+#[test]
+fn what_the_user_decided_can_be_found_later() {
+    use crate::board::{Idea, Kind};
+    let mut ui = Ui::with_board(&["kind: task|Plot the weeks", "kind: task|Something else"]);
+    let root = ui.at("Flu Watch");
+    let folder = ui.dir.0.join("History");
+    ui.app.past.history = Some(History { folder: folder.clone() });
+    ui.app.settings.name = Some("Ana".into());
+    let file = |name: &str, text: &str| What::File { name: name.into(), text: text.into() };
+    let propose = |ui: &mut Ui, what: What, why: &str| {
+        ui.send(Letter { id: Mailbox::new_id(), agent: "Codex".into(), by: None, root: root.clone(), why: why.into(), task: Some("FW-1".into()), what, answer: Answer::Waiting, checks: None });
+    };
+    propose(&mut ui, file("plot.R", "plot(1:52)\n"), "A year has 52 weeks.");
+    propose(&mut ui, file("extra.R", "key <- 'x'\npassword = 'hunter2'\n"), "It needs a password.");
+    ui.ctrl(Key::R);
+    ui.click("Accept plot.R");
+    ui.wait_for(|ui| ui.disk("Flu Watch/plot.R") == "plot(1:52)\n");
+    ui.click("Reject extra.R");
+    ui.letter(&root, What::Edit { name: "plot.R".into(), old: "nothing like it".into(), new: "x".into() });
+    ui.letter(&root, What::Plan { ideas: vec![Idea { title: "Colours".into(), kind: Kind::Task, ..Default::default() }, Idea { title: "Sounds".into(), kind: Kind::Task, ..Default::default() }] });
+    ui.app.show_board(&ui.ctx.clone());
+    ui.settle();
+    ui.click("Include Sounds");
+    ui.click("Add 1 to Board");
+
+    // Another window, or a later day.
+    let history = History { folder };
+    ui.wait_for(|_| history.recent(10, |_| true).len() == 4);
+    (ui.app.past.entries, ui.app.past.loaded) = (Vec::new(), false);
+    ui.app.run(&ui.ctx.clone(), Command::ShowHistory);
+    ui.wait_for(|ui| ui.app.past.loaded);
+    ui.settle();
+    assert!(ui.app.past.shown && !ui.app.planning.shown);
+    for name in ["Plan with 2 items, Accepted, Claude Code", "plot.R, Did not fit, Claude Code", "extra.R, Rejected, Codex", "plot.R, Accepted, Codex"] {
+        assert!(ui.sees(name), "{name}: {:?}", ui.nodes);
+    }
+    ui.click("extra.R, Rejected, Codex");
+    assert_eq!(ui.app.past.open, Some(2), "the third one from the top");
+    let kept = &ui.app.past.entries.iter().find(|e| e.name == "extra.R").unwrap();
+    assert!(kept.by == "Ana" && kept.lines.len() == 2 && !format!("{kept:?}").contains("hunter2"), "{kept:?}");
+    ui.app.past.focus = true;
+    ui.settle();
+    ui.typing("fw-1 accepted");
+    assert!(ui.sees("plot.R, Accepted, Codex") && !ui.sees("extra.R, Rejected, Codex") && ui.app.past.open.is_none());
+
+    // From the task there and back again.
+    ui.click("plot.R, Accepted, Codex");
+    ui.click("Open FW-1");
+    ui.click("2 decided");
+    assert!(ui.app.past.shown && ui.app.past.query == "FW-1" && ui.sees("extra.R, Rejected, Codex") && !ui.sees("plot.R, Did not fit, Claude Code"));
+    ui.click("plot.R, Accepted, Codex");
+    ui.click("Open File");
+    ui.wait_for(|ui| ui.app.active.is_some());
+    assert_eq!((ui.text(), ui.app.past.shown), ("plot(1:52)\n".into(), false));
+    // The next agent hears about it with the task.
+    let told = history.for_agents(&root, "FW-1").unwrap();
+    assert!(told.contains("Codex, extra.R: rejected. Its reason was: It needs a password."), "{told}");
+    assert_eq!(history.for_agents(&root, "FW-2"), None);
+}
+
+#[test]
+fn smoke_the_history_at_every_size() {
+    let mut ui = Ui::with_board(&["kind: task|Plot the weeks"]);
+    let root = ui.at("Flu Watch");
+    ui.app.past.history = Some(History { folder: ui.dir.0.join("History") });
+    let long = "word ".repeat(200);
+    let entry = |i: usize| history::Entry { when: format!("2026-{:02}-11T09:30:00-08:00", 1 + i % 12), root: root.clone(), agent: long.clone(), task: Some(("FW-1".into(), long.clone())), sort: [history::Sort::Change, history::Sort::NewFile, history::Sort::Note, history::Sort::Plan][i % 4], name: format!("{}/{i}.R", long.trim()), why: vec![long.clone(); 2], added: 5_000, removed: i, lines: (0..50).map(|n| (['=', '+', '-', '~', '?'][n % 5], n, long.clone())).collect(), checks: Some(long.clone()), decision: [history::Decision::Accepted, history::Decision::Rejected, history::Decision::Unfit(long.clone())][i % 3].clone(), by: "Ana".into() };
+    for count in [0, 300] {
+        for size in [vec2(1400.0, 900.0), vec2(720.0, 460.0), vec2(300.0, 200.0), vec2(80.0, 60.0), vec2(3840.0, 2160.0)] {
+            ui.size = size;
+            ui.app.run(&ui.ctx.clone(), Command::ShowHistory);
+            ui.settle();
+            ui.app.finish_looking_back((0..count).map(entry).collect());
+            ui.settle();
+            for open in (0..count).take(4) {
+                ui.app.past.open = Some(open);
+                ui.settle();
+            }
+            ui.app.past.everywhere = true;
+            ui.settle();
+            assert!(ui.app.past.shown);
+            ui.app.back();
+        }
+    }
+}
+
+impl Ui {
+    /// Add the agent at this address by its card, with this token.
+    fn meet(&mut self, url: &str, token: &str) {
+        self.app.run(&self.ctx.clone(), Command::ShowIntegrations);
+        self.settle();
+        self.click("Agent on a Server");
+        self.app.show_board(&self.ctx.clone());
+        self.settle();
+        self.typing(url);
+        self.press(Modifiers::NONE, Key::Enter);
+        self.typing(token);
+        self.press(Modifiers::NONE, Key::Enter);
+    }
+
+    fn said(&self) -> Vec<String> {
+        let entries = self.app.agents.tasks.iter().flat_map(|t| &t.entries);
+        entries.filter_map(|e| match e { Entry::You(t) | Entry::Agent(t) | Entry::Step(t) | Entry::Problem(t) => Some(t.clone()), Entry::Context { .. } => None }).collect()
+    }
+
+    /// Click something that is not in the column with agents, although they have the same there.
+    fn click_left(&mut self, label: &str) {
+        let all = self.nodes.iter().filter(|n| n.0 == label).map(|n| n.1.center());
+        let at = all.min_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+        self.click_at(at);
+    }
+
+    /// Open a task on the board, and send it to the pretend agent.
+    fn send_away(&mut self, card: &str) {
+        self.click_left(card);
+        self.click("Give It to Flu Agent…");
+        self.click_left("Send");
+    }
+}
+
+#[test]
+fn a_task_goes_to_an_agent_on_a_server_and_comes_back_as_a_proposal() {
+    use crate::board::State as At;
+    let (url, asked) = crate::web::tests::pretend(crate::a2a::tests::agent());
+    let mut ui = Ui::with_board(&["kind: epic|Report", "kind: task; part of: FW-1|Colours in plot.R"]);
+    ui.make("Flu Watch/data/x.csv", "a\n1\n");
+    ui.make("Flu Watch/keys.R", "k <- 'right is the key'\n");
+    ui.app.refresh(&ui.ctx.clone());
+    ui.settle();
+    let history = History { folder: ui.dir.0.join("History") };
+    ui.app.past.history = Some(history.clone());
+
+    ui.meet(&url, "wrong");
+    let Some(Dialog::Meeting(meeting)) = &ui.app.dialog else { panic!("the sheet is still open") };
+    assert_eq!(meeting.trouble.as_deref(), Some("Flu Agent does not accept your key."));
+    for fact in ["Run by: Data Team", "Works at: 127.0.0.1", "Speaks: A2A 1.0", "Can do: Write R code"] {
+        assert!(ui.sees(fact), "{fact}: {:?}", ui.nodes);
+    }
+    assert!(ui.app.settings.elsewhere.is_empty(), "nothing is kept that does not work");
+    let Some(Dialog::Meeting(meeting)) = &mut ui.app.dialog else { panic!() };
+    meeting.key = "right".into();
+    ui.settle();
+    ui.click("Add");
+    assert!(ui.app.dialog.is_none() && ui.message().starts_with("Flu Agent is ready"), "{}", ui.message());
+    let contact = ui.app.settings.elsewhere[0].clone();
+    assert_eq!(contact.key().as_deref(), Some("right"));
+    assert!(!serde_json::to_string(&ui.app.settings).unwrap().contains("right"), "the settings do not have the key");
+    let before = asked.lock().unwrap().len();
+
+    ui.click("FW-2 Colours in plot.R");
+    ui.click("Give It to Flu Agent…");
+    let Some(Dialog::Packing(packing)) = &ui.app.dialog else { panic!() };
+    assert_eq!(packing.files, ["plot.R"], "the task speaks of it");
+    // Data can be found, but not chosen.
+    ui.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("files for agent")));
+    ui.settle();
+    ui.typing("x.csv");
+    assert!(ui.sees("data/x.csv: May hold data, so it stays here"), "{:?}", ui.nodes);
+    ui.click("data/x.csv: May hold data, so it stays here");
+    ui.click("Show What It Gets");
+    let Some(Dialog::Packing(packing)) = &ui.app.dialog else { panic!() };
+    assert_eq!(packing.files, ["plot.R"]);
+    let shown = packing.preview.clone().unwrap();
+    assert!(shown.contains("FW-2") && shown.contains("Colours in plot.R") && shown.contains("File: plot.R\n```\nplot(1)\n```"), "{shown}");
+    assert_eq!(asked.lock().unwrap().len(), before, "nothing has left so far");
+    ui.click_left("Send");
+    assert!(ui.app.dialog.is_none(), "{:?}", ui.nodes);
+
+    ui.wait_for(|ui| ui.app.agents.tasks[0].asks);
+    assert!(ui.sees("Flu Agent waits for your answer") && ui.sees_part("Which colour should it have?"), "{:?}", ui.nodes);
+    assert!(ui.said().contains(&"Reading the code".to_owned()) && ui.said().contains(&"Gets the task and its specification, with plot.R".to_owned()), "{:?}", ui.said());
+    assert_eq!((ui.item("FW-2").state, ui.item("FW-2").who.as_deref()), (At::Doing, Some("Flu Agent")));
+    ui.app.agents.focus = true;
+    ui.settle();
+    ui.typing("Blue. My number is 123-45-6789");
+    ui.press(Modifiers::NONE, Key::Enter);
+    ui.wait_for(|ui| ui.app.agents.waiting() > 0);
+    let sent: Vec<String> = asked.lock().unwrap().iter().map(|a| String::from_utf8_lossy(&a.body).into_owned()).collect();
+    assert!(sent.iter().any(|s| s.contains("Blue. My number is [left out]") && s.contains("\"taskId\":\"t0\"")), "{sent:?}");
+    assert!(!sent.concat().contains("6789"));
+
+    assert_eq!(ui.disk("Flu Watch/plot.R"), "plot(1)\n", "nothing is saved before the user has seen it");
+    ui.wait_for(|ui| ui.item("FW-2").state == At::Review);
+    assert!(ui.item("FW-2").log.iter().any(|l| l.contains("The points are blue now.") && l.contains("Proposed a change: plot.R")), "{:?}", ui.item("FW-2").log);
+    ui.ctrl(Key::R);
+    assert!(ui.sees_part("Blue is easy to see."), "{:?}", ui.nodes);
+    ui.click("Accept plot.R");
+    ui.wait_for(|ui| ui.disk("Flu Watch/plot.R") == "plot(1, col = 'blue')\n");
+    ui.wait_for(|_| history.recent(9, |_| true).len() == 1);
+    let entry = &history.recent(9, |_| true)[0];
+    assert_eq!((entry.agent.as_str(), entry.why.as_slice(), entry.task.as_ref().map(|t| t.0.as_str())), ("Flu Agent", ["Blue is easy to see.".to_owned()].as_slice(), Some("FW-2")));
+
+    // The conversation goes on, and now it gets the file as it is.
+    ui.app.agents.focus = true;
+    ui.settle();
+    ui.typing("Thanks!");
+    ui.press(Modifiers::NONE, Key::Enter);
+    ui.wait_for(|ui| ui.said().contains(&"You are welcome.".to_owned()));
+    let last = String::from_utf8_lossy(&asked.lock().unwrap().last().unwrap().body).into_owned();
+    assert!(last.contains("Thanks!") && last.contains("col = 'blue'") && last.contains("\"contextId\":\"c1\"") && !last.contains("taskId"), "{last}");
+
+    // A file with its key goes nowhere, not even to itself.
+    assert!(crate::integrations::keys(&ui.app.settings).contains(&"right".to_owned()));
+    ui.app.look_at_contact(&contact);
+    ui.settle();
+    ui.click("Remove…");
+    ui.click("Remove");
+    assert!(ui.app.settings.elsewhere.is_empty() && contact.key().is_none());
+}
+
+#[test]
+fn a_task_elsewhere_can_be_stopped_and_can_fail() {
+    use crate::board::State as At;
+    let (url, asked) = crate::web::tests::pretend(crate::a2a::tests::agent());
+    let mut ui = Ui::with_board(&["kind: task|Something impossible", "kind: task|It takes forever"]);
+    ui.meet(&url, "right");
+    ui.send_away("FW-1 Something impossible");
+    ui.wait_for(|ui| ui.said().contains(&"Flu Agent could not finish this.".to_owned()));
+    ui.wait_for(|ui| ui.item("FW-1").state == At::ToDo);
+    assert!(ui.item("FW-1").who.is_none() && ui.item("FW-1").log.iter().any(|l| l.contains("There is no such data.")), "{:?}", ui.item("FW-1").log);
+    ui.send_away("FW-2 It takes forever");
+    ui.wait_for(|ui| ui.item("FW-2").state == At::Doing);
+    let calls = |what: &str| asked.lock().unwrap().iter().filter(|a| String::from_utf8_lossy(&a.body).contains(what)).count();
+    ui.wait_for(|_| calls("GetTask") > 4);
+    ui.click("Stop");
+    ui.wait_for(|_| calls("CancelTask") == 1);
+    ui.wait_for(|ui| ui.item("FW-2").state == At::ToDo);
+    let so_far = calls("GetTask");
+    std::thread::sleep(Duration::from_millis(80));
+    ui.settle();
+    assert!(calls("GetTask") <= so_far + 1, "nobody asks for it any more");
+    // The user keeps agents out of this project.
+    ui.app.settings.closed = vec![ui.at("Flu Watch")];
+    let before = asked.lock().unwrap().len();
+    ui.send_away("FW-1 Something impossible");
+    let Some(Dialog::Packing(packing)) = &ui.app.dialog else { panic!() };
+    assert!(packing.trouble.as_deref().unwrap().contains("do not let agents use"));
+    assert_eq!((asked.lock().unwrap().len(), ui.item("FW-1").state), (before, At::ToDo));
+}
+
+#[test]
+fn another_window_goes_on_with_a_task_elsewhere() {
+    let (url, _) = crate::web::tests::pretend(crate::a2a::tests::agent());
+    let mut ui = Ui::with_board(&["kind: task|Colours in plot.R"]);
+    let folder = ui.dir.0.join("Tasks");
+    ui.app.errands.folder = Some(folder.clone());
+    ui.meet(&url, "right");
+    ui.send_away("FW-1 Colours in plot.R");
+    ui.wait_for(|ui| ui.app.agents.tasks[0].asks);
+    let kept = |end: &str| fs::read_dir(&folder).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == end)).count();
+    assert_eq!(kept("json"), 1);
+
+    // The window closes, and the next one opens.
+    let settings = ui.app.settings.clone();
+    ui.app = App::new(settings);
+    ui.app.errands.folder = Some(folder.clone());
+    let root = ui.at("Flu Watch");
+    ui.app.open_folder(&ui.ctx.clone(), root);
+    ui.app.resume_errands(&ui.ctx.clone());
+    ui.wait_for(|ui| ui.app.agents.tasks.first().is_some_and(|t| t.asks));
+    assert_eq!(ui.said().iter().filter(|s| s.contains("Which colour")).count(), 1, "{:?}", ui.said());
+    ui.app.agents.current = Some(ui.app.agents.tasks[0].id);
+    ui.app.agents.focus = true;
+    ui.settle();
+    ui.typing("Blue");
+    ui.press(Modifiers::NONE, Key::Enter);
+    ui.wait_for(|ui| ui.app.agents.waiting() == 1);
+    assert_eq!((kept("json"), kept("lock")), (0, 0), "it is over");
+}
+
+#[test]
+fn smoke_agents_elsewhere_at_every_size() {
+    let mut ui = Ui::with_board(&["kind: task|Colours in plot.R"]);
+    let long = "word ".repeat(80);
+    let card = |name: &str| {
+        let mut card = crate::a2a::tests::card("https://agents.example.org");
+        (card["name"], card["description"]) = (name.into(), long.as_str().into());
+        card["skills"] = serde_json::Value::Array(vec![serde_json::json!({ "name": long }); 20]);
+        crate::a2a::read_card(&card, "https://agents.example.org/x.json").unwrap()
+    };
+    ui.app.settings.elsewhere = vec![card("Flu Agent"), card(&long)];
+    for size in [vec2(1400.0, 900.0), vec2(720.0, 460.0), vec2(300.0, 200.0), vec2(80.0, 60.0), vec2(3840.0, 2160.0)] {
+        ui.size = size;
+        ui.app.run(&ui.ctx.clone(), Command::ConnectAgents);
+        ui.settle();
+        ui.app.meet_agent();
+        ui.settle();
+        let one = ui.app.settings.elsewhere[1].clone();
+        ui.app.look_at_contact(&one);
+        ui.settle();
+        if let Some(Dialog::Meeting(meeting)) = &mut ui.app.dialog {
+            (meeting.trouble, meeting.removing) = (Some(long.clone()), size.x > 1000.0);
+        }
+        ui.settle();
+        ui.app.offer_errand(&ui.ctx.clone(), "FW-1", one);
+        ui.settle();
+        if let Some(Dialog::Packing(packing)) = &mut ui.app.dialog {
+            (packing.trouble, packing.showing, packing.preview) = (Some(long.clone()), true, Some(long.repeat(20)));
+            packing.files = (0..40).map(|i| format!("{}/{i}.R", long.trim())).collect();
+        }
+        ui.settle();
+        ui.app.dialog = None;
+        ui.app.run(&ui.ctx.clone(), Command::ShowIntegrations);
+        ui.settle();
+        ui.app.back();
+    }
+}
+
+#[test]
+fn an_agent_outside_the_window_proposes_and_the_user_decides() {
+    let mut ui = Ui::new();
+    ui.write("main.rs", "let password = \"hunter2\";\r\nlet a = 1;\r\n");
+    ui.edit_letter("main.rs", "let a = 1;", "let a = 2;");
+    assert!(ui.message().starts_with("Claude Code proposes a change to main.rs"), "{}", ui.message());
+    assert!(ui.sees("Test it.") && !ui.sees("Send"), "it says why, but it cannot be asked here");
+    assert_eq!(ui.answers(), [Answer::Waiting]);
+    ui.ctrl(Key::R);
+    ui.click("Accept main.rs");
+    assert_eq!(ui.disk("main.rs"), "let password = \"hunter2\";\r\nlet a = 2;\r\n", "what the agent was not shown is still there");
+    assert_eq!(ui.answers(), [Answer::Accepted]);
+    // The next one starts a new page.
+    ui.edit_letter("src/lib.rs", "lib()", "library()");
+    assert_eq!(ui.verdicts(), [Verdict::Waiting]);
+    ui.click("Reject lib.rs");
+    assert_eq!(ui.disk("src/lib.rs"), "pub fn lib() {}\n");
+    assert_eq!(ui.answers(), [Answer::Accepted, Answer::Rejected]);
+}
+
+#[test]
+fn several_edits_of_a_file_are_one_change() {
+    let mut ui = Ui::new();
+    ui.edit_letter("notes.txt", "alpha\n", "one\n");
+    ui.edit_letter("notes.txt", "one\nbeta\n", "one\ntwo\n");
+    ui.edit_letter("notes.txt", "gamma", "three");
+    assert_eq!(ui.verdicts(), [Verdict::Waiting]);
+    assert!(matches!(&ui.answers()[..], [Answer::Waiting, Answer::Waiting, Answer::Failed(_)]), "{:?}", ui.answers());
+    ui.ctrl(Key::R);
+    ui.click("Accept notes.txt");
+    assert_eq!(ui.disk("notes.txt"), "one\ntwo\nAlpha beta\n");
+    assert_eq!(ui.answers()[..2], [Answer::Accepted, Answer::Accepted]);
+    // Something and its opposite leave nothing to decide.
+    ui.edit_letter("notes.txt", "one", "1");
+    ui.edit_letter("notes.txt", "1", "one");
+    assert!(ui.verdicts().is_empty() || ui.verdicts() == [Verdict::Accepted], "{:?}", ui.verdicts());
+    assert!(matches!(&ui.answers()[3..], [Answer::Failed(_), Answer::Failed(_)]));
+}
+
+#[test]
+fn an_agent_outside_hears_that_a_file_has_changed() {
+    let mut ui = Ui::new();
+    ui.edit_letter("notes.txt", "alpha", "one");
+    ui.write("notes.txt", "alpha\nsomething newer\n");
+    ui.ctrl(Key::R);
+    ui.click("Accept notes.txt");
+    assert_eq!(ui.disk("notes.txt"), "alpha\nsomething newer\n");
+    assert!(ui.message().contains("has changed since"), "{}", ui.message());
+    assert!(matches!(&ui.answers()[..], [Answer::Failed(why)] if why.contains("Read it again")));
+}
+
+#[test]
+fn proposals_for_another_project_are_kept_apart() {
+    let mut ui = Ui::with_memory();
+    let weather = ui.at("weather");
+    ui.letter(&weather, What::File { name: "R/new.R".into(), text: "f <- 1\n".into() });
+    assert_eq!(ui.message(), "Claude Code proposes a change to R/new.R in weather");
+    ui.letter(&weather, What::File { name: "../clinic/visits.R".into(), text: "".into() });
+    assert!(matches!(&ui.answers()[1], Answer::Failed(why) if why.contains("not inside")));
+    ui.app.run(&ui.ctx.clone(), Command::CloseFolder);
+    ui.ctrl(Key::R);
+    ui.click("Accept new.R");
+    assert_eq!(ui.disk("weather/R/new.R"), "f <- 1\n");
+    // Notes go to Memory Alpha, with a link to the project.
+    ui.letter(&weather, What::Note { title: "Stations".into(), text: "They report twice.".into() });
+    ui.click("Accept Stations.md");
+    assert_eq!(ui.disk("notes/Stations.md"), "# Stations\n\nProject: [[weather]]\n\nThey report twice.\n");
+    assert_eq!([&ui.answers()[0], &ui.answers()[2]], [&Answer::Accepted, &Answer::Accepted]);
+}
+
+#[test]
+fn letters_are_noticed_and_can_be_answered_in_another_window() {
+    let mut ui = Ui::new();
+    let mailbox = Mailbox { folder: ui.dir.0.join("Agents") };
+    ui.app.watch_mail(&ui.ctx.clone(), mailbox.clone());
+    let root = ui.dir.0.to_string_lossy().into_owned();
+    let letter = Letter { id: Mailbox::new_id(), agent: "Codex".into(), by: None, root, why: String::new(), task: None, what: What::File { name: "new.txt".into(), text: "1\n".into() }, answer: Answer::Waiting, checks: None };
+    let wait = |ui: &mut Ui, verdict: Verdict| {
+        let start = Instant::now();
+        while ui.verdicts() != [verdict] {
+            assert!(start.elapsed() < Duration::from_secs(20), "{:?}", ui.verdicts());
+            std::thread::sleep(Duration::from_millis(5));
+            ui.frame(vec![]);
+        }
+    };
+    mailbox.post(&letter).unwrap();
+    wait(&mut ui, Verdict::Waiting);
+    mailbox.answer(&letter.id, Answer::Rejected).unwrap();
+    wait(&mut ui, Verdict::Rejected);
+}
+
+#[test]
+fn agents_are_connected_with_a_button() {
+    let mut ui = Ui::new();
+    let dir = TempDir::new();
+    ui.app.outside.computer = Some(crate::connect::tests::made_up(&dir));
+    ui.app.look_for_agents(&ui.ctx.clone());
+    ui.wait_for(|ui| ui.sees("Claude Code: Ready to use"));
+    ui.click("Connect Agents…");
+    ui.wait_for(|ui| ui.sees("Codex: Not found here"));
+    assert!(!dir.0.join("home/.claude.json").exists(), "nothing changes until the user says so");
+    ui.click("Connect Claude Code");
+    assert!(ui.sees("Claude Code: Connected"), "{:?}", ui.app.outside.trouble);
+    ui.click("Copy");
+    assert_eq!(ui.copied, "claude --tools=");
+    ui.click("Disconnect Claude Code");
+    assert!(ui.sees("Claude Code: Not connected"));
+    ui.click("Done");
+    assert!(ui.app.dialog.is_none());
+}
+
+#[test]
+fn smoke_connecting_agents_at_every_size() {
+    let mut ui = Ui::new();
+    let dir = TempDir::new();
+    ui.app.outside.computer = Some(crate::connect::tests::made_up(&dir));
+    ui.app.run(&ui.ctx.clone(), Command::ConnectAgents);
+    ui.app.outside.trouble = Some((crate::connect::Client::Codex, "word ".repeat(200)));
+    ui.wait_for(|ui| ui.app.outside.links.len() == 4);
+    for size in [vec2(1400.0, 900.0), vec2(720.0, 460.0), vec2(300.0, 200.0), vec2(80.0, 60.0)] {
+        ui.size = size;
+        ui.settle();
+        assert!(ui.app.dialog.is_some());
+    }
+}
+
+#[test]
+fn smoke_what_left_at_every_size() {
+    for size in [vec2(720.0, 460.0), vec2(1280.0, 800.0), vec2(200.0, 120.0)] {
+        let mut ui = Ui { size, ..Ui::new() };
+        ui.app.dialog = Some(Dialog::Left(Vec::new()));
+        ui.settle();
+        assert!(size.x < 700.0 || ui.sees("Nothing so far."));
+        let entry = |when: &str, refused: Option<&str>| dataflow::Entry {
+            when: when.into(),
+            kind: dataflow::Kind::Server,
+            to: "https://a-very-long-name.example.org/".repeat(5),
+            project: "é日本".into(),
+            what: vec!["a/long/path/".repeat(20), String::new()],
+            count: 9000,
+            size: u64::MAX / 2,
+            left_out: Default::default(),
+            refused: refused.map(str::to_owned),
+        };
+        let some = [entry("2026-12-23T21:40:05-08:00", None), entry("nonsense", None), entry("1999-01-01T00:00:00Z", Some("Because"))];
+        ui.app.dialog = Some(Dialog::Left(some.into_iter().cycle().take(300).collect()));
+        ui.settle();
+        ui.press(Modifiers::NONE, Key::Escape);
+        assert!(ui.app.dialog.is_none());
+    }
+}
+
+#[test]
+fn questions_keep_their_order_and_stopped_ones_are_dropped() {
+    let mut ui = Ui::with_memory();
+    ui.app.agents.connected = vec![Agent::Claude];
+    let ctx = ui.ctx.clone();
+    for text in ["one stations", "two", "three"] {
+        ui.app.agents.draft = text.into();
+        ui.app.ask(&ctx);
+    }
+    ui.settle();
+    let asked = |ui: &Ui| ui.asked().iter().map(|a| a.2.to_owned()).collect::<Vec<_>>();
+    assert_eq!(asked(&ui), ["one stations", "two", "three"]);
+    ui.app.agents.draft = "four".into();
+    ui.app.ask(&ctx);
+    ui.app.stop(1);
+    ui.app.agents.draft = "five".into();
+    ui.app.ask(&ctx);
+    ui.settle();
+    assert_eq!(asked(&ui)[3..], ["five"]);
+}
+
+#[test]
+fn what_an_agent_wants_to_remember_needs_a_yes() {
+    let mut ui = Ui::with_memory();
+    ui.ask("Set up the project");
+    ui.post(What::Note { title: "Station rules".into(), text: "Always drop the midnight rows.".into() });
+    ui.hear(Message::Done);
+    assert!(!ui.dir.0.join("notes/Station rules.md").exists());
+    ui.click("Review Change");
+    ui.click("Accept Station rules.md");
+    assert_eq!(ui.disk("notes/Station rules.md"), "# Station rules\n\nProject: [[fresh]]\n\nAlways drop the midnight rows.\n");
+    // It comes along with every later task in this project, whatever that is about.
+    ui.click("New Task");
+    ui.ask("Something unrelated");
+    assert!(ui.context().contains("Always drop the midnight rows."), "{}", ui.context());
+}
+
+#[test]
+fn a_good_answer_can_be_kept_as_a_note() {
+    let mut ui = Ui::with_memory();
+    ui.ask("Which style?");
+    ui.hear(Message::Say("Use tabs.".into()));
+    assert!(!ui.sees("Keep as Note…"), "not while it is still answering");
+    ui.hear(Message::Done);
+    ui.click("Keep as Note…");
+    ui.press(CTRL, Key::A);
+    ui.typing("House style");
+    ui.click("Create Note");
+    assert_eq!(ui.titles(), ["House style.md"]);
+    assert_eq!(ui.text(), "# House style\n\nProject: [[fresh]]\n\nUse tabs.\n");
+    ui.typing("More.");
+    assert!(ui.text().ends_with("Use tabs.\nMore."), "ready to write on");
+    // The same name cannot be used twice, and nothing is lost by trying.
+    ui.press(CTRL_SHIFT, Key::N);
+    ui.typing("house STYLE");
+    assert!(ui.sees("There is a note with this name already"));
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert!(ui.app.dialog.is_some());
+}
+
+#[test]
+fn links_are_completed_followed_and_seen_from_the_other_side() {
+    let mut ui = Ui::with_memory();
+    ui.press(CTRL_SHIFT, Key::N);
+    ui.typing("Plan");
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert_eq!(ui.titles(), ["Plan.md"]);
+    ui.typing("See [[wea");
+    ui.press(Modifiers::NONE, Key::Enter);
+    ui.typing(" and [[Idea");
+    ui.press(Modifiers::NONE, Key::Escape);
+    ui.typing("s]]");
+    assert!(ui.text().ends_with("See [[weather]] and [[Ideas]]"), "{:?}", ui.text());
+    ui.ctrl(Key::S);
+
+    // A note that does not exist yet can be started from its link.
+    let end = ui.text().chars().count();
+    ui.go(end - 3);
+    ui.press(Modifiers::ALT, Key::Enter);
+    ui.click("Create Note");
+    assert_eq!(ui.titles(), ["Plan.md", "Ideas.md"]);
+    ui.click("Linked from Plan");
+    assert!(ui.text().starts_with("# Plan"));
+
+    ui.go(end - 18);
+    ui.press(Modifiers::ALT, Key::Enter);
+    assert!(ui.app.workspace.as_ref().unwrap().root.ends_with("weather"));
+    ui.go(0);
+    ui.press(Modifiers::ALT, Key::Enter);
+    assert_eq!(ui.message(), "There is no link at the cursor");
+}
+
+#[test]
+fn ctrl_click_opens_a_link() {
+    let mut ui = Ui::with_memory();
+    ui.make("notes/A.md", "[[B]]\n\nthe end");
+    ui.make("notes/B.md", "This is B. #tagged");
+    ui.app.open_at(&ui.ctx.clone(), ui.at("notes/A.md"), None);
+    ui.app.learn(&ui.ctx.clone(), None);
+    ui.settle();
+    let click = |ui: &mut Ui, modifiers: Modifiers| {
+        let page = ui.nodes.iter().find(|(l, _)| l.contains("[[B]]") || l.contains("#tagged")).expect("the page is on screen").1;
+        let pos = page.left_top() + vec2(30.0, 14.0);
+        let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
+        for events in [vec![Event::ModifiersChanged(modifiers), Event::PointerMoved(pos)], vec![button(true)], vec![button(false)], vec![Event::ModifiersChanged(Modifiers::NONE)]] {
+            ui.time += 1.0 / 60.0;
+            let app = &mut ui.app;
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), ui.size)), time: Some(ui.time), events, ..Default::default() };
+            ui.ctx.run_ui(input, |ui| view::draw(app, ui)).textures_delta.clear();
+        }
+        ui.settle();
+    };
+    click(&mut ui, Modifiers::NONE);
+    assert_eq!(ui.titles(), ["A.md"], "a plain click only moves the cursor");
+    click(&mut ui, CTRL);
+    assert_eq!(ui.titles(), ["A.md", "B.md"]);
+    ui.go(15);
+    ui.press(Modifiers::ALT, Key::Enter);
+    assert!(ui.app.memory.shown && ui.app.memory.query == "#tagged" && ui.sees("notes/B.md"), "a tag shows its notes");
+}
+
+#[test]
+fn searching_finds_everything_and_opens_it_at_the_line() {
+    let mut ui = Ui::with_memory();
+    ui.open("fresh/main.py");
+    ui.press(CTRL_SHIFT, Key::B);
+    ui.typing("midnight stations");
+    ui.click("weather/clean.py");
+    assert!(ui.sees("Line 63, Column 1"), "{:?}", ui.cursor());
+    ui.press(CTRL_SHIFT, Key::B);
+    assert!(ui.sees("weather/clean.py"), "the search is still there");
+    ui.press(Modifiers::NONE, Key::Escape);
+    assert!(ui.app.memory.shown && ui.sees("clinic"), "the first Escape clears the search");
+    ui.typing("zzzz");
+    assert!(ui.sees("Nothing found. Try other words."));
+    ui.press(Modifiers::NONE, Key::Escape);
+    ui.press(Modifiers::NONE, Key::Escape);
+    ui.typing("y");
+    assert!(ui.text().contains("y    # Stations"), "the keyboard is back on the page");
+}
+
+#[test]
+fn it_learns_while_you_work() {
+    let mut ui = Ui::with_memory();
+    ui.open("fresh/main.py");
+    ui.typing("# giraffe ");
+    ui.ctrl(Key::S);
+    ui.app.open_folder(&ui.ctx.clone(), ui.at("clinic"));
+    ui.settle();
+    ui.ask("giraffe");
+    assert!(ui.context().contains("# giraffe print(1)"), "{}", ui.context());
+    // After a restart it reads everything again, before it answers the first question.
+    let mut again = Ui::empty();
+    again.app.settings = ui.app.settings.clone();
+    again.app.agents.connected = vec![Agent::Claude];
+    again.app.open_folder(&again.ctx.clone(), ui.at("clinic"));
+    while again.app.workspace.is_none() {
+        again.frame(vec![]);
+    }
+    again.app.agents.draft = "giraffe".into();
+    again.app.ask(&again.ctx.clone());
+    again.settle();
+    assert!(again.context().contains("# giraffe print(1)"));
+}
+
+#[test]
+fn personal_numbers_in_notes_are_pointed_out_and_never_shared() {
+    let mut ui = Ui::with_memory();
+    ui.make("notes/Case.md", "# Case\n\nSSN 123-45-6789 for the giraffe\n");
+    ui.app.open_at(&ui.ctx.clone(), ui.at("notes/Case.md"), None);
+    ui.settle();
+    ui.typing(" ");
+    ui.ctrl(Key::S);
+    assert!(ui.message().starts_with("Saved Case.md. Line 3 has what looks like a Social Security number."), "{}", ui.message());
+    ui.ask("What about the giraffe?");
+    assert!(ui.context().contains("SSN [left out] for the giraffe"), "{}", ui.context());
+}
+
+#[test]
+fn smoke_the_second_memory_at_every_size() {
+    for size in [vec2(720.0, 460.0), vec2(1280.0, 800.0), vec2(3840.0, 2160.0), vec2(200.0, 120.0)] {
+        let mut ui = Ui::empty();
+        ui.size = size;
+        ui.app.show_memory(&ui.ctx.clone());
+        ui.settle();
+        let mut ui = Ui { size, ..Ui::with_memory() };
+        for i in 0..30 {
+            ui.make(&format!("notes/Note {i}.md"), &format!("[[Note {}]] [[Missing {i}]] #tag{} {}", i * 7 % 30, i % 4, "words ".repeat(90)));
+        }
+        ui.app.learn(&ui.ctx.clone(), None);
+        ui.app.show_memory(&ui.ctx.clone());
+        ui.settle();
+        ui.app.memory.query = "words".into();
+        ui.settle();
+        ui.app.offer_note(&ui.ctx.clone(), "A name".into(), "text ".repeat(900));
+        ui.settle();
+        ui.app.dialog = None;
+        ui.app.open_at(&ui.ctx.clone(), ui.at("notes/Note 1.md"), None);
+        ui.settle();
+        ui.typing("[[");
+        ui.press(Modifiers::NONE, Key::ArrowDown);
+        ui.press(Modifiers::NONE, Key::Tab);
+        assert!(ui.text().contains("]][[Note"), "{}", &ui.text()[..60]);
+    }
+}
+
+// ---- Projects
+
+#[test]
+fn a_new_project_is_created_and_opened_from_one_page() {
+    let mut ui = Ui::empty();
+    ui.click("New Project…");
+    ui.typing("Flu Season");
+    assert!(ui.nodes.iter().any(|(l, _)| l.starts_with("Creates data/raw/") && l.contains("scripts/01-load.R")), "{:?}", ui.nodes);
+    ui.click("Python Analysis");
+    assert!(ui.nodes.iter().any(|(l, _)| l.contains("scripts/01_load.py") && !l.contains("01-load.R")));
+    let home = ui.at("Projects");
+    assert!(ui.sees(&format!("Goes in {home}")));
+    assert!(!ui.dir.0.join("Projects").exists(), "nothing is created before the user agrees");
+    ui.click("Create Project");
+    assert_eq!(ui.app.workspace.as_ref().unwrap().root, Machine::Local.join(&home, "Flu Season"));
+    assert!(ui.disk("Projects/Flu Season/README.md").starts_with("# Flu Season\n\n## Folders"));
+    assert!(ui.app.planning.shown && ui.sees("What should be ready first?"), "a project starts with its plan");
+    assert!(ui.app.dialog.is_none() && ui.dir.0.join("Projects/Flu Season/data/raw").is_dir());
+    assert!(ui.app.sessions.is_empty(), "no program is started");
+}
+
+#[test]
+fn a_project_name_that_is_taken_is_noticed_while_typing() {
+    let mut ui = Ui::empty();
+    ui.make("Projects/Flu/README.md", "mine");
+    ui.look();
+    ui.app.run(&ui.ctx.clone(), Command::NewProject);
+    ui.settle();
+    ui.typing("flu");
+    if cfg!(windows) {
+        assert!(ui.sees("There is a project with this name already"));
+        ui.press(Modifiers::NONE, Key::Enter);
+        assert!(ui.app.dialog.is_some() && ui.app.workspace.is_none());
+    }
+    // Enter works from the keyboard as soon as the name is free.
+    ui.click("R Analysis");
+    ui.app.dialog = Some(Dialog::Project(Default::default()));
+    ui.settle();
+    ui.typing("Flu 2");
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert!(ui.dir.0.join("Projects/Flu 2/scripts/01-load.R").exists());
+    assert_eq!(ui.disk("Projects/Flu/README.md"), "mine");
+}
+
+#[test]
+fn a_project_that_cannot_be_created_keeps_what_was_typed() {
+    let mut ui = Ui::empty();
+    // A file where the folder should be.
+    ui.write("Projects", "");
+    ui.app.run(&ui.ctx.clone(), Command::NewProject);
+    ui.settle();
+    ui.typing("Flu");
+    ui.click("Create Project");
+    assert!(ui.message().starts_with("Could not create the project: "), "{}", ui.message());
+    assert!(matches!(&ui.app.dialog, Some(Dialog::Project(d)) if d.name == "Flu"));
+}
+
+#[test]
+fn projects_go_where_the_user_wants_them() {
+    let mut ui = Ui::empty();
+    ui.app.run(&ui.ctx.clone(), Command::NewProject);
+    ui.settle();
+    ui.typing("Flu");
+    ui.click("Change…");
+    assert_eq!(ui.asked_for(), Some(Pick::Home));
+    // The folder does not exist yet, so it starts at the one above.
+    assert!(same_path(&ui.app.picker.as_ref().unwrap().explorer.folder, &ui.at("")));
+    ui.click("New Folder");
+    ui.typing("elsewhere");
+    ui.press(Modifiers::NONE, Key::Enter);
+    ui.click("Choose");
+    let elsewhere = ui.at("elsewhere");
+    assert!(ui.sees(&format!("Goes in {elsewhere}")));
+    ui.click("Create Project");
+    assert!(ui.dir.0.join("elsewhere/Flu/README.md").exists() && !ui.dir.0.join("Projects").exists());
+}
+
+#[test]
+fn the_name_of_the_project_switches_to_another_one() {
+    let mut ui = Ui::empty();
+    ui.make("Projects/one/a.txt", "");
+    ui.make("Projects/two/b.txt", "");
+    ui.look();
+    let projects = ["one", "two"].map(|p| Machine::Local.join(&ui.at("Projects"), p));
+    assert!(projects.iter().all(|p| ui.sees(p)), "the welcome page lists them");
+    ui.click(&projects[0]);
+    ui.click("Switch Project");
+    assert!(ui.sees("two") && ui.sees("New Project…") && ui.sees("Close Folder"), "{:?}", ui.nodes);
+    ui.click("two");
+    assert!(ui.sees("b.txt") && !ui.sees("a.txt"));
+    ui.click("Switch Project");
+    ui.click("Close Folder");
+    assert!(ui.app.workspace.is_none());
+}
+
+#[test]
+fn the_second_memory_knows_every_project_in_the_folder() {
+    let mut ui = Ui::with_memory();
+    ui.make("Projects/tides/README.md", "# Tides\n\nPredicts the giraffe tide.\n");
+    ui.make("Projects/private/README.md", "# Private\n\nAlso about a giraffe.\n");
+    ui.app.forget_project(&ui.ctx.clone(), &ui.at("Projects/private"));
+    ui.look();
+    ui.ask("Where is the giraffe?");
+    let context = ui.context().to_owned();
+    assert!(context.contains("- tides: Predicts the giraffe tide.") && !context.contains("Also about"), "{context}");
+
+    // Its data folder is left out, also when a text is in it.
+    ui.app.run(&ui.ctx.clone(), Command::NewProject);
+    ui.settle();
+    ui.typing("Flu");
+    ui.press(Modifiers::NONE, Key::Tab);
+    ui.typing("Counts flu visits");
+    ui.click("Create Project");
+    ui.make("Projects/Flu/data/raw/notes.md", "a walrus\n");
+    ui.app.learn(&ui.ctx.clone(), None);
+    ui.settle();
+    let flu = ui.app.memory.index.places.iter().find(|p| p.name == "Flu").expect("it is known at once");
+    assert!(flu.pages.iter().any(|p| p.name == "README.md") && !flu.pages.iter().any(|p| p.name.starts_with("data/")));
+    ui.app.open_folder(&ui.ctx.clone(), ui.at("fresh"));
+    ui.settle();
+    ui.ask("Which flu visits were there?");
+    assert!(ui.context().contains("Flu/README.md") && ui.context().contains("Counts flu visits.") && !ui.context().contains("walrus"), "{}", ui.context());
+}
+
+#[test]
+fn a_search_without_result_can_become_a_note() {
+    // Tall enough to see the end of the page.
+    let mut ui = Ui { size: vec2(1280.0, 1600.0), ..Ui::with_memory() };
+    ui.settle();
+    ui.click("Memory Alpha");
+    ui.typing("Walrus counts");
+    ui.click("Write a Note Called “Walrus counts”");
+    assert!(matches!(&ui.app.dialog, Some(Dialog::Note { name, .. }) if name == "Walrus counts"));
+    ui.app.dialog = None;
+    ui.app.memory.query.clear();
+    ui.settle();
+    ui.click("Show in Explorer");
+    assert!(ui.app.exploring && same_path(&ui.app.explorer.folder, &ui.at("notes")), "it does not leave the project");
+}
+
+#[test]
+fn smoke_new_project_at_every_size() {
+    for size in [vec2(720.0, 460.0), vec2(1280.0, 800.0), vec2(3840.0, 2160.0), vec2(200.0, 120.0)] {
+        let mut ui = Ui { size, ..Ui::new() };
+        ui.app.run(&ui.ctx.clone(), Command::NewProject);
+        ui.settle();
+        ui.typing(&"A very long name ".repeat(20));
+        for kind in crate::project::Kind::ALL {
+            if let Some(Dialog::Project(draft)) = &mut ui.app.dialog {
+                draft.kind = kind;
+            }
+            ui.settle();
+        }
+        ui.press(Modifiers::NONE, Key::Escape);
+        assert!(ui.app.dialog.is_none());
+    }
+}
+
+// ---- The board
+
+impl Ui {
+    /// A project called Flu Watch, with its board on show.
+    fn with_board(items: &[&str]) -> Self {
+        let mut ui = Self::empty();
+        ui.make("Flu Watch/README.md", "# Flu Watch\n");
+        ui.make("Flu Watch/plot.R", "plot(1)\n");
+        for (i, text) in items.iter().enumerate() {
+            ui.make(&format!("Flu Watch/board/FW-{}.md", i + 1), &format!("---\n{}\norder: {i}\n---\n\n# {}\n", text.split_once('|').unwrap().0.trim().replace("; ", "\n"), text.split_once('|').unwrap().1.trim()));
+        }
+        let folder = ui.at("Flu Watch");
+        ui.app.open_folder(&ui.ctx, folder);
+        ui.settle();
+        ui.ctrl(Key::K);
+        ui
+    }
+
+    fn item(&self, key: &str) -> crate::board::Item {
+        crate::board::Item::parse(key, &self.disk(&format!("Flu Watch/board/{key}.md"))).unwrap()
+    }
+
+    /// The place of the first thing whose label starts like this.
+    fn place(&self, start: &str) -> Rect {
+        self.nodes.iter().find(|(l, _)| l.starts_with(start)).unwrap_or_else(|| panic!("nothing starts with {start:?}: {:?}", self.nodes)).1
+    }
+
+    fn drag_to(&mut self, from: egui::Pos2, to: egui::Pos2) {
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        self.frame(vec![Event::PointerMoved(from)]);
+        self.frame(vec![button(from, true)]);
+        for step in 1..=5 {
+            self.frame(vec![Event::PointerMoved(from + (to - from) * (step as f32 / 5.0))]);
+        }
+        self.frame(vec![button(to, false)]);
+        self.settle();
+    }
+}
+
+#[test]
+fn a_project_is_planned_from_its_first_milestone() {
+    use crate::board::{Kind, State};
+    let mut ui = Ui::empty();
+    ui.click("New Project…");
+    ui.typing("Flu Watch");
+    if let Some(Dialog::Project(draft)) = &mut ui.app.dialog {
+        draft.goal = "A first report".into();
+    }
+    ui.settle();
+    ui.click("Create Project");
+    assert!(ui.sees("Milestone A first report"), "{:?}", ui.nodes);
+    let at = |name: &str| format!("Projects/Flu Watch/board/{name}.md");
+    let item = |ui: &Ui, key: &str| crate::board::Item::parse(key, &ui.disk(&at(key))).unwrap();
+    // One task after another from the keyboard, and each belongs to the milestone that is on show.
+    ui.click("Milestone A first report");
+    ui.app.planning.focus = true;
+    ui.settle();
+    for title in ["Load the visits", "Plot every week"] {
+        ui.typing(title);
+        ui.press(Modifiers::NONE, Key::Enter);
+    }
+    assert_eq!(ui.message(), "Added FW-3");
+    let plot = item(&ui, "FW-3");
+    assert_eq!((plot.title.as_str(), plot.part_of.as_deref(), plot.state), ("Plot every week", Some("FW-1"), State::ToDo));
+    // Everything else has its place in the sheet.
+    ui.click("FW-3 Plot every week");
+    ui.click("Set to Review");
+    if let Some(Dialog::Card(card)) = &mut ui.app.dialog {
+        card.point = "It shows every week".into();
+        card.comment = "Use the colours of the team.".into();
+        card.item.after = vec!["FW-2".into()];
+        card.due = "soon".into();
+    }
+    ui.settle();
+    assert!(ui.sees("Write it like 2027-01-31"));
+    ui.click("Save");
+    assert!(ui.app.dialog.is_some(), "a day that is none is not saved");
+    if let Some(Dialog::Card(card)) = &mut ui.app.dialog {
+        card.due = "2027-01-31".into();
+    }
+    ui.settle();
+    ui.click("Save");
+    let plot = item(&ui, "FW-3");
+    assert_eq!((plot.state, plot.after, plot.due.unwrap().to_string()), (State::Review, vec!["FW-2".to_owned()], "2027-01-31".into()));
+    assert_eq!(plot.points, [(false, "It shows every week".into())]);
+    assert!(plot.log.len() == 1 && plot.log[0].ends_with(&format!(" {}: Use the colours of the team.", ui.app.my_name())), "{:?}", plot.log);
+    // An epic with the sheet.
+    ui.click("New Epic…");
+    ui.typing("Pictures");
+    ui.press(Modifiers::NONE, Key::Enter);
+    let epic = item(&ui, "FW-4");
+    assert_eq!((epic.kind, epic.part_of.as_deref()), (Kind::Epic, Some("FW-1")));
+    ui.click("Epic Pictures");
+    assert!(!ui.nodes.iter().any(|(l, _)| l.starts_with("FW-3 ")), "only what belongs to the epic");
+    ui.click("Show Everything");
+    assert!(ui.nodes.iter().any(|(l, _)| l.starts_with("FW-3 ")));
+}
+
+#[test]
+fn cards_are_moved_with_the_mouse() {
+    use crate::board::State;
+    let mut ui = Ui::with_board(&["kind: task|One", "kind: task|Two", "kind: task; who: Sam|Three", "kind: task; state: doing|Four", "kind: task; state: done|Five"]);
+    let order = |ui: &Ui| ui.app.planning.board.column(State::ToDo).map(|i| i.title.clone()).collect::<Vec<_>>();
+    // Inside a column.
+    let (one, three) = (ui.place("FW-1 One"), ui.place("FW-3 Three"));
+    ui.drag_to(three.center(), one.left_top() + vec2(20.0, 3.0));
+    assert_eq!(order(&ui), ["Three", "One", "Two"]);
+    assert_eq!(ui.item("FW-3").who.as_deref(), Some("Sam"), "it still belongs to the same person");
+    let (three, two) = (ui.place("FW-3 Three"), ui.place("FW-2 Two"));
+    ui.drag_to(three.center(), two.center_bottom() - vec2(0.0, 2.0));
+    assert_eq!(order(&ui), ["One", "Two", "Three"]);
+    // To another one, where it lands below what is there.
+    let (one, four) = (ui.place("FW-1 One"), ui.place("FW-4 Four"));
+    ui.drag_to(one.center(), four.center_bottom() + vec2(0.0, 30.0));
+    let moved = ui.item("FW-1");
+    assert_eq!((moved.state, moved.who), (State::Doing, Some(ui.app.my_name())), "who starts something works on it");
+    assert!(moved.order > ui.item("FW-4").order);
+    // The last thing that was finished is on top.
+    let five = ui.place("FW-5 Five");
+    let one = ui.place("FW-1 One");
+    ui.drag_to(one.center(), five.center_top() + vec2(0.0, 2.0));
+    assert!(ui.item("FW-1").state == State::Done && ui.place("FW-1 One").top() < ui.place("FW-5 Five").top());
+    // Let go elsewhere, and nothing happens.
+    let two = ui.place("FW-2 Two");
+    ui.drag_to(two.center(), pos2(900.0, 6.0));
+    assert_eq!((order(&ui), ui.item("FW-2").state), (vec!["Two".to_owned(), "Three".into()], State::ToDo));
+    assert!(ui.app.dialog.is_none(), "dragging is not a click");
+}
+
+#[test]
+fn a_plan_from_an_agent_needs_a_yes() {
+    use crate::board::{Idea, Kind};
+    let mut ui = Ui::with_board(&["kind: milestone|First report"]);
+    ui.app.back();
+    ui.settle();
+    let idea = |id: &str, kind, title: &str, part_of: &str| Idea { id: id.into(), kind, title: title.into(), part_of: Some(part_of.into()), done_when: vec!["It works".into()], ..Default::default() };
+    let ideas = vec![idea("data", Kind::Epic, "Data", "FW-1"), idea("a", Kind::Task, "Load the visits", "data"), Idea { after: vec!["a".into()], ..idea("b", Kind::Task, "Clean the visits", "data") }, idea("c", Kind::Task, "Rewrite everything", "FW-1")];
+    let root = ui.at("Flu Watch");
+    ui.letter(&root, What::Plan { ideas: ideas.clone() });
+    assert_eq!(ui.message(), "Claude Code proposes a plan. It is on the board.");
+    assert_eq!(fs::read_dir(ui.dir.0.join("Flu Watch/board")).unwrap().count(), 1, "nothing is added yet");
+    ui.ctrl(Key::R);
+    assert!(ui.app.planning.shown && ui.sees("Test it."), "Review Changes leads there too");
+    ui.click("Include Rewrite everything");
+    ui.click("Details of Load the visits");
+    assert!(ui.sees("•  It works"), "{:?}", ui.nodes);
+    ui.click("Add 3 to Board");
+    assert_eq!(ui.message(), "Added 3 items to the board");
+    assert_eq!(ui.answers(), [Answer::Accepted]);
+    assert_eq!((ui.item("FW-4").after, ui.item("FW-4").part_of.as_deref()), (vec!["FW-3".to_owned()], Some("FW-2")));
+    assert!(ui.sees("FW-4 Clean the visits, Waits for FW-3"), "{:?}", ui.nodes);
+    ui.letter(&root, What::Plan { ideas: vec![idea("x", Kind::Task, "Something else", "FW-1")] });
+    ui.click("Reject Plan");
+    assert_eq!(ui.answers(), [Answer::Accepted, Answer::Rejected]);
+    assert!(ui.app.planning.plans.is_empty() && ui.app.planning.board.items.len() == 4);
+    // Answered in another window.
+    let id = ui.letter(&root, What::Plan { ideas: vec![idea("x", Kind::Task, "Something else", "FW-1")] });
+    let mailbox = ui.app.outside.mailbox.clone().unwrap();
+    mailbox.answer(&id, Answer::Rejected).unwrap();
+    ui.app.receive(&ui.ctx.clone(), mailbox.all());
+    assert!(ui.app.planning.plans.is_empty());
+}
+
+#[test]
+fn an_epic_has_one_page_that_says_what_it_is_for() {
+    let mut ui = Ui::with_board(&["kind: epic|Report", "kind: task; part of: FW-1|Plot them", "kind: milestone|Spring"]);
+    ui.app.watch_board(&ui.ctx.clone());
+    assert!(!ui.sees("Write Specification"));
+    ui.click("Epic Report");
+    assert!(ui.sees("What is Report for? One page answers that, and agents get it with every task."));
+    // An agent can write it as well, and nothing is sent without the user.
+    ui.click("Copy the Request for an Agent");
+    assert!(ui.copied.contains("write the specification of FW-1") && ui.copied.ends_with("propose board/FW-1-spec.md."), "{}", ui.copied);
+
+    ui.click("Write Specification");
+    ui.wait_for(|ui| ui.app.active.is_some());
+    assert_eq!(ui.text(), ui.disk("Flu Watch/board/FW-1-spec.md"));
+    assert!(ui.sees_part("Specification of FW-1 Report"), "{:?}", ui.nodes);
+    ui.typing("Clinics see the week on Monday.");
+    assert!(ui.text().contains("## What is it for?\nClinics see the week on Monday.\n\n## What does it do?"), "{}", ui.text());
+    ui.ctrl(Key::S);
+    ui.ctrl(Key::K);
+    ui.wait_for(|ui| ui.sees("Clinics see the week on Monday."));
+    assert!(ui.sees("Open Specification") && ui.app.planning.board.items.len() == 3);
+    let board = ui.app.planning.board.clone();
+    assert!(board.brief(board.get("FW-2").unwrap()).contains("Clinics see the week on Monday."));
+
+    ui.app.agents.connected = vec![Agent::Claude];
+    ui.settle();
+    ui.click("Ask Claude Code to Plan It");
+    assert!(ui.app.agents.draft.starts_with("Use Chevron to plan FW-1:") && ui.app.agents.tasks.is_empty(), "the user sends it");
+
+    // The same page from the sheet, with what was changed there.
+    ui.app.open_card("FW-1");
+    ui.settle();
+    ui.click("Open");
+    assert!(ui.app.dialog.is_none() && !ui.app.planning.shown);
+    ui.wait_for(|ui| ui.sees_part("Specification of FW-1 Report"));
+    ui.ctrl(Key::K);
+    ui.click("Milestone Spring");
+    assert!(!ui.sees("Open Specification") && !ui.sees("Write Specification"), "only epics have one");
+}
+
+#[test]
+fn the_board_follows_an_agent_at_work() {
+    use crate::board::{self, State};
+    let mut ui = Ui::with_board(&["kind: task|Load the visits", "kind: task|Plot them"]);
+    ui.app.watch_board(&ui.ctx.clone());
+    let root = ui.app.planning.root.clone();
+    board::take(&root, "FW-1", "Claude Code", &[]).unwrap();
+    ui.wait_for(|ui| ui.app.planning.board.get("FW-1").unwrap().state == State::Doing);
+    assert!(ui.sees("FW-1 Load the visits, Claude Code"), "{:?}", ui.nodes);
+    // Two tasks at the same time are two things to review.
+    for (key, name) in [("FW-1", "load.R"), ("FW-2", "new.R")] {
+        let mailbox = ui.app.outside.mailbox.get_or_insert_with(|| Mailbox { folder: ui.dir.0.join("Agents") }).clone();
+        let what = What::File { name: name.into(), text: "visits <- 1\n".into() };
+        mailbox.post(&Letter { id: Mailbox::new_id(), agent: "Claude Code".into(), by: None, root: root.clone(), why: "Test it.".into(), task: Some(key.into()), what, answer: Answer::Waiting, checks: None }).unwrap();
+        ui.app.receive(&ui.ctx.clone(), mailbox.all());
+        ui.settle();
+    }
+    let titles: Vec<&str> = ui.app.agents.tasks.iter().map(|t| t.title.as_str()).collect();
+    assert_eq!(titles, ["FW-1 Load the visits", "FW-2 Plot them"]);
+    assert!(ui.sees("FW-1 Load the visits, 1 change to review, Claude Code"), "{:?}", ui.nodes);
+    ui.click("FW-1 Load the visits, 1 change to review, Claude Code");
+    ui.click("Review 1 Change");
+    ui.click("Accept load.R");
+    assert_eq!(ui.disk("Flu Watch/load.R"), "visits <- 1\n");
+    // The user hears when it is finished, wherever they are.
+    board::report(&root, "FW-1", "Claude Code", "All weeks are there.", &[], Some(State::Review)).unwrap();
+    ui.wait_for(|ui| ui.message() == "Claude Code finished FW-1: Load the visits. Have a look.");
+    // While the sheet is open, the agent goes on. Neither loses anything.
+    ui.app.open_card("FW-1");
+    ui.settle();
+    board::report(&root, "FW-1", "Claude Code", "One more thing.", &[], None).unwrap();
+    if let Some(Dialog::Card(card)) = &mut ui.app.dialog {
+        card.comment = "The axis is wrong.".into();
+        card.item.state = State::Doing;
+    }
+    ui.settle();
+    ui.click("Save");
+    let item = ui.item("FW-1");
+    assert_eq!((item.state, item.who.as_deref(), item.log.len()), (State::Doing, Some("Claude Code"), 4), "{:?}", item.log);
+}
+
+#[test]
+fn boards_belong_to_their_project() {
+    let mut ui = Ui::with_board(&["kind: task|Load"]);
+    ui.click("FW-1 Load");
+    ui.click("Open as Page");
+    assert_eq!(ui.titles(), ["FW-1.md"]);
+    assert!(!ui.app.planning.shown);
+    ui.make("Other/a.R", "1\n");
+    let other = ui.at("Other");
+    ui.app.open_folder(&ui.ctx.clone(), other);
+    ui.settle();
+    ui.ctrl(Key::K);
+    assert!(ui.sees("What should be ready first?"));
+    ui.app.run(&ui.ctx.clone(), Command::CloseFolder);
+    ui.settle();
+    ui.ctrl(Key::K);
+    assert_eq!(ui.message(), "Open a project first. Its board comes with it.");
+    ui.ctrl(Key::T);
+    assert!(ui.app.dialog.is_none());
+}
+
+#[test]
+fn smoke_the_board_at_every_size() {
+    use crate::board::{Idea, Kind};
+    let long = "word ".repeat(60);
+    let items = [format!("kind: milestone; due: 2026-01-01|{long}"), format!("kind: epic; part of: FW-1|{long}"), format!("kind: task; part of: FW-2; who: Claude Code; state: doing; due: 2020-01-01|{long}"), format!("kind: task; after: FW-3|{}", "x".repeat(400)), "kind: task; state: done|Done".into()];
+    let mut ui = Ui::with_board(&items.each_ref().map(String::as_str));
+    let root = ui.at("Flu Watch");
+    let deep = [("a", Kind::Milestone, None), ("b", Kind::Epic, Some("a")), ("c", Kind::Task, Some("b"))].map(|(id, kind, part_of)| Idea { id: id.into(), kind, title: long.trim()[..119].into(), text: long.clone(), part_of: part_of.map(Into::into), done_when: vec![long.clone()], ..Default::default() });
+    for with_plan in [false, true] {
+        if with_plan {
+            ui.letter(&root, What::Plan { ideas: deep.to_vec() });
+        }
+        for size in [vec2(1400.0, 900.0), vec2(720.0, 460.0), vec2(300.0, 200.0), vec2(80.0, 60.0), vec2(3840.0, 2160.0)] {
+            ui.size = size;
+            ui.app.dialog = None;
+            ui.settle();
+            for key in ["FW-1", "FW-2", "FW-3", "FW-4"] {
+                ui.app.open_card(key);
+                ui.settle();
+                assert!(ui.app.dialog.is_some());
+            }
+            ui.app.dialog = None;
+            ui.app.planning.only = Some("FW-2".into());
+            ui.settle();
+            ui.app.planning.only = None;
+            assert!(ui.app.planning.shown);
+        }
+    }
+    let mut ui = Ui::with_board(&[]);
+    for size in [vec2(720.0, 460.0), vec2(300.0, 200.0), vec2(80.0, 60.0)] {
+        ui.size = size;
+        ui.settle();
+    }
+}
+
+// ---- Git
+
+impl Ui {
+    /// A project on a pretend server, and a Git that knows no other. The project itself is not here yet.
+    fn with_server() -> Self {
+        let mut ui = Self::empty();
+        let git = crate::git::tests::alone(&ui.dir);
+        let address = crate::git::tests::serve(&git, &ui.dir, "flu-watch");
+        ui.make("first/README.md", "# Flu Watch\n");
+        ui.make("first/app.R", "one\ntwo\nthree\n");
+        let first = ui.at("first");
+        git.begin(&first).unwrap();
+        let commit = |message: &str| {
+            let crate::git::Look::Here(status) = git.look(&first, &Flow::default(), &[]).unwrap() else { panic!() };
+            git.commit(&status, &status.files.iter().map(|f| f.name.clone()).collect::<Vec<_>>(), message).unwrap();
+        };
+        commit("First version");
+        git.connect(&first, &crate::git::Repository::parse(&address, "").unwrap()).unwrap();
+        ui.app.repo.git = Some(Some(git));
+        ui.push_first();
+        ui
+    }
+
+    /// Whoever else works on it sends their commits.
+    fn push_first(&mut self) {
+        let git = self.app.git().unwrap();
+        let crate::git::Look::Here(status) = git.look(&self.at("first"), &Flow::default(), &[]).unwrap() else { panic!() };
+        let names: Vec<String> = status.files.iter().map(|f| f.name.clone()).collect();
+        if !names.is_empty() {
+            git.commit(&status, &names, "From someone else").unwrap();
+        }
+        let flow = Flow::default();
+        let cleared = git.outgoing(&status, &flow).unwrap().clear(&flow, &status.to(), "x", false).unwrap();
+        git.push(&status, &status.to(), cleared, &Default::default()).unwrap();
+    }
+}
+
+#[test]
+fn github_a_project_starts_from_a_repository() {
+    use crate::board::State;
+    let mut ui = Ui::with_server();
+    ui.app.run(&ui.ctx.clone(), Command::CopyProject);
+    ui.settle();
+    ui.typing("git.example.org/team/nowhere");
+    ui.click("Create Project");
+    assert!(ui.sees("There is no repository with this address, or your account may not see it."), "{:?}", ui.nodes);
+    assert!(!ui.dir.0.join("Projects/nowhere").exists() && ui.app.workspace.is_none());
+    if let Some(Dialog::Project(draft)) = &mut ui.app.dialog {
+        assert_eq!(draft.address, "git.example.org/team/nowhere", "nothing that was typed is lost");
+        (draft.address, draft.goal) = ("https://git.example.org/team/flu-watch".into(), "A first report".into());
+    }
+    ui.settle();
+    ui.click("Create Project");
+    assert_eq!(ui.app.workspace.as_ref().unwrap().root, ui.at("Projects/flu-watch").replace('/', std::path::MAIN_SEPARATOR_STR));
+    assert_eq!(ui.disk("Projects/flu-watch/app.R").replace("\r\n", "\n"), "one\ntwo\nthree\n");
+    assert!(ui.sees("Milestone A first report") && ui.app.dialog.is_none(), "it starts with its plan too");
+    assert_eq!(ui.app.settings.github.as_deref(), Some("git.example.org"), "the next one needs only team/project");
+
+    // A task by an agent becomes a commit with its name.
+    ui.app.add_item(&ui.ctx.clone(), crate::board::Item { title: "Count to four".into(), ..Default::default() });
+    ui.settle();
+    let root = ui.app.planning.root.clone();
+    crate::board::take(&root, "FW-2", "Claude Code", &[]).unwrap();
+    let mailbox = ui.app.outside.mailbox.get_or_insert_with(|| Mailbox { folder: ui.dir.0.join("Agents") }).clone();
+    let what = What::Edit { name: "app.R".into(), old: "three\n".into(), new: "three\nfour\n".into() };
+    mailbox.post(&Letter { id: Mailbox::new_id(), agent: "Claude Code".into(), by: None, root: root.clone(), why: "Test it.".into(), task: Some("FW-2".into()), what, answer: Answer::Waiting, checks: None }).unwrap();
+    ui.app.receive(&ui.ctx.clone(), mailbox.all());
+    ui.settle();
+    ui.ctrl(Key::R);
+    ui.click("Accept app.R");
+    ui.press(Modifiers::CTRL | Modifiers::COMMAND | Modifiers::SHIFT, Key::G);
+    assert_eq!(ui.app.repo.message, "FW-2 Count to four");
+    ui.click("app.R");
+    assert!(matches!(&ui.app.repo.open, Some((name, Some(crate::repo::Details::Lines(lines)))) if name == "app.R" && lines.iter().filter(|l| l.kind != crate::agent::Kind::Same).count() == 1));
+    ui.click("Include FW-1.md");
+    ui.click("Commit 2 Files");
+    assert_eq!(ui.message(), "Committed 2 files");
+    assert!(ui.app.repo.message.is_empty() && ui.sees("FW-2 Count to four, Sam, not pushed yet"), "{:?}", ui.nodes);
+    let left: Vec<&str> = ui.app.status().unwrap().files.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(left, ["board/FW-1.md"]);
+    ui.click("Push 1");
+    assert_eq!(ui.message(), "Everything is on git.example.org/team/flu-watch");
+    assert!(ui.sees("FW-2 Count to four, Sam") && ui.sees("Push"));
+    assert_eq!(ui.app.planning.board.get("FW-2").unwrap().state, State::Doing);
+}
+
+#[test]
+fn github_the_same_line_is_put_together_by_hand() {
+    let mut ui = Ui::with_server();
+    let folder = ui.at("Projects/flu-watch");
+    let draft = crate::project::Draft { address: "git.example.org/team/flu-watch".into(), ..crate::repo::draft_from_github() };
+    ui.app.create_project(&ui.ctx.clone(), draft);
+    ui.settle();
+    assert_eq!(ui.app.workspace.as_ref().unwrap().root, folder.replace('/', std::path::MAIN_SEPARATOR_STR));
+    ui.make("first/app.R", "one\ntheirs\nthree\n");
+    ui.push_first();
+    // What is not saved is not seen by Git, so it has to be saved first.
+    ui.app.open(&ui.ctx.clone(), Machine::Local.join(&folder, "app.R"));
+    ui.settle();
+    ui.go(0);
+    ui.typing("# ");
+    assert!(ui.app.docs[0].dirty);
+    ui.app.run(&ui.ctx.clone(), Command::ShowGit);
+    ui.settle();
+    ui.app.run(&ui.ctx.clone(), Command::Pull);
+    ui.settle();
+    assert!(ui.app.repo.trouble.as_deref().is_some_and(|t| t.contains("Save app.R")), "{:?}", ui.app.repo.trouble);
+    let doc = ui.app.docs[0].id;
+    ui.app.save(&ui.ctx.clone(), doc, true);
+    ui.settle();
+    ui.make("Projects/flu-watch/app.R", "one\nmine\nthree\n");
+    ui.app.check_files(&ui.ctx.clone());
+    ui.settle();
+    ui.app.repo.message = "Mine".into();
+    ui.settle();
+    ui.click("Commit 1 File");
+    ui.click("Pull");
+    assert!(ui.sees("app.R, Conflict") && ui.sees("Undo the Pull"), "{:?}", ui.nodes);
+    ui.app.repo.message = "Both".into();
+    ui.settle();
+    ui.click("Finish");
+    assert!(ui.app.repo.trouble.as_deref().is_some_and(|t| t.contains("<<<<<<<")), "{:?}", ui.app.repo.trouble);
+    ui.make("Projects/flu-watch/app.R", "one\nboth\nthree\n");
+    ui.click("Finish");
+    assert!(ui.sees("Everything is committed.") && ui.sees("Push 2"), "{:?}", ui.nodes);
+}
+
+#[test]
+fn github_a_project_gets_a_history_and_is_published() {
+    let mut ui = Ui::with_board(&[]);
+    let git = crate::git::tests::alone(&ui.dir);
+    crate::git::tests::serve(&git, &ui.dir, "flu");
+    ui.make("Flu Watch/visits.csv", "id\n1\n");
+    ui.make("Flu Watch/.env", "KEY=1\n");
+    ui.app.repo.git = Some(Some(git));
+    ui.app.run(&ui.ctx.clone(), Command::ShowGit);
+    ui.settle();
+    assert!(!ui.dir.0.join("Flu Watch/.git").exists(), "looking changes nothing");
+    ui.click("Start a History");
+    assert!(ui.sees("visits.csv, New, May hold data") && ui.sees(".env, New, Stays on this computer"), "{:?}", ui.nodes);
+    ui.app.repo.message = "First version".into();
+    ui.settle();
+    ui.click("Include visits.csv");
+    ui.click("Commit 3 Files");
+    ui.click("Publish to GitHub…");
+    ui.typing("nonsense");
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert!(ui.sees("This does not look like the address of a repository."), "{:?}", ui.nodes);
+    if let Some(Dialog::Publish { address, .. }) = &mut ui.app.dialog {
+        *address = "https://git.example.org/team/flu".into();
+    }
+    ui.settle();
+    ui.click("Publish");
+    // Data only leaves after a second look.
+    assert!(matches!(&ui.app.dialog, Some(Dialog::Push(o)) if o.data == ["visits.csv"]) && ui.sees("May hold data"));
+    ui.click("Don't Push");
+    assert!(ui.sees("Push 1") && ui.app.dialog.is_none());
+    ui.click("Push 1");
+    ui.click("Push Anyway");
+    assert_eq!(ui.message(), "Everything is on git.example.org/team/flu");
+    // A branch of its own.
+    ui.click("Branch");
+    ui.click("New Branch…");
+    ui.typing("weekly plot");
+    ui.click("Create Branch");
+    assert_eq!(ui.app.status().unwrap().branch.as_deref(), Some("weekly-plot"));
+    assert_eq!(ui.message(), "You are on weekly-plot now");
+}
+
+#[test]
+fn smoke_git_at_every_size() {
+    use crate::git::{Changed, Look};
+    let mut ui = Ui::with_board(&[]);
+    ui.app.repo.git = Some(None);
+    ui.app.run(&ui.ctx.clone(), Command::ShowGit);
+    ui.settle();
+    assert!(ui.sees(crate::repo::MISSING));
+    let long = "word ".repeat(60);
+    let status = crate::repo::made_up(&long);
+    let looks = [Look::Nothing, Look::Unsure { programs: vec![long.clone(); 30], mark: "x".into() }, Look::Here(Box::new(status.clone())), Look::Here(Box::new(crate::git::Status { merging: true, ..status.clone() }))];
+    let first: &Changed = &status.files[0];
+    for size in [vec2(1400.0, 900.0), vec2(720.0, 460.0), vec2(300.0, 200.0), vec2(80.0, 60.0), vec2(3840.0, 2160.0)] {
+        ui.size = size;
+        for look in &looks {
+            ui.app.repo.look = Some(Ok(look.clone()));
+            ui.app.repo.trouble = Some(long.clone());
+            for details in [crate::repo::Details::Text(long.clone()), crate::repo::Details::Lines(crate::agent::compare("a\nb\n", &long))] {
+                ui.app.repo.open = Some((first.name.clone(), Some(details)));
+                ui.settle();
+            }
+            ui.app.repo.who = Some((long.clone(), String::new()));
+            ui.settle();
+            ui.app.repo.who = None;
+        }
+        for dialog in [Dialog::Push(Box::new(crate::git::Outgoing { commits: 2, data: vec![long.clone(); 120], warnings: vec![long.clone()], ..Default::default() })), Dialog::Publish { address: String::new(), trouble: Some(long.clone()) }, Dialog::Branch(long.clone()), Dialog::Project(crate::repo::draft_from_github())] {
+            ui.app.dialog = Some(dialog);
+            ui.settle();
+            assert!(ui.app.dialog.is_some());
+            ui.app.dialog = None;
+        }
+    }
+}
+
+// ---- Clusters
+
+/// Three groups of projects, tied to each other here and there.
+fn with_clusters(each: usize) -> Ui {
+    let mut ui = Ui { size: vec2(1280.0, 1800.0), ..Ui::empty() };
+    let subjects = [("weather", "rain wind storm pressure humidity coast"), ("clinic", "patients visits nurse triage referrals ward"), ("budget", "invoice ledger expenses vendor payments accrual")];
+    for (subject, words) in subjects {
+        for i in 0..each {
+            let words: Vec<&str> = words.split(' ').cycle().skip(i % 6).take(4).collect();
+            ui.make(&format!("Projects/{subject} {i}/README.md"), &format!("# {subject}\n\n{}.\n", words.join(" ")));
+        }
+    }
+    ui.make("notes/Plan.md", "[[weather 0]] and [[clinic 0]]\n");
+    ui.make("notes/Costs.md", "[[clinic 0]] and [[budget 0]]\n");
+    ui.app.turn_on_memory(&ui.ctx.clone(), ui.at("notes"));
+    ui.look();
+    ui.app.show_memory(&ui.ctx.clone());
+    ui.settle();
+    ui
+}
+
+#[test]
+fn the_second_memory_shows_which_projects_belong_together() {
+    let mut ui = with_clusters(2);
+    assert_eq!(ui.app.memory.network.clusters.len(), 3);
+    assert!(ui.nodes.iter().any(|(l, _)| l.starts_with("Whether your projects form a small world can be told from 12") && l.ends_with("So far 6 are connected.")), "{:?}", ui.nodes);
+    // The other side shows notes and links, as before.
+    assert!(!ui.sees("Plan on the map"));
+    ui.click("Links");
+    assert!(ui.sees("Plan on the map") && ui.sees("clinic 0 on the map"));
+    ui.click("Clusters");
+    ui.click("clinic 1 on the map");
+    assert_eq!(ui.app.workspace.as_ref().unwrap().root, Machine::Local.join(&ui.at("Projects"), "clinic 1"));
+}
+
+#[test]
+fn enough_projects_are_measured_as_a_network() {
+    let mut ui = with_clusters(6);
+    let network = ui.app.memory.network.clone();
+    assert_eq!((network.clusters.len(), network.world.projects), (3, 18));
+    let figures = ui.nodes.iter().find(|(l, _)| l.starts_with("Clustering 0.")).expect("the figures are there").0.clone();
+    assert!(figures.contains("Steps between projects ") && figures.contains("Small-world index "), "{figures}");
+    assert!(ui.nodes.iter().any(|(l, _)| l.starts_with("Your projects ") && l.ends_with('.')));
+    // Nothing changes when nothing has changed.
+    ui.app.learn(&ui.ctx.clone(), None);
+    ui.settle();
+    let again = &ui.app.memory.network;
+    assert!(network.ties == again.ties && network.stars.iter().zip(&again.stars).all(|(a, b)| a.at == b.at));
+    // A project that agents may not use still shows up here, as this page is only for the user.
+    ui.app.let_agents_use(&ui.ctx.clone(), &ui.at("Projects/clinic 0"), false);
+    ui.settle();
+    assert!(ui.sees("clinic 0 on the map"));
+}
+
+#[test]
+fn smoke_clusters_at_every_size() {
+    let mut ui = with_clusters(9);
+    for size in [vec2(720.0, 460.0), vec2(1280.0, 800.0), vec2(3840.0, 2160.0), vec2(200.0, 120.0)] {
+        ui.size = size;
+        ui.settle();
+        ui.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("star", 3usize))));
+        ui.settle();
+    }
+}
+
+// ---- The explorer
+
+/// The explorer in a small folder, without the column of files beside it.
+fn exploring() -> Ui {
+    let mut ui = Ui::new();
+    ui.app.settings.show_files = false;
+    ui.ctrl(Key::E);
+    assert!(ui.app.exploring && ui.sees("Explorer"));
+    ui
+}
+
+impl Ui {
+    /// What the explorer lists, from top to bottom.
+    fn listed(&self) -> Vec<String> {
+        let e = &self.app.explorer;
+        (0..e.rows.len()).filter_map(|r| e.item(r)).map(|i| i.name.replace('\\', "/")).collect()
+    }
+
+    fn chosen(&self) -> Vec<String> {
+        self.app.explorer.selected().map(|i| i.name.clone()).collect()
+    }
+
+    fn drag(&mut self, from: &str, to: &str) {
+        // A tab may have the same name, but it is higher up.
+        let place = |ui: &Ui, label: &str| ui.nodes.iter().filter(|(l, _)| l == label).map(|n| n.1.center()).max_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+        let (from, to) = (place(self, from), place(self, to));
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        self.frame(vec![Event::PointerMoved(from)]);
+        self.frame(vec![button(from, true)]);
+        for step in 1..=4 {
+            self.frame(vec![Event::PointerMoved(from + (to - from) * step as f32 / 4.0)]);
+        }
+        self.frame(vec![]);
+        self.frame(vec![button(to, false)]);
+        self.settle();
+    }
+}
+
+#[test]
+fn the_explorer_is_moved_around_in_with_keys() {
+    let mut ui = exploring();
+    assert_eq!(ui.listed(), ["src", "main.rs", "notes.txt"]);
+    ui.press(Modifiers::NONE, Key::ArrowDown);
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert_eq!(ui.listed(), ["lib.rs"]);
+    ui.press(Modifiers::NONE, Key::Backspace);
+    assert_eq!(ui.chosen(), ["src"], "it is clear where we came from");
+    ui.press(Modifiers::ALT, Key::ArrowLeft);
+    assert_eq!(ui.listed(), ["lib.rs"]);
+    ui.press(Modifiers::ALT, Key::ArrowRight);
+    ui.press(Modifiers::NONE, Key::End);
+    ui.press(Modifiers::SHIFT, Key::ArrowUp);
+    assert_eq!(ui.chosen(), ["main.rs", "notes.txt"]);
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert_eq!(ui.titles().len(), 2);
+    assert!(!ui.app.exploring, "the files are in front now");
+    ui.ctrl(Key::E);
+    assert_eq!(ui.chosen(), ["main.rs", "notes.txt"], "it remembers where we were");
+    ui.press(Modifiers::NONE, Key::Escape);
+    assert!(!ui.app.exploring);
+    // Keys belong to the text again.
+    ui.typing("x");
+    assert!(ui.app.has_unsaved());
+}
+
+#[test]
+fn the_explorer_works_with_the_mouse() {
+    let mut ui = exploring();
+    ui.click("src");
+    ui.click("src");
+    assert_eq!(ui.listed(), ["lib.rs"]);
+    ui.click("Up");
+    ui.click("Back");
+    ui.click("Up");
+    ui.click("notes.txt");
+    assert!(ui.app.docs.is_empty(), "one click only selects");
+    ui.click("notes.txt");
+    assert_eq!(ui.titles(), ["notes.txt"]);
+    ui.ctrl(Key::E);
+    ui.drag("notes.txt", "src");
+    assert_eq!(ui.listed(), ["src", "main.rs"]);
+    assert_eq!(ui.disk("src/notes.txt"), "alpha\nbeta\nAlpha beta\n");
+    // The open file knows where it is, and can still be saved.
+    ui.press(Modifiers::NONE, Key::Escape);
+    ui.typing("new ");
+    ui.ctrl(Key::S);
+    assert_eq!(ui.disk("src/notes.txt").replace("new ", ""), "alpha\nbeta\nAlpha beta\n");
+    assert!(!ui.dir.0.join("notes.txt").exists());
+    ui.ctrl(Key::E);
+    ui.ctrl(Key::Z);
+    assert!(ui.dir.0.join("notes.txt").exists() && !ui.dir.0.join("src/notes.txt").exists());
+}
+
+#[test]
+fn folders_are_created_and_named_in_place() {
+    let mut ui = exploring();
+    ui.click("Add to This Folder");
+    ui.click("New Folder");
+    ui.typing("Plots");
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert_eq!(ui.listed(), ["Plots", "src", "main.rs", "notes.txt"]);
+    assert_eq!(ui.chosen(), ["Plots"]);
+    // Renaming keeps the ending unless it is typed over, and Escape changes nothing.
+    ui.click("main.rs");
+    ui.press(Modifiers::NONE, Key::F2);
+    ui.typing("start");
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert!(ui.dir.0.join("start.rs").exists() && !ui.dir.0.join("main.rs").exists());
+    ui.press(Modifiers::NONE, Key::F2);
+    ui.typing("never");
+    ui.press(Modifiers::NONE, Key::Escape);
+    assert!(ui.dir.0.join("start.rs").exists() && ui.app.exploring);
+    // A name that is taken is refused, and nothing is replaced.
+    ui.press(Modifiers::NONE, Key::F2);
+    ui.press(Modifiers::COMMAND | Modifiers::CTRL, Key::A);
+    ui.typing("notes.txt");
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert_eq!(ui.message(), "There is something called notes.txt already");
+    assert_eq!(ui.disk("notes.txt"), "alpha\nbeta\nAlpha beta\n");
+}
+
+#[test]
+fn files_are_copied_moved_and_put_into_the_bin() {
+    let mut ui = exploring();
+    ui.click("main.rs");
+    ui.frame(vec![Event::Copy]);
+    let copied = ui.commands_text();
+    assert!(same_path(&copied, &ui.at("main.rs")), "the clipboard has the path: {copied}");
+    ui.click("src");
+    ui.press(Modifiers::NONE, Key::Enter);
+    ui.frame(vec![Event::Paste("something else".into())]);
+    ui.settle();
+    assert_eq!(ui.listed(), ["lib.rs"], "something else was copied since then");
+    ui.frame(vec![Event::Paste(copied.clone())]);
+    ui.settle();
+    ui.frame(vec![Event::Paste(copied)]);
+    ui.settle();
+    assert_eq!(ui.listed(), ["lib.rs", "main 2.rs", "main.rs"]);
+    assert_eq!(ui.chosen(), ["main 2.rs"]);
+
+    ui.press(Modifiers::NONE, Key::Delete);
+    assert_eq!(ui.listed().iter().filter(|n| *n != ".test bin").count(), 2);
+    assert!(ui.dir.0.join("src/.test bin/main 2.rs").exists() && ui.message().starts_with("Moved 1 item to the "), "{}", ui.message());
+    ui.click("lib.rs");
+    ui.frame(vec![Event::Cut]);
+    let cut = ui.commands_text();
+    ui.press(Modifiers::NONE, Key::Backspace);
+    ui.frame(vec![Event::Paste(cut)]);
+    ui.settle();
+    assert!(ui.dir.0.join("lib.rs").exists() && !ui.dir.0.join("src/lib.rs").exists());
+    assert!(ui.app.carried.is_none(), "it moves once");
+    ui.ctrl(Key::D);
+    assert!(ui.dir.0.join("lib 2.rs").exists());
+    // The project in which one works does not vanish by accident.
+    let root = ui.at("");
+    ui.app.work(&ui.ctx.clone(), Which::Page, Work::Bin(vec![root.trim_end_matches(['/', '\\']).to_owned()]));
+    ui.settle();
+    assert!(ui.message().starts_with("This project is open") && ui.dir.0.join("lib.rs").exists());
+}
+
+#[test]
+fn typing_filters_and_can_look_into_folders_below() {
+    let mut ui = exploring();
+    ui.make("src/deep/notes on rain.md", "");
+    ui.typing("not");
+    assert_eq!(ui.listed(), ["notes.txt"]);
+    ui.click("Search Folders Below Too");
+    assert_eq!(ui.listed(), ["notes.txt", "src/deep/notes on rain.md"]);
+    ui.typing("es rain");
+    assert_eq!(ui.listed(), ["src/deep/notes on rain.md"]);
+    ui.press(Modifiers::NONE, Key::ArrowDown);
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert_eq!(ui.titles(), ["notes on rain.md"]);
+    ui.ctrl(Key::E);
+    ui.press(Modifiers::NONE, Key::Escape);
+    assert_eq!(ui.listed(), ["src", "main.rs", "notes.txt"], "Escape first clears the filter");
+    assert!(ui.app.exploring);
+    // A path goes straight there.
+    ui.ctrl(Key::F);
+    ui.app.explorer.filter = ui.at("src");
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert_eq!(ui.listed(), ["deep", "lib.rs"]);
+}
+
+#[test]
+fn files_are_sorted_and_looked_into() {
+    let mut ui = exploring();
+    ui.write("plot 10.txt", &"x".repeat(5000));
+    ui.write("plot 9.txt", "");
+    ui.press(Modifiers::NONE, Key::F5);
+    assert_eq!(ui.listed(), ["src", "main.rs", "notes.txt", "plot 9.txt", "plot 10.txt"]);
+    ui.click("Sort by Size");
+    assert_eq!(ui.listed()[..2], ["src", "plot 10.txt"]);
+    ui.click("Sort by Size");
+    assert_eq!(ui.listed()[..2], ["src", "plot 9.txt"], "folders stay at the top");
+    assert_eq!(ui.app.explorer.order, Order::Size);
+    ui.click("notes.txt");
+    ui.press(Modifiers::NONE, Key::Space);
+    assert!(matches!(&ui.app.explorer.preview, Some((_, Preview::Text(t))) if t.starts_with("alpha")));
+    ui.click("src");
+    assert!(matches!(&ui.app.explorer.preview, Some((_, Preview::Folder(names, 1))) if names == &["lib.rs"]));
+    ui.press(Modifiers::NONE, Key::Space);
+    assert!(ui.app.explorer.preview.is_none());
+    ui.click("More for This Folder");
+    ui.click("Show Hidden Files");
+    assert!(ui.app.explorer.hidden);
+}
+
+#[test]
+fn renaming_the_open_project_keeps_it_open() {
+    let mut ui = Ui::empty();
+    ui.make("Projects/one/a.txt", "a");
+    ui.look();
+    let one = ui.at("Projects").to_owned() + std::path::MAIN_SEPARATOR_STR + "one";
+    ui.app.open_folder(&ui.ctx.clone(), one.clone());
+    ui.settle();
+    ui.open("Projects/one/a.txt");
+    ui.app.work(&ui.ctx.clone(), Which::Page, Work::Rename { path: one.clone(), name: "two".into() });
+    ui.settle();
+    let two = one.replace("one", "two");
+    assert_eq!(ui.app.workspace.as_ref().unwrap().root, two);
+    assert_eq!(ui.app.settings.recent, [two.clone()]);
+    assert!(ui.app.docs[0].path.as_ref().unwrap().starts_with(&two), "{:?}", ui.app.docs[0].path);
+    assert_eq!(ui.app.undo, [Done::Moved(vec![(one, two)])]);
+}
+
+#[test]
+fn the_sheet_asks_for_exactly_what_is_needed() {
+    let mut ui = Ui::new();
+    let ctx = ui.ctx.clone();
+    ui.app.settings.show_files = false;
+    // A file: folders are only on the way there.
+    ui.ctrl(Key::O);
+    assert_eq!(ui.asked_for(), Some(Pick::File));
+    ui.click("src");
+    assert_eq!(ui.app.picked(), None);
+    ui.click("src");
+    ui.click("lib.rs");
+    ui.click("Open");
+    assert_eq!(ui.titles(), ["lib.rs"]);
+    // A folder: files are not offered, and the one on show is good enough.
+    for pick in [Pick::Folder, Pick::Notes, Pick::Projects, Pick::Home, Pick::Team] {
+        ui.app.pick = Some(pick);
+        ui.settle();
+        ui.app.browse(&ctx, Which::Sheet, ui.dir.0.to_string_lossy().into_owned());
+        ui.settle();
+        assert!(ui.sees("src") && !ui.sees("main.rs"), "{pick:?}");
+        assert!(same_path(&ui.app.picked().unwrap(), &ui.at("")));
+        ui.click("src");
+        assert!(same_path(&ui.app.picked().unwrap(), &ui.at("src")));
+        ui.press(Modifiers::NONE, Key::Escape);
+        assert!(ui.app.picker.is_none(), "Escape changes nothing");
+    }
+    assert!(ui.app.settings.team.is_none() && ui.app.settings.projects.is_empty());
+}
+
+#[test]
+fn saving_over_a_file_takes_a_click() {
+    let mut ui = Ui::new();
+    ui.app.settings.show_files = false;
+    ui.open("main.rs");
+    ui.press(Modifiers::COMMAND | Modifiers::CTRL | Modifiers::SHIFT, Key::S);
+    assert!(ui.sees("Replace"), "it starts with the name it has");
+    ui.click("notes.txt");
+    ui.click("Replace");
+    assert_eq!(ui.disk("notes.txt"), ui.disk("main.rs"));
+    assert_eq!(ui.titles(), ["notes.txt"]);
+    // Enter is not enough.
+    ui.write("other.txt", "other");
+    ui.press(Modifiers::COMMAND | Modifiers::CTRL | Modifiers::SHIFT, Key::S);
+    ui.typing("other");
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert!(ui.app.picker.is_some());
+    assert_eq!(ui.disk("other.txt"), "other");
+    for name in ["src", "a/b.txt", "a?.txt", ""] {
+        ui.app.picker.as_mut().unwrap().name = name.into();
+        assert_eq!(ui.app.picked(), None, "{name:?}");
+    }
+    // A file that appeared a moment ago is not replaced either.
+    ui.app.picker.as_mut().unwrap().name = "late.txt".into();
+    ui.write("late.txt", "late");
+    ui.settle();
+    ui.click("Save");
+    assert_eq!((ui.disk("late.txt").as_str(), ui.message()), ("late", "A file with that name already exists"));
+}
+
+#[test]
+fn closing_waits_until_files_are_copied() {
+    let mut ui = Ui::new();
+    ui.app.working = 1;
+    ui.frame_with(vec![], true);
+    assert!(ui.commands.contains(&ViewportCommand::CancelClose) && !ui.app.may_quit);
+    let from = vec![ui.at("main.rs")];
+    ui.app.working = 0;
+    ui.app.work(&ui.ctx.clone(), Which::Page, Work::Copy { from, to: ui.at("src") });
+    ui.settle();
+    assert!(ui.app.may_quit && ui.dir.0.join("src/main.rs").exists());
+}
+
+#[test]
+fn smoke_the_explorer_at_every_size() {
+    for size in [vec2(720.0, 460.0), vec2(1280.0, 800.0), vec2(3840.0, 2160.0), vec2(200.0, 120.0)] {
+        let mut ui = Ui { size, ..Ui::new() };
+        for i in 0..120 {
+            ui.write(&format!("a rather long name for a file, number {i}.txt"), "x");
+        }
+        ui.write("strange \u{202e} é日本.txt", "\u{0}\u{1}");
+        ui.ctrl(Key::E);
+        ui.app.explorer.previewing = true;
+        for _ in 0..4 {
+            ui.press(Modifiers::NONE, Key::PageDown);
+        }
+        ui.press(Modifiers::NONE, Key::End);
+        ui.press(Modifiers::NONE, Key::F2);
+        ui.press(Modifiers::NONE, Key::Escape);
+        ui.app.explorer.filter = "zzz".into();
+        ui.settle();
+        ui.press(Modifiers::NONE, Key::Escape);
+        let nowhere = ui.at("gone");
+        ui.app.browse(&ui.ctx.clone(), Which::Page, nowhere);
+        ui.settle();
+        assert_eq!(ui.app.explorer.error.as_deref(), Some("This folder does not exist any more"));
+        let id = { ui.open("main.rs"); ui.app.active.unwrap() };
+        for pick in [Pick::File, Pick::SaveAs(id), Pick::Home, Pick::Program(Language::R)] {
+            ui.app.pick = Some(pick);
+            ui.settle();
+            ui.press(Modifiers::NONE, Key::Escape);
+        }
+    }
+}
+
+// ---- Shared projects
+
+/// Two people with the same project of their team open.
+fn two_people() -> (Ui, Ui) {
+    let mut ana = Ui::empty();
+    ana.make("team/Flu/load.R", "a <- 1\nb <- 2\nc <- 3\nd <- 4\n");
+    ana.make("team/Flu/plot.R", "plot(1)\n");
+    let mut ben = Ui::empty();
+    let team = ana.at("team");
+    for (ui, name) in [(&mut ana, "Ana"), (&mut ben, "Ben")] {
+        ui.app.settings.team = Some(team.clone());
+        ui.app.settings.name = Some(name.into());
+        ui.app.team.key = format!("{name} pc 1");
+        ui.app.open_folder(&ui.ctx.clone(), Machine::Local.join(&team, "Flu"));
+        ui.settle();
+    }
+    (ana, ben)
+}
+
+impl Ui {
+    /// Let some time pass, so that Chevron looks around again.
+    fn later(&mut self) {
+        self.time += 10.0;
+        self.settle();
+    }
+
+    fn flu(&mut self, name: &str) {
+        let root = self.app.shared_root().expect("the project is shared").to_owned();
+        self.app.open(&self.ctx.clone(), Machine::Local.join(&root, name));
+        self.settle();
+    }
+
+    /// The text that the last frame put on the clipboard.
+    fn commands_text(&self) -> String {
+        self.copied.clone()
+    }
+}
+
+#[test]
+fn people_see_who_else_is_there() {
+    let (mut ana, mut ben) = two_people();
+    ana.later();
+    assert!(ana.sees("Ben is here too"), "{:?}", ana.nodes);
+    ben.flu("load.R");
+    ben.later();
+    ana.later();
+    ana.flu("load.R");
+    assert_eq!(ana.app.company(ana.app.docs[0].path.as_ref().unwrap()).as_deref(), Some("Ben has this open"));
+    ben.typing("x");
+    ben.later();
+    ana.later();
+    assert_eq!(ana.app.company(ana.app.docs[0].path.as_ref().unwrap()).as_deref(), Some("Ben is editing this too"));
+    // Notes about people are not part of the project.
+    assert!(!ana.nodes.iter().any(|(l, _)| l.contains(".chevron")));
+    ben.app.run(&ben.ctx.clone(), Command::CloseFolder);
+    ben.settle();
+    ana.later();
+    assert!(ana.app.team.people.is_empty() && ana.sees("Shared with your team"));
+}
+
+#[test]
+fn changes_by_two_people_are_combined_when_saving() {
+    let (mut ana, mut ben) = two_people();
+    ana.flu("load.R");
+    ben.flu("load.R");
+    ana.go(0);
+    ana.typing("# Ana");
+    ana.press(Modifiers::NONE, Key::Enter);
+    ben.go(27);
+    ben.typing(" # Ben");
+    ana.ctrl(Key::S);
+    ben.ctrl(Key::S);
+    let there = ana.disk("team/Flu/load.R");
+    assert_eq!(there, "# Ana\na <- 1\nb <- 2\nc <- 3\nd <- 4 # Ben\n");
+    assert_eq!(ben.text(), there);
+    assert_eq!(ben.cursor(), 39..39, "the cursor stays with the text around it");
+    assert!(ben.message().starts_with("Saved load.R, together with what "), "{}", ben.message());
+    assert!(!ben.app.has_unsaved() && ben.app.dialog.is_none());
+    // Ana has no changes left, so her window simply follows.
+    ana.later();
+    assert_eq!(ana.text(), there);
+    // And going on from there works in both directions.
+    ana.go(0);
+    ana.typing("1");
+    ana.ctrl(Key::S);
+    assert!(ana.disk("team/Flu/load.R").starts_with("1# Ana") && ana.app.dialog.is_none());
+}
+
+#[test]
+fn the_same_line_is_never_decided_silently() {
+    let (mut ana, mut ben) = two_people();
+    for ui in [&mut ana, &mut ben] {
+        ui.flu("load.R");
+        ui.go(0);
+    }
+    ana.typing("ana");
+    ben.typing("ben");
+    ana.ctrl(Key::S);
+    ben.ctrl(Key::S);
+    assert!(matches!(ben.app.dialog, Some(Dialog::Conflict(_))) && ben.sees("Keep Both"));
+    assert!(ana.disk("team/Flu/load.R").starts_with("anaa <- 1"));
+    ben.click("Keep Both");
+    assert!(ana.disk("team/Flu/load.R").starts_with("anaa <- 1"));
+    assert!(ana.disk("team/Flu/load (Ben).R").starts_with("bena <- 1"));
+    assert_eq!(ben.titles(), ["load (Ben).R"]);
+    // New files of others appear by themselves.
+    ana.later();
+    assert!(ana.sees("load (Ben).R"));
+}
+
+#[test]
+fn a_project_is_shared_without_its_data() {
+    let mut ui = Ui::empty();
+    ui.make("Projects/Flu/.gitignore", "/data/\n");
+    ui.make("Projects/Flu/data/raw/visits.csv", "private");
+    ui.make("Projects/Flu/results.csv", "private");
+    ui.make("Projects/Flu/load.R", "x\n");
+    fs::create_dir(ui.dir.0.join("team")).unwrap();
+    ui.app.open_folder(&ui.ctx.clone(), ui.at("Projects/Flu"));
+    ui.settle();
+    ui.click("Switch Project");
+    ui.click("Share Project with Team…");
+    // There is no folder for the team yet, so this comes first.
+    assert!(ui.sees("Choose Folder…") && fs::read_dir(ui.dir.0.join("team")).unwrap().count() == 0);
+    ui.click("Choose Folder…");
+    let team = ui.at("team");
+    ui.app.browse(&ui.ctx.clone(), Which::Sheet, team.clone());
+    ui.settle();
+    ui.click("Choose");
+    assert!(matches!(ui.app.dialog, Some(Dialog::Share(_))), "it goes on with sharing");
+    assert!(ui.sees("data/") && ui.sees("results.csv") && !ui.sees("load.R (shared)"));
+    assert_eq!(fs::read_dir(ui.dir.0.join("team")).unwrap().count(), 0, "nothing is shared before the user agrees");
+    ui.click("Share");
+    assert_eq!(ui.app.workspace.as_ref().unwrap().root, Machine::Local.join(&team, "Flu"));
+    assert!(ui.dir.0.join("team/Flu/load.R").exists() && !ui.dir.0.join("team/Flu/results.csv").exists() && !ui.dir.0.join("team/Flu/data").exists());
+    assert_eq!(ui.disk("Projects/Flu/results.csv"), "private", "the own project stays as it is");
+    assert!(ui.sees("Shared with your team"));
+}
+
+#[test]
+fn a_new_project_can_be_shared_from_the_start() {
+    let mut ui = Ui::empty();
+    fs::create_dir(ui.dir.0.join("team")).unwrap();
+    ui.app.settings.team = Some(ui.at("team"));
+    ui.app.run(&ui.ctx.clone(), Command::NewProject);
+    ui.settle();
+    ui.typing("Flu");
+    ui.click("Share it with my team");
+    assert!(ui.sees(&format!("Goes in {}", ui.at("team"))));
+    ui.click("Create Project");
+    assert!(ui.dir.0.join("team/Flu/README.md").exists() && !ui.dir.0.join("Projects").exists());
+    assert_eq!(ui.app.team.projects.len(), 1);
+    // Without a folder for the team, turning it on asks for one. Changing one's mind turns it off.
+    ui.app.settings.team = None;
+    ui.app.dialog = Some(Dialog::Project(Default::default()));
+    ui.settle();
+    ui.click("Share it with my team");
+    assert_eq!(ui.asked_for(), Some(Pick::Team));
+    ui.press(Modifiers::NONE, Key::Escape);
+    assert!(matches!(&ui.app.dialog, Some(Dialog::Project(d)) if !d.shared));
+}
+
+#[test]
+fn a_team_folder_that_is_gone_stops_nothing() {
+    let (mut ana, ben) = two_people();
+    ana.flu("load.R");
+    fs::rename(ana.dir.0.join("team"), ana.dir.0.join("unplugged")).unwrap();
+    ana.typing("x");
+    ana.later();
+    ana.app.look_for_projects(&ana.ctx.clone());
+    ana.settle();
+    assert!(ana.app.team.away);
+    ana.ctrl(Key::S);
+    assert!(ana.message().starts_with("Could not save load.R"), "{}", ana.message());
+    assert!(ana.app.has_unsaved(), "nothing is lost");
+    fs::rename(ana.dir.0.join("unplugged"), ana.dir.0.join("team")).unwrap();
+    ana.ctrl(Key::S);
+    assert!(!ana.app.has_unsaved() && ana.disk("team/Flu/load.R").contains('x'));
+    drop(ben);
+}
+
+#[test]
+fn smoke_the_team_at_every_size() {
+    for size in [vec2(720.0, 460.0), vec2(1280.0, 800.0), vec2(200.0, 120.0)] {
+        let (ana, ben) = two_people();
+        let mut ana = Ui { size, ..ana };
+        ana.flu("load.R");
+        ana.later();
+        let id = ana.app.active.unwrap();
+        for dialog in [Dialog::Conflict(id), Dialog::Team { name: "Ana".into() }, Dialog::Project(Default::default())] {
+            ana.app.dialog = Some(dialog);
+            ana.settle();
+            ana.app.dialog = None;
+        }
+        for i in 0..80 {
+            ana.make(&format!("own/table {i}.csv"), "1");
+        }
+        ana.app.share_folder(&ana.ctx.clone(), ana.at("own"));
+        ana.settle();
+        assert!(matches!(ana.app.dialog, Some(Dialog::Share(_))));
+        drop(ben);
+    }
+}
+
+// ---- Putting apps on a server
+
+impl Ui {
+    /// A small Streamlit app with some data, and a pretend Python that is never started.
+    fn with_app() -> Self {
+        let mut ui = Self::empty();
+        for (name, text) in [
+            ("Flu Watch/app.py", "import pandas as pd\nimport streamlit as st\n\nvisits = pd.read_csv(\"visits.csv\")\n"),
+            ("Flu Watch/visits.csv", "week,visits\n1,12\n"),
+            ("Flu Watch/.env", "KEY=1\n"),
+            ("Flu Watch/report.qmd", "---\ntitle: Flu in winter\n---\nText\n"),
+        ] {
+            ui.make(name, text);
+        }
+        let python = crate::bundle::tests::pretend_python(&ui.dir);
+        let folder = ui.at("Flu Watch");
+        ui.app.open_folder(&ui.ctx, folder);
+        ui.settle();
+        let root = ui.app.workspace.as_ref().unwrap().root.clone();
+        ui.app.settings.use_program(Language::Python, &root, &python);
+        ui.wait_for(|ui| ui.app.workspace.as_ref().is_some_and(|w| !w.apps.is_empty()));
+        ui
+    }
+
+    fn wait_for(&mut self, done: impl Fn(&Self) -> bool) {
+        let start = Instant::now();
+        while !done(self) {
+            assert!(start.elapsed() < Duration::from_secs(20), "it did not happen");
+            std::thread::sleep(Duration::from_millis(1));
+            self.frame(vec![]);
+        }
+        self.settle();
+    }
+
+    /// Click something in the sheet, which may have the same name as something behind it.
+    fn click_in_sheet(&mut self, label: &str, last: bool) {
+        let middle = self.size.x / 2.0;
+        let mut all: Vec<_> = self.nodes.iter().filter(|(l, r)| l == label && r.left() < middle && r.right() > middle).map(|n| n.1.center()).collect();
+        all.sort_by(|a, b| a.y.total_cmp(&b.y));
+        self.click_at(if last { all[all.len() - 1] } else { all[0] });
+    }
+
+    /// Whether a file has a tick in the sheet.
+    fn goes(&self, name: &str) -> bool {
+        let plan = self.app.deploy.as_ref().unwrap().plan.as_ref().unwrap().as_ref().unwrap();
+        plan.files.iter().find(|f| f.name == name).unwrap().goes
+    }
+}
+
+#[test]
+fn an_app_goes_to_a_server_with_a_button() {
+    let (url, asked) = crate::deploy::tests::connect_server(|_| None);
+    let uploads = || asked.lock().unwrap().iter().filter(|a| a.line.starts_with("POST")).count();
+    let mut ui = Ui::with_app();
+    ui.click("Deploy");
+    assert!(ui.sees("Sign In to Posit Connect"), "{:?}", ui.nodes);
+    ui.typing(&url);
+    ui.press(Modifiers::NONE, Key::Tab);
+    ui.typing("wrong");
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert!(ui.sees("The server does not accept this API key."), "{:?}", ui.nodes);
+    ui.app.deploy.as_mut().unwrap().key = "right".into();
+    ui.settle();
+    ui.click("Continue");
+
+    // Now it shows what goes. Nothing has left yet.
+    assert!(ui.sees("app.py") && ui.sees("report.qmd") && ui.sees("visits.csv"));
+    assert!(ui.sees("At first, only you can open it. You decide on the server who else may."));
+    assert!(ui.sees("app.py uses visits.csv, which will not be on the server."), "{:?}", ui.nodes);
+    assert!(ui.goes("app.py") && !ui.goes("visits.csv") && !ui.goes(".env"));
+    ui.click_in_sheet(".env", true);
+    assert!(!ui.goes(".env"), "passwords never go along");
+    ui.click_in_sheet("visits.csv", true);
+    assert!(ui.goes("visits.csv"));
+    assert!(ui.nodes.iter().any(|(l, _)| l.starts_with("1 file that may hold data goes along.")));
+    ui.click_in_sheet("visits.csv", true);
+    assert_eq!(uploads(), 0);
+    assert_eq!(ui.app.deploy.as_ref().unwrap().title, "Flu Watch");
+
+    // The key is not in the settings, which are a file that anyone could read.
+    let settings = serde_json::to_string(&ui.app.settings).unwrap();
+    assert!(settings.contains("ana") && !settings.contains("right") && !settings.contains("wrong"), "{settings}");
+
+    // The button in the sheet comes after the one at the top.
+    let at = ui.nodes.iter().filter(|(l, _)| l == "Deploy").map(|(_, r)| r.center()).max_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+    ui.click_at(at);
+    assert!(ui.sees("Flu Watch is on Posit Connect"), "{:?}", ui.nodes);
+    assert!(ui.sees("Installing shiny") && ui.sees("Ready"), "{:?}", ui.nodes);
+    ui.click("Copy Link");
+    assert_eq!(ui.copied, "https://connect.example.org/content/11-aa/");
+    ui.click("Done");
+    assert!(ui.app.dialog.is_none() && ui.app.deploy.is_none(), "{:?}", ui.nodes);
+    assert_eq!(uploads(), 3);
+
+    // The next time it is an update, and the user is known.
+    ui.press(Modifiers::COMMAND | Modifiers::SHIFT, Key::D);
+    assert!(ui.sees("Update") && ui.sees("Deploy as New") && !ui.sees("Sign In to Posit Connect"), "{:?}", ui.nodes);
+    ui.click("Update");
+    assert!(ui.sees("Flu Watch is on Posit Connect"));
+    assert_eq!(uploads(), 5, "no second place was made");
+    ui.click("Done");
+    assert_eq!(ui.app.settings.deployments.len(), 1);
+    crate::web::forget_key(crate::web::CONNECT, &url);
+}
+
+#[test]
+fn scripts_get_the_connection_only_if_the_user_wants_it() {
+    let url = "https://connect.example.org/automation-test".to_owned();
+    let mut ui = Ui::new();
+    let root = ui.app.workspace.as_ref().unwrap().root.clone();
+    ui.app.settings.connect = Some((url.clone(), "ana".into()));
+    crate::web::keep_key(crate::web::CONNECT, &url, "right").unwrap();
+    // It works in a project without any app.
+    ui.app.run(&ui.ctx.clone(), Command::Automate);
+    ui.settle();
+    assert!(ui.sees("Automation") && !ui.sees("Back to Files"), "{:?}", ui.nodes);
+    assert!(ui.app.given_to(&root).is_empty());
+    ui.click("Let R and Python use this connection");
+    let given = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+    assert_eq!(ui.app.given_to(&root), [given("CONNECT_SERVER", &url), given("CONNECT_API_KEY", "right")]);
+    assert!(ui.app.given_to(&ui.at("src")).is_empty(), "only in this project");
+    assert!(!serde_json::to_string(&ui.app.settings).unwrap().contains("right"));
+    ui.click("Copy");
+    assert!(ui.copied.contains("connect"), "{}", ui.copied);
+    ui.click("Let R and Python use this connection");
+    assert!(ui.app.given_to(&root).is_empty());
+    ui.click("Done");
+    assert!(ui.app.dialog.is_none() && ui.app.deploy.is_none());
+    crate::web::forget_key(crate::web::CONNECT, &url);
+}
+
+#[test]
+fn the_choice_of_files_is_remembered() {
+    let (url, _) = crate::deploy::tests::connect_server(|_| None);
+    let mut ui = Ui::with_app();
+    ui.app.settings.connect = Some((url.clone(), "ana".into()));
+    crate::web::keep_key(crate::web::CONNECT, &url, "right").unwrap();
+    ui.app.run(&ui.ctx.clone(), Command::Deploy);
+    ui.settle();
+    ui.click_in_sheet("visits.csv", true);
+    ui.click_in_sheet("report.qmd", true);
+    ui.app.start_deploying(&ui.ctx.clone(), false);
+    ui.settle();
+    ui.click("Automation…");
+    assert!(ui.nodes.iter().any(|(l, _)| l.contains("deploy \"") && l.ends_with("--file \"app.py\"")), "{:?}", ui.nodes);
+    ui.make("Flu Watch/later.csv", "x\n");
+    ui.click("Back to Files");
+    assert!(ui.goes("visits.csv") && !ui.goes("report.qmd") && !ui.goes("later.csv"));
+    crate::web::forget_key(crate::web::CONNECT, &url);
+}
+
+#[test]
+fn a_deployment_goes_on_without_its_sheet() {
+    let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let open = gate.clone();
+    let (url, _) = crate::deploy::tests::connect_server(move |line| {
+        (line.contains("/tasks/") && !open.load(std::sync::atomic::Ordering::SeqCst)).then(|| {
+            std::thread::sleep(Duration::from_millis(5));
+            (200, r#"{"output":[],"last":0,"finished":false}"#.into())
+        })
+    });
+    let mut ui = Ui::with_app();
+    ui.app.settings.connect = Some((url.clone(), "ana".into()));
+    crate::web::keep_key(crate::web::CONNECT, &url, "right").unwrap();
+    ui.app.run(&ui.ctx.clone(), Command::Deploy);
+    ui.settle();
+    ui.click_in_sheet("report.qmd", false);
+    assert_eq!(ui.app.deploy.as_ref().unwrap().title, "Flu in winter");
+    ui.app.start_deploying(&ui.ctx.clone(), false);
+    for _ in 0..3 {
+        ui.frame(vec![]);
+    }
+    assert!(ui.sees("Deploying Flu in winter"), "{:?}", ui.nodes);
+    let start = Instant::now();
+    while ui.app.settings.deployments.is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        ui.frame(vec![]);
+    }
+    let at = ui.nodes.iter().find(|(l, _)| l == "Continue in the Background").unwrap().1.center();
+    ui.frame(vec![Event::PointerMoved(at)]);
+    for pressed in [true, false] {
+        ui.frame(vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+    }
+    ui.frame(vec![]);
+    assert!(ui.app.dialog.is_none() && ui.sees("Deploying…"), "{:?}", ui.nodes);
+    gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    ui.settle();
+    assert_eq!(ui.message(), "Flu in winter is on Posit Connect now");
+    crate::web::forget_key(crate::web::CONNECT, &url);
+}
+
+#[test]
+fn an_app_that_was_deleted_on_the_server_can_start_again() {
+    let (url, _) = crate::deploy::tests::connect_server(|_| None);
+    let mut ui = Ui::with_app();
+    ui.app.settings.connect = Some((url.clone(), "ana".into()));
+    crate::web::keep_key(crate::web::CONNECT, &url, "right").unwrap();
+    let folder = ui.app.workspace.as_ref().unwrap().root.clone();
+    ui.app.settings.deployed(crate::settings::Deployment { folder, file: "app.py".into(), server: url.clone(), guid: "gone".into(), title: "Flu".into(), ..Default::default() });
+    ui.app.run(&ui.ctx.clone(), Command::Deploy);
+    ui.settle();
+    ui.click("Update");
+    assert!(ui.sees("Flu could not be deployed") && ui.sees("It is not on the server any more. Someone may have deleted it there."), "{:?}", ui.nodes);
+    ui.click("Deploy as New");
+    assert!(!ui.sees("Update") && ui.sees("At first, only you can open it. You decide on the server who else may."), "{:?}", ui.nodes);
+    ui.press(Modifiers::NONE, Key::Escape);
+    assert!(ui.app.dialog.is_none() && ui.app.deploy.is_none());
+    crate::web::forget_key(crate::web::CONNECT, &url);
+}
+
+#[test]
+fn without_an_app_there_is_nothing_to_deploy() {
+    let mut ui = Ui::new();
+    assert!(!ui.sees("Deploy"));
+    ui.app.run(&ui.ctx.clone(), Command::Deploy);
+    ui.settle();
+    assert!(ui.message().starts_with("There is no app or report here yet."), "{}", ui.message());
+    // The button comes as soon as there is one.
+    ui.open("notes.txt");
+    ui.write("app.py", "import streamlit as st\n");
+    ui.typing("x");
+    ui.ctrl(Key::S);
+    ui.wait_for(|ui| ui.sees("Deploy"));
+}
+
+#[test]
+fn smoke_the_deploy_sheet_at_every_size() {
+    for size in [vec2(720.0, 460.0), vec2(1280.0, 800.0), vec2(3840.0, 2160.0), vec2(200.0, 120.0)] {
+        let mut ui = Ui { size, ..Ui::with_app() };
+        for i in 0..60 {
+            ui.make(&format!("Flu Watch/more/{}{i}.csv", "long ".repeat(i % 20)), "x\n");
+            ui.make(&format!("Flu Watch/r{i}.qmd"), "Text\n");
+        }
+        ui.app.run(&ui.ctx.clone(), Command::Deploy);
+        ui.settle();
+        ui.app.deploy.as_mut().unwrap().trouble = Some("Something went wrong. ".repeat(20));
+        ui.settle();
+        ui.app.settings.connect = Some(("https://connect.example.org".into(), "someone.with.a.long.name@example.org".into()));
+        ui.app.deploy.as_mut().unwrap().signing_in = false;
+        ui.settle();
+        for end in [None, Some(Ok(())), Some(Err(crate::deploy::Trouble { status: 401, text: "It broke. ".repeat(60) }))] {
+            let mut progress = crate::deploy::Progress { step: "Uploading…".into(), end, ..Default::default() };
+            progress.log = (0..500).map(|i| format!("line {i} {}", "x".repeat(i))).collect();
+            ui.app.deploy.as_mut().unwrap().running = Some(std::sync::Arc::new(std::sync::Mutex::new(progress)));
+            for _ in 0..4 {
+                ui.frame(vec![]);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_team_folder_is_made_with_the_first_shared_project() {
+    let mut ui = Ui::new();
+    ui.app.settings.team = Some(ui.at("Team"));
+    ui.app.look_for_projects(&ui.ctx.clone());
+    ui.settle();
+    assert!(!ui.app.team.away && !ui.dir.0.join("Team").exists(), "looking makes nothing");
+    ui.app.offer_sharing(&ui.ctx.clone());
+    ui.settle();
+    ui.click("Share");
+    assert!(ui.dir.0.join("Team").is_dir() && ui.app.is_shared(&ui.app.workspace.as_ref().unwrap().root), "{}", ui.message());
+    // Without the drive, no folder is made in its place.
+    ui.app.team.projects.clear();
+    let gone = ui.at("unplugged/Team");
+    assert!(crate::team::make(&gone).is_err() && !ui.dir.0.join("unplugged").exists());
+}
+
+// ---- Projects from Azure DevOps, TeamDynamix and Wrike
+
+/// Every request to a pretend service so far that would change something there.
+fn changes_at(asked: &std::sync::Mutex<Vec<crate::web::tests::Asked>>) -> usize {
+    let reads = |line: &str| line.starts_with("GET ") || line.contains("/wiql") || line.contains("/workitemsbatch") || line.contains("/auth/login");
+    asked.lock().unwrap().iter().filter(|a| !reads(&a.line)).count()
+}
+
+impl Ui {
+    /// Like someone who signs in and chooses their projects, starting on the page with all of them.
+    fn sign_in_at(&mut self, service: &str, address: &str, name: &str, key: &str) {
+        if !self.app.overview.shown {
+            self.app.run(&self.ctx.clone(), Command::ShowOverview);
+            self.settle();
+        }
+        self.click("Add Projects…");
+        self.click(service);
+        let Some(Dialog::Adding(adding)) = &mut self.app.dialog else { panic!("{:?}", self.nodes) };
+        (adding.address, adding.name, adding.key) = (address.into(), name.into(), key.into());
+        self.settle();
+        self.click("Continue");
+    }
+
+    /// Azure DevOps is connected, and its project is on the page with all projects.
+    fn with_azure() -> (Self, String, std::sync::Arc<std::sync::Mutex<Vec<crate::web::tests::Asked>>>) {
+        let (url, asked) = crate::web::tests::pretend(crate::azure::tests::company());
+        let mut ui = Self::empty();
+        ui.sign_in_at("Azure DevOps", &format!("{url}/x/Flu%20Watch"), "", "right");
+        ui.click("Boards in Flu Watch");
+        ui.click("Flu Watch - Data Team");
+        ui.click("Add 1 Project");
+        (ui, url, asked)
+    }
+
+    fn row_of(&self, project: &str) -> &str {
+        let start = format!("{project}, ");
+        &self.nodes.iter().find(|(l, _)| l.starts_with(&start)).unwrap_or_else(|| panic!("no {project}: {:?}", self.nodes)).0
+    }
+
+    fn sheet(&self) -> &crate::services::Adding {
+        let Some(Dialog::Adding(adding)) = &self.app.dialog else { panic!("the sheet is gone: {}", self.message()) };
+        adding
+    }
+}
+
+#[test]
+fn a_plan_from_azure_devops_becomes_a_project_like_all_others() {
+    let (url, asked) = crate::web::tests::pretend(crate::azure::tests::company());
+    let mut ui = Ui::empty();
+    ui.make("Projects/My Own/README.md", "# My Own\n");
+    ui.look();
+    ui.click("All Projects");
+    assert_eq!(ui.row_of("My Own"), "My Own, Chevron, No plan yet");
+    ui.sign_in_at("Azure DevOps", &format!("{url}/x"), "", "wrong");
+    assert!(ui.sheet().signing_in && ui.sheet().trouble.as_deref().unwrap().contains("did not accept this"), "{:?}", ui.sheet().trouble);
+    assert!(ui.app.settings.accounts.is_empty(), "nothing is kept that does not work");
+    let Some(Dialog::Adding(adding)) = &mut ui.app.dialog else { panic!() };
+    adding.key = "right".into();
+    ui.settle();
+    ui.click("Continue");
+    let account = ui.app.settings.accounts[0].clone();
+    assert_eq!((account.server.as_str(), account.user.as_str()), (format!("{url}/x").as_str(), "Ana Reyes"));
+    assert_eq!(crate::web::key_for("Azure DevOps", &account.server).as_deref(), Some("right"));
+    assert!(ui.sheet().key.is_empty(), "the key is not kept anywhere else");
+    // A project and the board of a team are both in the list.
+    assert!(ui.sees("Flu Watch") && !ui.sees("Flu Watch - Web Team"));
+    ui.click("Boards in Flu Watch");
+    assert!(ui.sees("Flu Watch - Web Team"));
+    ui.click("Flu Watch - Data Team");
+    ui.click("Add 1 Project");
+    assert!(ui.app.dialog.is_none());
+    assert_eq!(ui.message(), "Added 1 project with 4 items");
+    assert_eq!(ui.row_of("Flu Watch - Data Team"), "Flu Watch - Data Team, Azure DevOps, 2 open, 1 to look at");
+    let root = ui.dir.0.join("Projects").join("Flu Watch - Data Team");
+    assert!(fs::read_to_string(root.join("README.md")).unwrap().contains("Planned in Azure DevOps."));
+    assert_eq!(changes_at(&asked), 0, "bringing it in changes nothing there");
+    // It cannot be added a second time.
+    ui.click("Add Projects…");
+    ui.click("Azure DevOps");
+    ui.click("Boards in Flu Watch");
+    ui.click("Flu Watch - Data Team");
+    assert!(ui.sheet().chosen.is_empty());
+    ui.click("Cancel");
+    // From here on it is a project with a board.
+    ui.click(&ui.row_of("Flu Watch - Data Team").to_owned());
+    assert!(ui.app.planning.shown && ui.sees("FWDT-3 Plot every week, Bo Li") | ui.app.planning.board.items.iter().any(|i| i.title == "Plot every week"), "{:?}", ui.nodes);
+    assert!(ui.sees("Plans of This Board") && ui.sees("Update"));
+}
+
+#[test]
+fn changes_go_to_the_service_only_after_a_yes() {
+    let (mut ui, _, asked) = Ui::with_azure();
+    let root = ui.dir.0.join("Projects").join("Flu Watch - Data Team").to_string_lossy().into_owned();
+    ui.click("Show All Tasks");
+    let card = |ui: &Ui, title: &str| ui.nodes.iter().find(|(l, _)| l.contains(title)).unwrap_or_else(|| panic!("no {title}: {:?}", ui.nodes)).1;
+    // Drag a task of that project to another column.
+    let (plot, load) = (card(&ui, "Plot every week"), card(&ui, "Load the visits"));
+    ui.drag_to(plot.center(), pos2(load.center().x, load.bottom() + 60.0));
+    let board = crate::board::Board::load(&root, &Default::default());
+    let key = board.items.iter().find(|i| i.title == "Plot every week").map(|i| (i.key.clone(), i.state)).unwrap();
+    assert_eq!(key.1, crate::board::State::Doing);
+    assert_eq!(changes_at(&asked), 0, "dragging alone sends nothing");
+    // A new task and a changed title, as an agent would leave them.
+    crate::board::add(&root, "FWDT", &crate::board::Item { title: "Draw a map".into(), text: "With every clinic.".into(), ..Default::default() }).unwrap();
+    ui.app.look_at_projects(&ui.ctx.clone());
+    ui.settle();
+    ui.click("Send 1 Change…");
+    let mut labels: Vec<(String, Rect)> = ui.nodes.iter().filter(|(l, _)| l.starts_with("Send ") && l.contains(", ")).cloned().collect();
+    labels.sort_by(|a, b| a.1.top().total_cmp(&b.1.top()));
+    let labels: Vec<String> = labels.into_iter().map(|l| l.0).collect();
+    assert_eq!(labels.len(), 2, "{labels:?}");
+    assert!(labels[0].contains("Plot every week, Review → Doing") && labels[1].contains("Draw a map, New task"), "{labels:?}");
+    assert!(ui.sees("Send 1 Change"), "a new task starts without a tick");
+    ui.click("Cancel");
+    assert_eq!(changes_at(&asked), 0, "nor does looking at it");
+    ui.click("Send 1 Change…");
+    ui.click(&labels[1].clone());
+    ui.click("Send 2 Changes");
+    assert_eq!(ui.message(), "Sent 2 changes");
+    assert_eq!(changes_at(&asked), 2);
+    assert!(!ui.nodes.iter().any(|(l, _)| l.starts_with("Send ")), "both sides are the same now");
+    let board = crate::board::Board::load(&root, &Default::default());
+    assert!(board.items.iter().all(|i| i.from.is_some()));
+    ui.click("Update");
+    assert_eq!(ui.message(), "Everything is up to date");
+}
+
+#[test]
+fn a_password_never_goes_to_a_service_and_the_user_is_told_why() {
+    let (mut ui, _, asked) = Ui::with_azure();
+    let journal = Journal { folder: ui.dir.0.join("left") };
+    ui.app.flow = Flow::new(Rules::default(), Some(journal.clone()));
+    let root = ui.dir.0.join("Projects").join("Flu Watch - Data Team").to_string_lossy().into_owned();
+    crate::board::change(&root, "FWDT-3", |i| { i.title = "Use password = hunter2hunter2 for it".into(); Ok(()) }).unwrap();
+    crate::board::change(&root, "FWDT-4", |i| { i.state = crate::board::State::Done; Ok(()) }).unwrap();
+    ui.app.run(&ui.ctx.clone(), Command::SendChanges);
+    ui.settle();
+    ui.click("Send 2 Changes");
+    let Some(Dialog::Sending(sending)) = &ui.app.dialog else { panic!("{}", ui.message()) };
+    assert_eq!(sending.list.len(), 1, "the other one went");
+    assert_eq!(sending.list[0].trouble.as_deref(), Some("This may hold a password or key. Take it out, and send it again."));
+    assert_eq!(changes_at(&asked), 1);
+    let left = journal.recent(9);
+    assert_eq!(left.len(), 1);
+    assert!(left[0].kind == dataflow::Kind::Planner && left[0].to == "Azure DevOps" && left[0].what[0].starts_with("FWDT-4 "), "{left:?}");
+    // The rules of an organisation can close this way for good.
+    ui.press(Modifiers::NONE, Key::Escape);
+    ui.app.flow = Flow::new(Rules::default().stricter(&serde_json::json!({ "plans": "never" })), None);
+    crate::board::change(&root, "FWDT-3", |i| { i.title = "Harmless".into(); Ok(()) }).unwrap();
+    ui.app.run(&ui.ctx.clone(), Command::SendChanges);
+    ui.settle();
+    ui.click("Send 1 Change");
+    let Some(Dialog::Sending(sending)) = &ui.app.dialog else { panic!("{}", ui.message()) };
+    assert!(sending.list[0].trouble.as_ref().unwrap().contains("Your organisation's rules"), "{:?}", sending.list[0].trouble);
+    assert_eq!(changes_at(&asked), 1);
+}
+
+#[test]
+fn someone_who_was_faster_is_not_overwritten() {
+    let (mut ui, url, asked) = Ui::with_azure();
+    let root = ui.dir.0.join("Projects").join("Flu Watch - Data Team").to_string_lossy().into_owned();
+    let item = crate::board::Board::load(&root, &Default::default()).get("FWDT-4").unwrap().clone();
+    // A colleague changes the same state in the browser.
+    let access = crate::source::Access::new(crate::source::Service::Azure, &format!("{url}/x"), "right");
+    let edit = crate::source::Edit { state: Some(crate::board::State::ToDo), ..Default::default() };
+    access.send(item.from.as_deref().unwrap(), &item.seen, &edit).unwrap();
+    crate::board::change(&root, "FWDT-4", |i| { i.state = crate::board::State::Done; Ok(()) }).unwrap();
+    ui.app.run(&ui.ctx.clone(), Command::SendChanges);
+    ui.settle();
+    ui.click("Send 1 Change");
+    let Some(Dialog::Sending(sending)) = &ui.app.dialog else { panic!("{}", ui.message()) };
+    assert!(sending.list[0].trouble.as_ref().unwrap().starts_with("Someone has changed this in Azure DevOps"), "{:?}", sending.list[0].trouble);
+    assert_eq!(changes_at(&asked), 1, "only the colleague's");
+    ui.press(Modifiers::NONE, Key::Escape);
+    // The update brings the colleague's version, and says what it was here.
+    ui.click("Update");
+    assert_eq!(ui.message(), "Updated: 1 changed");
+    let item = crate::board::Board::load(&root, &Default::default()).get("FWDT-4").unwrap().clone();
+    assert!(item.state == crate::board::State::ToDo && item.log.last().unwrap().contains("To Do there. It was Done here."), "{:?}", item.log);
+}
+
+#[test]
+fn what_was_removed_stays_away_and_a_plan_can_be_disconnected() {
+    let (mut ui, ..) = Ui::with_azure();
+    ui.click(&ui.row_of("Flu Watch - Data Team").to_owned());
+    let root = ui.app.planning.root.clone();
+    ui.app.remove_item(&ui.ctx.clone(), "FWDT-4");
+    ui.settle();
+    ui.click("Update");
+    assert_eq!(ui.message(), "Updated: 1 changed", "another task does not wait for it any more");
+    ui.click("Update");
+    assert_eq!(ui.message(), "Everything is up to date");
+    assert!(ui.app.planning.board.get("FWDT-4").is_none() && ui.app.planning.board.items.len() == 3);
+    assert_eq!(crate::source::sources(&root)[0].left_out, ["3"]);
+    ui.click("Plans of This Board");
+    ui.click("Disconnect Flu Watch - Data Team");
+    assert!(crate::source::sources(&root).is_empty() && ui.app.planning.board.items.len() == 3, "everything else stays");
+    assert!(!ui.sees("Plans of This Board"));
+    ui.app.change_item(&ui.ctx.clone(), "FWDT-3", |i| i.title = "Mine now".into());
+    ui.settle();
+    assert_eq!(crate::services::count_waiting(&ui.app.planning.board), 0);
+}
+
+#[test]
+fn an_open_project_can_be_given_a_plan_from_teamdynamix() {
+    let (url, asked) = crate::web::tests::pretend(crate::tdx::tests::company());
+    let mut ui = Ui::with_board(&[]);
+    ui.click("Connect a Plan…");
+    ui.click("TeamDynamix");
+    let Some(Dialog::Adding(adding)) = &mut ui.app.dialog else { panic!() };
+    (adding.address, adding.name, adding.key) = (format!("{url}/TDClient/Home"), "robot".into(), "right".into());
+    ui.settle();
+    ui.click("Continue");
+    ui.click("Main plan");
+    ui.click("Connect");
+    assert_eq!(ui.message(), "Added the plan with 4 items");
+    assert!(ui.app.planning.shown && ui.app.planning.board.items.len() == 4 && !ui.dir.0.join("Projects").exists(), "it joined this project");
+    let key = ui.app.planning.board.items.iter().find(|i| i.title == "Clean").unwrap().key.clone();
+    ui.app.move_item(&ui.ctx.clone(), &key, crate::board::State::Review, 9.0);
+    ui.settle();
+    ui.click("Send 1 Change…");
+    ui.click("Send 1 Change");
+    assert_eq!((ui.message(), changes_at(&asked)), ("Sent 1 change", 1));
+    // It has no reviews, so there is nothing more to say.
+    assert!(!ui.sees("Send 1 Change…"));
+    // The card says where it is as well.
+    ui.app.open_card(&key);
+    ui.settle();
+    assert!(ui.app.dialog.is_some());
+}
+
+#[test]
+fn an_expired_key_is_asked_for_again() {
+    let (mut ui, url, _) = Ui::with_azure();
+    let server = format!("{url}/x");
+    crate::web::keep_key("Azure DevOps", &server, "old").unwrap();
+    ui.click("Update");
+    assert!(ui.message().contains("did not accept this"), "{}", ui.message());
+    ui.click("Sign In…");
+    assert_eq!(ui.sheet().address, server);
+    let Some(Dialog::Adding(adding)) = &mut ui.app.dialog else { panic!() };
+    adding.key = "right".into();
+    ui.settle();
+    ui.click("Continue");
+    ui.click("Cancel");
+    assert!(!ui.sees("Sign In…"));
+    // Signed out, the project stays, and the page says what it needs.
+    ui.click("Add Projects…");
+    ui.click("Azure DevOps");
+    ui.click("Change…");
+    ui.click("Sign Out");
+    ui.press(Modifiers::NONE, Key::Escape);
+    assert_eq!(crate::web::key_for("Azure DevOps", &server), None);
+    assert!(ui.sees("Sign in to Azure DevOps to update 1 project"), "{:?}", ui.nodes);
+}
+
+#[test]
+fn all_tasks_can_be_searched_and_opened_from_one_board() {
+    let mut ui = Ui::empty();
+    ui.app.settings.name = Some("Ana".into());
+    for (project, key, who) in [("Flu Report", "FR-1", "Ana"), ("Fox Run", "FR-1", "Sam")] {
+        ui.make(&format!("Projects/{project}/board/{key}.md"), &format!("---\nkind: task\nwho: {who}\nstate: doing\norder: 1\n---\n\n# First of {project}\n"));
+    }
+    ui.look();
+    ui.press(Modifiers::COMMAND | Modifiers::CTRL | Modifiers::SHIFT, Key::K);
+    ui.typing("sam");
+    assert!(ui.nodes.iter().any(|(l, _)| l.starts_with("Fox Run, ")) && !ui.nodes.iter().any(|(l, _)| l.starts_with("Flu Report, ")));
+    ui.press(Modifiers::NONE, Key::Escape);
+    assert!(ui.app.overview.shown && ui.app.overview.search.is_empty());
+    ui.click("Show All Tasks");
+    // Both have the same number, and stay apart.
+    let one = ui.place("FR-1 First of Flu Report");
+    ui.drag_to(one.center(), pos2(ui.size.x - 100.0, one.center().y));
+    assert!(ui.disk("Projects/Flu Report/board/FR-1.md").contains("state: done") && ui.disk("Projects/Fox Run/board/FR-1.md").contains("state: doing"));
+    ui.click("Only Mine");
+    assert!(ui.sees("FR-1 First of Flu Report") && !ui.nodes.iter().any(|(l, _)| l.contains("Fox Run,") || l.starts_with("FR-1 First of Fox")));
+    ui.click("Only Mine");
+    // Someone else changes it meanwhile, and the page follows.
+    ui.app.watch_projects(&ui.ctx.clone());
+    std::thread::sleep(Duration::from_millis(100));
+    ui.write_elsewhere("Projects/Fox Run/board/FR-1.md", "---\nkind: task\nwho: Sam\nstate: review\norder: 1\n---\n\n# Second of Fox Run\n");
+    ui.wait_for(|ui| ui.nodes.iter().any(|(l, _)| l.starts_with("FR-1 Second of Fox Run")));
+    let card = ui.place("FR-1 Second of Fox Run");
+    ui.click_at(card.center());
+    assert!(ui.app.planning.shown && ui.app.planning.root.ends_with("Fox Run"));
+    assert!(matches!(&ui.app.dialog, Some(Dialog::Card(card)) if card.item.title == "Second of Fox Run"));
+}
+
+#[test]
+fn smoke_all_projects_and_its_sheets_at_every_size() {
+    use crate::source::{Place, Service};
+    let (mut ui, ..) = Ui::with_azure();
+    for i in 0..60 {
+        let long = "very long name ".repeat(i % 9 + 1);
+        ui.make(&format!("Projects/Project {i}/board/P-1.md"), &format!("---\nkind: task\nstate: {}\nwho: {long}\ndue: 2026-0{}-11\n---\n\n# {long} é日本\n", ["to do", "doing", "review", "done"][i % 4], i % 9 + 1));
+    }
+    ui.look();
+    let ctx = ui.ctx.clone();
+    for size in [vec2(720.0, 460.0), vec2(1280.0, 800.0), vec2(3840.0, 2160.0), vec2(200.0, 120.0), vec2(60.0, 60.0)] {
+        ui.size = size;
+        for as_board in [false, true] {
+            ui.app.show_overview(&ctx);
+            (ui.app.overview.as_board, ui.app.overview.limit) = (as_board, 4);
+            ui.settle();
+            ui.app.overview.search = "nothing like this".into();
+            ui.settle();
+            ui.app.overview.search.clear();
+        }
+        ui.app.services.trouble = vec![crate::services::Trouble { service: Service::Azure, text: "It broke. ".repeat(60), sign_in: true }];
+        ui.settle();
+        ui.app.offer_projects(&ctx, None, None);
+        ui.settle();
+        for service in Service::ALL {
+            ui.app.offer_sign_in(service, None);
+            ui.settle();
+            let Some(Dialog::Adding(adding)) = &mut ui.app.dialog else { panic!() };
+            adding.trouble = Some("Wrong. ".repeat(80));
+            ui.settle();
+            let Some(Dialog::Adding(adding)) = &mut ui.app.dialog else { panic!() };
+            adding.signing_in = false;
+            ui.settle();
+            let Some(Dialog::Adding(adding)) = &mut ui.app.dialog else { panic!() };
+            adding.places = Some((0..900).map(|i| Place { id: i.to_string(), name: "Name ".repeat(i % 40), about: "About ".repeat(i % 50), parts: i % 2 == 0 }).collect());
+            adding.open.insert("2".into());
+            adding.parts.insert("2".into(), Some(vec![Place { id: "2|x".into(), name: "x".into(), about: "y".into(), parts: false }]));
+            ui.settle();
+        }
+        ui.app.dialog = None;
+        let root = ui.dir.0.join("Projects").join("Flu Watch - Data Team").to_string_lossy().into_owned();
+        crate::board::change(&root, "FWDT-3", |i| { i.title = "long ".repeat(90); Ok(()) }).unwrap();
+        crate::board::add(&root, "FWDT", &crate::board::Item { title: "new ".repeat(70), text: "words ".repeat(400), ..Default::default() }).unwrap();
+        ui.app.offer_changes(&ctx, None);
+        ui.settle();
+        let Some(Dialog::Sending(sending)) = &mut ui.app.dialog else { panic!() };
+        sending.list[0].trouble = Some("Because. ".repeat(50));
+        ui.settle();
+        ui.app.dialog = None;
+        ui.settle();
+    }
+}
+
+#[test]
+fn large_plans_stay_quick() {
+    let state = ["to do", "doing", "review", "done"];
+    let mut items: Vec<String> = (1..=5).map(|i| format!("kind: milestone; due: 2027-0{i}-20|Result {i}")).collect();
+    items.extend((0..95).map(|i| format!("kind: epic; part of: FW-{}|Part {i} of the work", i % 5 + 1)));
+    items.extend((0..900).map(|i| format!("kind: task; part of: FW-{}; state: {}; who: Ana Reyes; due: 2027-0{}-11|Look at the numbers of clinic {i} again", i % 95 + 6, state[i % 4], i % 9 + 1)));
+    let items: Vec<&str> = items.iter().map(String::as_str).collect();
+    let start = Instant::now();
+    let mut ui = Ui::with_board(&items);
+    eprintln!("opening {:?}", start.elapsed());
+    let quick = |ui: &mut Ui, what: &str| {
+        let start = Instant::now();
+        for _ in 0..20 {
+            ui.frame(vec![]);
+        }
+        eprintln!("{what}: {:?} for each picture", start.elapsed() / 20);
+    };
+    quick(&mut ui, "board");
+    // The parts of the plan leave room for the tasks.
+    ui.size.y = 2000.0;
+    ui.settle();
+    let epics = |ui: &Ui| ui.nodes.iter().filter(|(l, _)| l.starts_with("Epic ")).count();
+    assert_eq!(epics(&ui), 12);
+    ui.click("Show 83 More Epics");
+    assert_eq!(epics(&ui), 95);
+    ui.click("Show Fewer Epics");
+    assert_eq!(epics(&ui), 12);
+    ui.app.run(&ui.ctx.clone(), Command::ShowOverview);
+    ui.settle();
+    quick(&mut ui, "projects");
+    ui.click("Show All Tasks");
+    quick(&mut ui, "all tasks");
+}
+
+// ---- Integrations
+
+impl Ui {
+    fn setup(&mut self) -> &mut crate::integrations::Setup {
+        match &mut self.app.dialog {
+            Some(Dialog::Integration(setup)) => setup,
+            _ => panic!("the sheet is gone"),
+        }
+    }
+
+    /// Start with one that has a name already.
+    fn add_key(&mut self, kind: &str, name: &str) {
+        if !self.app.integrations.shown {
+            self.press(Modifiers::COMMAND | Modifiers::SHIFT, Key::I);
+        }
+        self.click("Add Integration…");
+        self.click(kind);
+        self.typing(name);
+    }
+
+    /// Let the data library know every key, as it does outside of tests.
+    fn guard(&mut self) {
+        let settings = self.app.settings.clone();
+        self.app.flow = Flow::default().with(std::sync::Arc::new(dataflow::Known::new(move || crate::integrations::keys(&settings))));
+    }
+}
+
+fn pairs(all: &[(&str, &str)]) -> Vec<(String, String)> {
+    all.iter().map(|(n, v)| ((*n).to_owned(), (*v).to_owned())).collect()
+}
+
+#[test]
+fn a_key_is_kept_away_from_files_and_given_only_where_it_is_on() {
+    const KEY: &str = "A1B2-not-a-real-key";
+    let mut ui = Ui { size: vec2(1280.0, 1300.0), ..Ui::new() };
+    let root = ui.app.local_root().unwrap();
+    ui.press(Modifiers::COMMAND | Modifiers::SHIFT, Key::I);
+    assert!(ui.sees("Integrations") && ui.sees("Enter a key once") && !ui.app.page_shown(), "{:?}", ui.nodes);
+    ui.add_key("API Key or Token", "REDCap");
+    assert_eq!(ui.setup().rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["REDCAP_API_KEY", "REDCAP_URL"]);
+    assert!(ui.sees("Sys.getenv(\"REDCAP_API_KEY\")") && ui.sees("os.environ[\"REDCAP_API_KEY\"]"), "{:?}", ui.nodes);
+    ui.click("Save");
+    assert!(ui.sees("Enter a key first."), "{:?}", ui.nodes);
+    ui.setup().rows[0].value = format!(" {KEY} ");
+    ui.setup().rows[1].value = "https://redcap.example.org/api/".into();
+    ui.settle();
+    assert!(!ui.nodes.iter().any(|(l, _)| l.contains(KEY)), "keys are not readable on the screen: {:?}", ui.nodes);
+    ui.click("Save");
+    assert!(ui.app.dialog.is_none(), "{:?}", ui.nodes);
+    assert_eq!(ui.message(), "REDCap is ready for your scripts");
+    let all = pairs(&[("REDCAP_API_KEY", KEY), ("REDCAP_URL", "https://redcap.example.org/api/")]);
+    assert_eq!(ui.app.given_to(&root), all);
+    assert!(ui.app.given_to(&ui.at("src")).is_empty(), "only in this project");
+    let settings = serde_json::to_string(&ui.app.settings).unwrap();
+    assert!(settings.contains("REDCAP_API_KEY") && !settings.contains(KEY) && !settings.contains("redcap.example.org"), "{settings}");
+    assert_eq!(crate::integrations::keys(&ui.app.settings).iter().filter(|k| !k.is_empty()).collect::<Vec<_>>(), [KEY]);
+
+    let name = root.rsplit(['/', '\\']).next().unwrap().to_owned();
+    assert_eq!(ui.row_of("REDCap"), format!("REDCap, Only in {name}, REDCAP_API_KEY, REDCAP_URL"));
+    let switch = format!("Use REDCap in {name}");
+    ui.click(&switch);
+    assert!(ui.app.dialog.is_none() && ui.app.given_to(&root).is_empty() && ui.row_of("REDCap").contains("Off"), "{:?}", ui.nodes);
+    ui.click(&switch);
+    assert_eq!(ui.app.given_to(&root), all);
+
+    // Nobody sees the key again, but another name does not lose it.
+    let row = ui.row_of("REDCap").to_owned();
+    ui.click(&row);
+    assert_eq!(ui.setup().rows.iter().map(|r| r.value.as_str()).collect::<Vec<_>>(), ["", "https://redcap.example.org/api/"]);
+    assert!(!ui.nodes.iter().any(|(l, _)| l.contains(KEY)));
+    ui.setup().rows[0].name = "REDCAP_TOKEN".into();
+    ui.setup().rows[1].value.clear();
+    ui.settle();
+    ui.click("In every project");
+    ui.click("Save");
+    assert_eq!(ui.app.given_to("somewhere else"), pairs(&[("REDCAP_TOKEN", KEY)]));
+    assert_eq!(ui.row_of("REDCap"), "REDCap, Every project, REDCAP_TOKEN");
+
+    // Escape closes the sheet first, and then the page.
+    let row = ui.row_of("REDCap").to_owned();
+    ui.click(&row);
+    ui.click("Remove…");
+    ui.click("Keep");
+    ui.click("Remove…");
+    ui.click("Remove for Good");
+    assert!(ui.app.settings.integrations.is_empty() && ui.app.given_to(&root).is_empty() && ui.sees("Enter a key once"), "{:?}", ui.nodes);
+    ui.press(Modifiers::NONE, Key::Escape);
+    assert!(ui.app.page_shown());
+}
+
+#[test]
+fn an_agent_never_sees_a_kept_key() {
+    const KEY: &str = "quiet-river-under-the-bridge";
+    let mut ui = Ui { size: vec2(1280.0, 1300.0), ..Ui::new() };
+    ui.add_key("User Name and Password", "Warehouse");
+    ui.setup().rows[0].value = "ana".into();
+    ui.setup().rows[1].value = KEY.into();
+    ui.settle();
+    ui.click("Save");
+    ui.guard();
+    ui.app.back();
+    // No pattern would find this one.
+    ui.ask(&format!("why does it say {KEY} is wrong"));
+    let (_, _, text, _) = ui.asked()[0].clone();
+    assert!(text.starts_with("why does it say [left out") && !text.contains(KEY), "{text}");
+    ui.write("notes.txt", &format!("the word is {KEY}\n"));
+    assert!(ui.app.flow.holds_key(&ui.disk("notes.txt")));
+    let to = dataflow::To::new(dataflow::Kind::Team, "Team");
+    let refused = ui.app.flow.files(&to, "x", &ui.dir.0, &[("notes.txt".into(), true)]).err().unwrap();
+    assert!(refused.why.contains("Integrations"), "{}", refused.why);
+}
+
+#[test]
+fn what_cannot_work_is_explained_before_it_is_kept() {
+    let mut ui = Ui { size: vec2(1280.0, 1400.0), ..Ui::new() };
+    ui.add_key("Other Variables", "Lab");
+    ui.setup().paste(0, "# from the old computer\nLAB_HOST=lab.example.org\nexport LAB_TOKEN='abc def ghi'\n");
+    ui.settle();
+    assert_eq!(ui.setup().rows.len(), 2);
+    ui.click("Add a Variable");
+    for (name, wrong) in [("", "Every value needs a name."), ("A B", "“A B” cannot be the name of a variable. Use letters, digits and _."), ("Path", "Path belongs to the system. Take another name."), ("lab_token", "lab_token is there twice.")] {
+        (ui.setup().rows[2].name, ui.setup().rows[2].value) = (name.into(), "x".into());
+        ui.settle();
+        ui.click("Save");
+        assert!(ui.sees(wrong), "{wrong}: {:?}", ui.nodes);
+    }
+    ui.click("Remove lab_token");
+    ui.click("Save");
+    let root = ui.app.local_root().unwrap();
+    assert_eq!(ui.app.given_to(&root), pairs(&[("LAB_HOST", "lab.example.org"), ("LAB_TOKEN", "abc def ghi")]));
+
+    // A key with several lines stays in one piece.
+    let key = "-----BEGIN PRIVATE KEY-----\nMIIabcdefghijkl0\n-----END PRIVATE KEY-----";
+    ui.add_key("API Key or Token", "Lab");
+    ui.setup().paste(0, &format!("{key}\r\n"));
+    ui.settle();
+    assert!(ui.sees("3 lines"), "{:?}", ui.nodes);
+    ui.click("Save");
+    assert!(ui.sees("There is an integration called Lab already."), "{:?}", ui.nodes);
+    ui.setup().name = "Second Lab".into();
+    ui.setup().rows[0].name = "lab_token".into();
+    ui.settle();
+    ui.click("Save");
+    assert!(ui.nodes.iter().any(|(l, _)| l.starts_with("lab_token already comes from Lab.")), "{:?}", ui.nodes);
+    ui.setup().rows[0].name = "SECOND_KEY".into();
+    ui.settle();
+    ui.click("Save");
+    assert!(ui.app.dialog.is_none(), "{:?}", ui.nodes);
+    assert_eq!(ui.app.given_to(&root)[2], pairs(&[("SECOND_KEY", key)])[0]);
+
+    // Posit Connect has variables of its own.
+    ui.app.settings.connect = Some(("https://connect.example.org".into(), "ana".into()));
+    ui.app.set_automated(&ui.ctx.clone(), &root, true);
+    assert!(ui.app.is_automated(&root));
+    ui.add_key("Other Variables", "Mine");
+    ui.setup().paste(0, "CONNECT_SERVER=x\nMINE=y");
+    ui.settle();
+    ui.click("Save");
+    assert!(ui.nodes.iter().any(|(l, _)| l.starts_with("CONNECT_SERVER already comes from Posit Connect.")), "{:?}", ui.nodes);
+    ui.app.set_automated(&ui.ctx.clone(), &root, false);
+    ui.click("Save");
+    ui.app.set_automated(&ui.ctx.clone(), &root, true);
+    assert!(!ui.app.is_automated(&root) && ui.message().starts_with("Mine already fills"), "{}", ui.message());
+}
+
+#[test]
+fn a_sign_in_with_the_browser_stays_fresh_for_scripts() {
+    let (url, asked) = crate::oauth::tests::provider();
+    let mut ui = Ui { size: vec2(1280.0, 1500.0), ..Ui::new() };
+    let root = ui.app.local_root().unwrap();
+    ui.add_key("OAuth", "Graph");
+    ui.click("Sign In…");
+    assert!(ui.sees("Enter the address of the provider first."), "{:?}", ui.nodes);
+    ui.setup().provider.address = format!("{url}/tenant");
+    ui.setup().provider.client = "chevron".into();
+    ui.settle();
+    ui.click("Sign In…");
+    ui.wait_for(|ui| ui.opened.len() == 1);
+    assert!(ui.sees("Sign in with your browser") && ui.sees("127.0.0.1 asks you there. This sheet closes by itself as soon as you are done."), "{:?}", ui.nodes);
+    ui.click("Open the Page Again");
+    assert_eq!(ui.opened.len(), 2);
+    // Someone who changes their mind stops the wait, and keeps what they typed. The browser comes too late then.
+    ui.click("Cancel");
+    assert!(ui.sees("Client ID") && ui.setup().provider.client == "chevron" && ui.setup().trouble.is_none(), "{:?}", ui.nodes);
+    std::thread::sleep(Duration::from_millis(100));
+    let place = ui.opened[0].split("localhost%3A").nth(1).unwrap().split('%').next().unwrap().to_owned();
+    assert!(std::net::TcpStream::connect(format!("127.0.0.1:{place}")).is_err(), "nobody listens any more");
+    ui.press(Modifiers::NONE, Key::Escape);
+    assert!(ui.app.dialog.is_none() && ui.app.settings.integrations.is_empty());
+    ui.opened.clear();
+
+    ui.add_key("OAuth", "Graph");
+    ui.setup().provider.address = format!("{url}/tenant");
+    ui.setup().provider.client = "chevron".into();
+    ui.settle();
+    ui.click("Sign In…");
+    ui.wait_for(|ui| ui.opened.len() == 1);
+    assert_eq!(crate::oauth::tests::come_back(&ui.opened[0], "code=a+good%20code&state=STATE"), 200);
+    ui.wait_for(|ui| ui.app.dialog.is_none());
+    assert_eq!(ui.message(), "Signed in to Graph");
+    assert_eq!(ui.app.given_to(&root), pairs(&[("GRAPH_ACCESS_TOKEN", "access 1")]));
+    let saved = serde_json::to_string(&ui.app.settings).unwrap();
+    assert!(!saved.contains("access 1") && !saved.contains("refresh 1"), "{saved}");
+    let mut keys = crate::integrations::keys(&ui.app.settings);
+    keys.retain(|k| !k.is_empty());
+    assert_eq!(keys, ["access 1", "refresh 1"]);
+
+    // A session that runs already learns about it, and hears about it only once.
+    ui.echo(Language::Python, "a.py", "1\n");
+    ui.app.run(&ui.ctx.clone(), Command::RunFile);
+    ui.finish();
+    assert_eq!(ui.printed(), ["given <GRAPH_ACCESS_TOKEN=access 1>file <1\n>"]);
+    ui.app.run(&ui.ctx.clone(), Command::RunFile);
+    ui.finish();
+    assert_eq!(ui.printed()[1..], ["file <1\n>"]);
+
+    // When it has run out, the code waits for the next one.
+    let id = ui.app.settings.integrations[0].id.clone();
+    crate::integrations::tests::run_out(&id, Some("refresh 1"));
+    ui.app.run(&ui.ctx.clone(), Command::RunFile);
+    assert!(ui.app.code_is_held() && ui.app.code_is_running());
+    ui.settle();
+    ui.finish();
+    assert_eq!(ui.printed()[2..], ["given <GRAPH_ACCESS_TOKEN=access 2>file <1\n>"]);
+
+    // Without a way to get the next one, the user hears about it, and the code runs all the same.
+    ui.app.forget_tries();
+    crate::integrations::tests::run_out(&id, Some("too old"));
+    ui.app.run(&ui.ctx.clone(), Command::RunFile);
+    ui.settle();
+    ui.finish();
+    assert_eq!(ui.message(), "Your sign-in to Graph has ended. Sign in again under Integrations.");
+    assert_eq!(ui.printed()[3..], ["given <GRAPH_ACCESS_TOKEN>file <1\n>"]);
+    let count = asked.lock().unwrap().len();
+    ui.app.run(&ui.ctx.clone(), Command::RunFile);
+    ui.finish();
+    assert_eq!(asked.lock().unwrap().len(), count, "nobody is asked again and again");
+    ui.app.show_integrations();
+    ui.settle();
+    assert!(ui.row_of("Graph").starts_with("Graph, Sign in again, "), "{:?}", ui.nodes);
+    let row = ui.row_of("Graph").to_owned();
+    ui.click(&row);
+    assert!(ui.sees("Sign In…"), "{:?}", ui.nodes);
+}
+
+#[test]
+fn an_app_can_sign_in_by_itself() {
+    let (url, _) = crate::oauth::tests::provider();
+    let mut ui = Ui { size: vec2(1280.0, 1500.0), ..Ui::new() };
+    ui.add_key("OAuth", "Nightly");
+    ui.click("Sign in as the app, and not as a person");
+    ui.setup().provider.address = format!("{url}/tenant");
+    ui.setup().provider.client = "chevron".into();
+    ui.settle();
+    ui.click("Connect");
+    assert!(ui.sees("An app that signs in by itself needs a client secret."), "{:?}", ui.nodes);
+    ui.setup().secret = "wrong".into();
+    ui.settle();
+    ui.click("Connect");
+    assert!(ui.sees("127.0.0.1 says: The grant is no good."), "{:?}", ui.nodes);
+    ui.setup().secret = "the secret".into();
+    ui.settle();
+    ui.click("Connect");
+    assert!(ui.app.dialog.is_none() && ui.opened.is_empty(), "{:?}", ui.nodes);
+    let root = ui.app.local_root().unwrap();
+    assert_eq!(ui.app.given_to(&root), pairs(&[("NIGHTLY_ACCESS_TOKEN", "access 1")]));
+    // Another name does not need another sign-in.
+    let row = ui.row_of("Nightly").to_owned();
+    ui.click(&row);
+    ui.setup().name = "Every Night".into();
+    ui.settle();
+    ui.click("Save");
+    assert!(ui.app.dialog.is_none() && ui.sees("Every Night is ready for your scripts"), "{:?}", ui.nodes);
+    assert_eq!(ui.app.given_to(&root).len(), 1);
+}
+
+#[test]
+fn services_are_signed_in_to_from_the_same_page() {
+    let (url, _) = crate::web::tests::pretend(crate::azure::tests::company());
+    let (connect, _) = crate::deploy::tests::connect_server(|_| None);
+    let mut ui = Ui { size: vec2(1280.0, 1000.0), ..Ui::empty() };
+    ui.press(Modifiers::COMMAND | Modifiers::SHIFT, Key::I);
+    ui.click("Azure DevOps");
+    let Some(Dialog::Adding(adding)) = &mut ui.app.dialog else { panic!("{:?}", ui.nodes) };
+    (adding.address, adding.key) = (format!("{url}/x"), "right".into());
+    ui.settle();
+    ui.click("Continue");
+    assert!(ui.app.dialog.is_none() && ui.message().starts_with("Signed in to Azure DevOps"), "{:?}", ui.nodes);
+    ui.click("Posit Connect");
+    let deploy = ui.app.deploy.as_mut().unwrap();
+    (deploy.address, deploy.key) = (connect.clone(), "right".into());
+    ui.settle();
+    ui.click("Continue");
+    assert!(ui.app.dialog.is_none() && ui.app.deploy.is_none(), "{:?}", ui.nodes);
+    assert_eq!(ui.message(), "Signed in to Posit Connect as ana");
+    assert!(ui.sees("Integrations"));
+    let keys = crate::integrations::keys(&ui.app.settings);
+    assert_eq!(keys, ["right", "right"], "agents must not see these either");
+    crate::web::forget_key(crate::web::CONNECT, &connect);
+}
+
+#[test]
+fn smoke_integrations_at_every_size() {
+    use crate::integrations::Kind;
+    let mut ui = Ui::new();
+    let root = ui.app.local_root().unwrap();
+    let ctx = ui.ctx.clone();
+    for size in [vec2(1280.0, 800.0), vec2(720.0, 460.0), vec2(3840.0, 2160.0), vec2(200.0, 120.0), vec2(60.0, 60.0)] {
+        ui.size = size;
+        ui.app.settings.integrations.clear();
+        ui.app.show_integrations();
+        ui.settle();
+        ui.app.settings.integrations = (0..40).map(|i| crate::integrations::Integration {
+            id: format!("nothing-{i}"),
+            name: "A long name é日本 ".repeat(i % 9 + 1),
+            variables: (0..i).map(|n| format!("VARIABLE_{n}")).collect(),
+            everywhere: i % 3 == 0,
+            projects: (0..i % 4).map(|n| format!("{n}")).chain((i % 2 == 0).then(|| root.clone())).collect(),
+            provider: (i % 5 == 0).then(Default::default),
+            ..Default::default()
+        }).collect();
+        ui.app.show_integrations();
+        ui.settle();
+        for i in [0, 1, 5] {
+            ui.app.edit_integration(&format!("nothing-{i}"));
+            ui.settle();
+            ui.setup().removing = true;
+            ui.settle();
+        }
+        for kind in Kind::ALL {
+            ui.app.add_integration();
+            ui.settle();
+            ui.setup().choose(kind);
+            ui.settle();
+            let setup = ui.setup();
+            setup.name = "Name ".repeat(60);
+            setup.renamed();
+            for _ in 0..12 {
+                setup.add_row();
+            }
+            setup.rows[0].value = "line\n".repeat(30);
+            (setup.trouble, setup.page, setup.busy) = (Some("Wrong. ".repeat(60)), Some("https://example.org".into()), true);
+            ui.settle();
+            ui.setup().provider.by_hand = true;
+            ui.settle();
+            ui.setup().provider.alone = true;
+            ui.settle();
+        }
+        ui.app.dialog = None;
+        ctx.set_theme(egui::Theme::Dark);
+        ui.settle();
+        ctx.set_theme(egui::Theme::Light);
+    }
+}
+
+// ---- Code help
+
+const COUNTED: &str = "def higher_than_usual(weeks, usual):\n    unused = 1\n    return oops\n\nhigher_than_usual(weeks, 3)\n";
+
+impl Ui {
+    /// A Python file with a language server that knows a few things.
+    fn with_help(text: &str) -> Self {
+        let mut ui = Self::new();
+        ui.write("count.py", text);
+        ui.open("count.py");
+        let folder = ui.dir.0.to_string_lossy().into_owned();
+        ui.app.pretend_help(&ui.ctx.clone(), Language::Python, &folder);
+        ui.settle();
+        ui
+    }
+
+    /// The names on offer, as they are listed.
+    fn offered(&self) -> Vec<&str> {
+        self.app.help.names.iter().flat_map(|n| n.fits.iter().map(|i| n.all[*i].label.as_str())).collect()
+    }
+
+    /// Let the pointer rest on a letter.
+    fn rest_on(&mut self, at: usize) {
+        self.go(at);
+        let place = self.spot(at);
+        self.frame(vec![Event::PointerMoved(place)]);
+        for _ in 0..40 {
+            self.frame(vec![]);
+        }
+        self.settle();
+    }
+
+    /// Where a letter is on the screen, taken from the text box's own cursor.
+    fn spot(&mut self, at: usize) -> egui::Pos2 {
+        let doc = self.app.active_doc().unwrap();
+        let (line, col) = crate::editing::line_col(&doc.text, at);
+        let id = editor::id(doc);
+        let text = self.ctx.read_response(id).expect("the page is on screen").rect;
+        let (width, height) = self.ctx.fonts_mut(|f| (f.glyph_width(&theme::code(14.0), '0'), (14.0f32 * 1.55).round()));
+        pos2(text.left() + (col as f32 + 0.5) * width, text.top() + (line as f32 + 0.5) * height)
+    }
+}
+
+#[test]
+fn names_are_offered_while_typing() {
+    let mut ui = Ui::with_help("\n");
+    ui.go(0);
+    ui.typing("co");
+    assert_eq!(ui.offered(), ["continue", "count", "Counter", "most_common"]);
+    assert!(ui.sees("count") && ui.sees("Counter"));
+    ui.press(Modifiers::NONE, Key::ArrowDown);
+    ui.press(Modifiers::NONE, Key::ArrowDown);
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert_eq!(ui.text(), "Counter\n", "Enter takes the name instead of starting a line");
+    assert!(ui.offered().is_empty());
+
+    // Typing goes on right away, and Undo takes the name back.
+    ui.typing(" + 1");
+    assert_eq!(ui.text(), "Counter + 1\n");
+    assert!(ui.offered().is_empty(), "numbers need no help");
+    ui.typing(" + we");
+    assert_eq!(ui.offered(), ["weeks"]);
+    ui.click("weeks");
+    assert_eq!(ui.text(), "Counter + 1 + weeks\n");
+
+    // Escape closes the list, and then the keys mean what they always do.
+    ui.typing(".co");
+    assert!(!ui.offered().is_empty());
+    ui.press(Modifiers::NONE, Key::Escape);
+    assert!(ui.offered().is_empty());
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert_eq!(ui.text(), "Counter + 1 + weeks.co\n\n");
+
+    // A word that is complete does not hold up Enter.
+    ui.typing("count");
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert!(ui.text().ends_with("count\n\n"), "{:?}", ui.text());
+
+    // Comments and strings are left alone.
+    for quiet in ["# co", "\"co"] {
+        ui.typing(quiet);
+        assert!(ui.offered().is_empty(), "{quiet}");
+        ui.press(Modifiers::NONE, Key::Enter);
+    }
+    ui.typing("co");
+    ui.press(Modifiers::NONE, Key::ArrowLeft);
+    assert!(ui.offered().is_empty(), "the cursor went somewhere else");
+}
+
+#[test]
+fn without_a_server_the_words_of_the_file_are_offered() {
+    let mut ui = Ui::new();
+    ui.write("words.py", "visits_by_week = 1\nvi\n");
+    ui.open("words.py");
+    assert!(ui.sees("Set Up Code Help…"));
+    ui.go(21);
+    ui.ctrl(Key::Space);
+    assert_eq!(ui.offered(), ["visits_by_week"]);
+    ui.press(Modifiers::NONE, Key::Tab);
+    assert_eq!(ui.text(), "visits_by_week = 1\nvisits_by_week\n");
+    ui.press(Modifiers::NONE, Key::F12);
+    assert!(ui.message().starts_with("Set up code help for Python first"), "{}", ui.message());
+}
+
+#[test]
+fn mistakes_are_marked_listed_and_visited() {
+    let mut ui = Ui::with_help(COUNTED);
+    assert!(ui.sees("2 Problems"));
+    ui.go(0);
+    ui.press(Modifiers::NONE, Key::F8);
+    assert_eq!(ui.cursor().start, COUNTED.find("unused").unwrap());
+    assert!(ui.sees("local variable 'unused' is assigned to but never used"));
+    ui.press(Modifiers::NONE, Key::F8);
+    assert!(ui.sees("undefined name 'oops'"));
+    ui.press(Modifiers::NONE, Key::F8);
+    assert_eq!(ui.cursor().start, COUNTED.find("unused").unwrap(), "around again");
+    ui.press(Modifiers::NONE, Key::Escape);
+    assert!(!ui.sees("local variable 'unused' is assigned to but never used"));
+
+    ui.click("2 Problems");
+    ui.click("Line 3: undefined name 'oops'");
+    assert_eq!(ui.cursor().start, COUNTED.find("oops").unwrap());
+    assert!(!ui.sees("Line 3: undefined name 'oops'"), "the list has done its work");
+
+    // They follow the text, and go away once they are solved.
+    ui.go(0);
+    ui.press(Modifiers::NONE, Key::Enter);
+    ui.press(Modifiers::COMMAND | Modifiers::SHIFT, Key::M);
+    assert!(ui.sees("Line 4: undefined name 'oops'"));
+    ui.press(Modifiers::COMMAND | Modifiers::SHIFT, Key::M);
+    ui.app.active_doc().unwrap().text = "fine = 1\n".into();
+    ui.app.active_doc().unwrap().touch();
+    ui.settle();
+    assert!(!ui.sees("2 Problems") && !ui.sees("1 Problem"));
+}
+
+#[test]
+fn a_name_is_explained_under_the_pointer_or_with_a_key() {
+    let mut ui = Ui::with_help(COUNTED);
+    let at = COUNTED.rfind("usual").unwrap();
+    ui.rest_on(at);
+    let words = "Return the number of visits for each clinic and week.";
+    assert!(ui.sees(words) && ui.sees("higher_than_usual(visits)"));
+    ui.frame(vec![Event::PointerMoved(pos2(700.0, 790.0))]);
+    ui.settle();
+    assert!(!ui.sees(words));
+
+    ui.go(COUNTED.find("oops").unwrap() + 1);
+    ui.press(Modifiers::NONE, Key::F1);
+    assert!(ui.sees(words) && ui.sees("undefined name 'oops'"), "what is wrong and what it is");
+    ui.typing("x");
+    assert!(!ui.sees(words), "typing makes room");
+}
+
+#[test]
+fn the_parameters_of_a_call_are_shown_while_typing() {
+    let mut ui = Ui::with_help("\n");
+    ui.go(0);
+    ui.typing("f(");
+    let current = |ui: &Ui| ui.app.help.signature.as_ref().map(|(_, s)| s.label[s.current.clone().unwrap()].to_owned());
+    assert_eq!(current(&ui).as_deref(), Some("weeks"));
+    ui.typing("1, ");
+    assert_eq!(current(&ui).as_deref(), Some("usual"));
+    ui.press(Modifiers::NONE, Key::Escape);
+    assert_eq!(current(&ui), None);
+}
+
+#[test]
+fn a_name_leads_to_its_definition_and_back() {
+    let mut ui = Ui::with_help(COUNTED);
+    let used = COUNTED.rfind("higher").unwrap() + 3;
+    ui.go(used);
+    ui.press(Modifiers::NONE, Key::F12);
+    assert_eq!(ui.cursor(), 4..4);
+    ui.press(Modifiers::ALT, Key::ArrowLeft);
+    assert_eq!(ui.cursor(), used..used);
+
+    // The same with the mouse.
+    let place = ui.spot(used);
+    let ctrl = Modifiers::COMMAND | Modifiers::CTRL;
+    let button = |pressed| Event::PointerButton { pos: place, button: PointerButton::Primary, pressed, modifiers: ctrl };
+    let held = |app: &mut Ui, events: Vec<Event>| {
+        let mut all = vec![Event::ModifiersChanged(ctrl)];
+        all.extend(events);
+        app.frame(all);
+    };
+    held(&mut ui, vec![Event::PointerMoved(place)]);
+    held(&mut ui, vec![button(true)]);
+    held(&mut ui, vec![button(false)]);
+    ui.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    ui.settle();
+    assert_eq!(ui.cursor(), 4..4);
+}
+
+#[test]
+fn uses_are_listed_and_renamed_in_one_step() {
+    let mut ui = Ui::with_help(COUNTED);
+    ui.go(5);
+    ui.press(Modifiers::SHIFT, Key::F12);
+    assert!(ui.app.search.shown);
+    assert_eq!(found(&ui), ["count.py:1 def higher_than_usual(weeks, usual):", "count.py:5 higher_than_usual(weeks, 3)"]);
+    assert!(ui.sees("2 uses of this name in 1 file"));
+    ui.press(Modifiers::NONE, Key::Escape);
+
+    ui.go(5);
+    ui.press(Modifiers::NONE, Key::F2);
+    assert!(ui.sees("Rename higher_than_usual"));
+    ui.typing("above");
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert!(ui.app.dialog.is_none());
+    assert_eq!(ui.text(), COUNTED.replace("higher_than_usual", "above"));
+    ui.ctrl(Key::Z);
+    assert_eq!(ui.text(), COUNTED);
+}
+
+#[test]
+fn tidying_up_keeps_the_place() {
+    let mut ui = Ui::with_help("a = 1   \nb = 2\t\n");
+    ui.go(10);
+    ui.press(Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    assert_eq!(ui.text(), "a = 1\nb = 2\n");
+    assert_eq!(ui.cursor(), 7..7);
+    ui.press(Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    assert_eq!(ui.message(), "It is tidy already");
+}
+
+#[test]
+fn code_help_is_set_up_after_a_click_and_can_be_turned_off() {
+    let mut ui = Ui::new();
+    ui.app.help.home = Some(ui.dir.0.join("Helpers"));
+    // A Python without a server, as far as its files can tell.
+    let program = if cfg!(windows) { "Python/python.exe" } else { "Python/bin/python3" };
+    let header = if cfg!(windows) { "Python/include/patchlevel.h" } else { "Python/include/python3.14/patchlevel.h" };
+    ui.make(program, "not a program");
+    ui.make(header, "#define PY_VERSION \"3.14.11\"\n");
+    ui.write("count.py", COUNTED);
+    ui.open("count.py");
+    let folder = ui.dir.0.to_string_lossy().into_owned();
+    ui.app.settings.use_program(Language::Python, &folder, &ui.at(program));
+    ui.settle();
+    ui.click("Set Up Code Help…");
+    assert!(ui.sees("Set up code help for Python?"));
+    assert!(ui.nodes.iter().any(|(l, _)| l.contains("-m pip install") && l.contains("Python 3.14") && l.contains("python-lsp-server")), "the command is there to read");
+    ui.click("Install");
+    assert!(ui.sees("Set up code help for Python?") && matches!(&ui.app.dialog, Some(Dialog::CodeHelp { trouble: Some(_), .. })), "it cannot work with this one, and says so");
+    ui.click("Cancel");
+
+    ui.app.run(&ui.ctx.clone(), Command::ToggleHelp);
+    ui.settle();
+    assert!(!ui.sees("Set Up Code Help…"));
+}
+
+/// The whole way with a real language: the sheet, the installation, the server and its answers.
+fn with_a_real_server(language: Language, name: &str, text: &str, places: [&str; 2]) {
+    let kept = std::env::current_dir().unwrap().join("target").join("servers");
+    let mut ui = Ui::new();
+    ui.app.help.home = Some(kept.join("home"));
+    ui.app.settings.keep_in(&kept);
+    let program = crate::session::find(language, "").into_iter().next().expect("it is installed");
+    let folder = ui.dir.0.to_string_lossy().into_owned();
+    ui.app.settings.use_program(language, &folder, &program);
+    ui.write(name, text);
+    ui.open(name);
+    if ui.sees("Set Up Code Help…") {
+        ui.click("Set Up Code Help…");
+        ui.app.install_help(&ui.ctx.clone(), language);
+        let start = Instant::now();
+        while ui.app.help.installing.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(400), "the installation takes too long");
+            std::thread::sleep(Duration::from_millis(100));
+            ui.frame(vec![]);
+        }
+        println!("installed after {:?}: {}", start.elapsed(), ui.message());
+        ui.app.dialog = None;
+    }
+    let until = |ui: &mut Ui, what: &str, done: &dyn Fn(&Ui) -> bool| {
+        let start = Instant::now();
+        while !done(ui) {
+            assert!(start.elapsed() < Duration::from_secs(60), "{what}: {}", ui.message());
+            std::thread::sleep(Duration::from_millis(10));
+            ui.frame(vec![]);
+        }
+        println!("{what} after {:?}", start.elapsed());
+    };
+    until(&mut ui, "problems", &|ui| !ui.app.marks_of(ui.app.active).is_empty());
+    println!("{:?}", ui.app.marks_of(ui.app.active).iter().map(|m| (m.line + 1, m.weight, m.text.as_str())).collect::<Vec<_>>());
+    // The last line is there to be completed.
+    let end = text.trim_end().chars().count();
+    ui.go(end);
+    ui.typing("e");
+    until(&mut ui, "names", &|ui| ui.offered().contains(&"weeks"));
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert!(ui.text().trim_end().ends_with("weeks"), "{:?}", ui.text());
+    let used = ui.text().rfind(places[0]).unwrap() + 1;
+    let used = ui.text()[..used].chars().count();
+    ui.go(used);
+    ui.press(Modifiers::NONE, Key::F1);
+    until(&mut ui, "explanation", &|ui| ui.app.help.card.as_ref().is_some_and(|c| !c.about.is_empty()));
+    println!("{:?}", ui.app.help.card.as_ref().unwrap().about);
+    ui.press(Modifiers::NONE, Key::F12);
+    let defined = ui.text()[..ui.text().find(places[0]).unwrap()].chars().count();
+    until(&mut ui, "definition", &|ui| ui.app.docs[0].cursor.start == defined);
+    ui.press(Modifiers::SHIFT, Key::F12);
+    until(&mut ui, "uses", &|ui| ui.app.search.shown);
+    assert_eq!(found(&ui).len(), 2, "{:?}", found(&ui));
+    ui.press(Modifiers::NONE, Key::Escape);
+    ui.go(defined + 1);
+    ui.press(Modifiers::NONE, Key::F2);
+    ui.typing(places[1]);
+    ui.press(Modifiers::NONE, Key::Enter);
+    until(&mut ui, "renaming", &|ui| ui.app.dialog.is_none());
+    assert_eq!(ui.text().matches(places[1]).count(), 2);
+    ui.press(Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    until(&mut ui, "tidying", &|ui| ui.message() == "Tidied up");
+    println!("{}", ui.text());
+}
+
+#[test]
+#[ignore = "installs python-lsp-server into target/servers and starts Python"]
+fn real_python_help_from_the_sheet_to_the_answers() {
+    with_a_real_server(Language::Python, "tried.py", "import os\nweeks = [1, 2]\ndef unusual(a,  b):\n    \"\"\"Whether é is higher.\"\"\"\n    return sum(a) > b\nprint(unusual(weeks, 3))\nwe\n", ["unusual", "above"]);
+}
+
+#[test]
+#[ignore = "installs languageserver into target/servers and starts R"]
+fn real_r_help_from_the_sheet_to_the_answers() {
+    with_a_real_server(Language::R, "tried.R", "weeks <- c(1, 2)\n# Whether é is higher.\nunusual <- function(a,b) {\n  sum(a)>b\n}\nprint(unusual(weeks, 3))\nx = 1; T\nwe\n", ["unusual", "above"]);
+}
+
+#[test]
+fn smoke_code_help_at_every_size() {
+    let mut ui = Ui::with_help(COUNTED);
+    for size in [vec2(720.0, 460.0), vec2(300.0, 200.0), vec2(1400.0, 900.0)] {
+        ui.size = size;
+        ui.go(COUNTED.len());
+        ui.typing("co");
+        ui.press(Modifiers::NONE, Key::Escape);
+        ui.typing("(");
+        ui.rest_on(6);
+        ui.press(Modifiers::COMMAND | Modifiers::SHIFT, Key::M);
+        ui.press(Modifiers::COMMAND | Modifiers::SHIFT, Key::M);
+        ui.go(6);
+        ui.press(Modifiers::NONE, Key::F2);
+        ui.press(Modifiers::NONE, Key::Escape);
+        ui.app.dialog = Some(Dialog::CodeHelp { language: Language::R, trouble: Some("It is not there".into()) });
+        ui.settle();
+        ui.app.dialog = None;
+    }
+}
+
+// ---- Variables and tables
+
+/// The rows of the table on show, the way a screen reader hears them.
+fn rows_on_show(ui: &Ui) -> Vec<String> {
+    let table = ui.app.tables.iter().find(|t| Some(t.id) == ui.app.table).expect("a table is on show");
+    (0..table.head.as_ref().map_or(0, |h| h.rows)).map_while(|i| table.row(i)).map(|r| r.iter().map(|c| c.as_deref().unwrap_or("NA")).collect::<Vec<_>>().join(" ")).collect()
+}
+
+#[test]
+fn variables_are_listed_and_open_as_tables() {
+    let mut ui = Ui::new();
+    ui.app.results.shown = true;
+    ui.echo(Language::R, "a.R", "one\ntwo\n");
+    ui.ctrl(Key::Enter);
+    ui.finish();
+    ui.wait_for(|ui| ui.sees("Variable sample"));
+    ui.click("Variable sample");
+    ui.wait_for(|ui| ui.app.tables[0].head.is_some());
+    assert_eq!(ui.app.tables[0].title(), "sample");
+    assert!(!ui.app.page_shown());
+    assert_eq!(rows_on_show(&ui)[..2], ["Toyota Corolla 33.9 1.835 4", "Fiat 128 32.4 2.2 4"]);
+    assert!(ui.sees("Row 1: Toyota Corolla, 33.9, 1.835, 4"));
+    // Sorting goes up, down and back.
+    for first in ["Camaro Z28", "Toyota Corolla", "Toyota Corolla"] {
+        ui.click("Sort by mpg");
+        ui.wait_for(|ui| !ui.app.tables[0].is_behind());
+        let row = &rows_on_show(&ui)[0];
+        assert!(row.starts_with(first) || first == "Camaro Z28" && row.contains(" 10.4 "), "{row}");
+    }
+    // Typing picks rows.
+    ui.typing("merc");
+    ui.wait_for(|ui| !ui.app.tables[0].is_behind());
+    assert_eq!(rows_on_show(&ui).len(), 7, "{:?}", ui.app.tables[0].order);
+    ui.press(Modifiers::NONE, Key::Escape);
+    ui.wait_for(|ui| !ui.app.tables[0].is_behind());
+    assert_eq!(rows_on_show(&ui).len(), 32);
+    // The page is one tab away, and running code from there brings the table up to date.
+    ui.click("a.R");
+    assert!(ui.app.page_shown() && ui.sees("sample"));
+    ui.ctrl(Key::Enter);
+    ui.finish();
+    ui.click("sample");
+    ui.wait_for(|ui| !ui.app.tables[0].is_behind());
+    // A session that starts afresh has no table any more.
+    ui.app.session(Language::R).unwrap().restart();
+    ui.settle();
+    assert!(ui.app.tables[0].trouble.as_ref().unwrap().contains("started afresh"));
+    ui.click("Close sample");
+    assert!(ui.app.tables.is_empty() && ui.app.page_shown());
+}
+
+#[test]
+fn variables_can_be_hidden_and_go_when_the_folder_closes() {
+    let mut ui = Ui::new();
+    ui.app.results.shown = true;
+    ui.echo(Language::Python, "a.py", "one\n");
+    ui.ctrl(Key::Enter);
+    ui.finish();
+    ui.wait_for(|ui| ui.sees("Variable sample"));
+    ui.click("Variables");
+    assert!(!ui.sees("Variable sample") && !ui.app.settings.show_variables);
+    ui.click("Variables");
+    ui.click("Variable sample");
+    ui.wait_for(|ui| ui.app.tables[0].head.is_some());
+    ui.app.run(&ui.ctx.clone(), Command::CloseFolder);
+    ui.settle();
+    assert!(ui.app.tables.is_empty() && ui.app.table.is_none());
+}
+
+#[test]
+fn files_with_values_open_as_tables() {
+    let mut ui = Ui::new();
+    let lines: String = (1..=5000).map(|i| format!("{i},{},\"ward {}\"\n", (i * 7919) % 5000, i % 3)).collect();
+    ui.write("visits.csv", &format!("id,score,ward\n{lines}"));
+    ui.open("visits.csv");
+    ui.wait_for(|ui| ui.app.tables.first().is_some_and(|t| t.head.is_some()));
+    assert!(ui.app.docs.is_empty() && ui.sees("Table visits.csv"));
+    // The keyboard goes everywhere, and what comes into view is fetched.
+    ui.press(Modifiers::COMMAND, Key::End);
+    ui.wait_for(|ui| ui.app.tables[0].row(4999).is_some());
+    assert!(ui.sees("Row 5,000: 5000, 0, ward 2") || ui.sees("Row 5000: 5000, 0, ward 2"));
+    assert_eq!(ui.app.tables[0].picked, Some((4999, 2)));
+    ui.press(Modifiers::NONE, Key::ArrowUp);
+    ui.frame(vec![Event::Copy]);
+    assert_eq!(ui.copied, "ward 1");
+    ui.click("Sort by score");
+    ui.wait_for(|ui| !ui.app.tables[0].is_behind());
+    assert_eq!(rows_on_show(&ui)[0], "5000 0 ward 2");
+    // Other programs may change it.
+    ui.write("visits.csv", "id,score\n1,2\n");
+    ui.frame(vec![Event::WindowFocused(true)]);
+    ui.wait_for(|ui| ui.app.tables[0].head.as_ref().is_some_and(|h| h.all == 1));
+    // It is still a text file for whoever wants that.
+    ui.click("Open as Text");
+    ui.wait_for(|ui| !ui.app.docs.is_empty());
+    assert!(ui.app.page_shown());
+    assert_eq!(ui.text(), "id,score\n1,2\n");
+    ui.press(Modifiers::COMMAND, Key::Tab);
+    assert!(ui.app.table.is_some(), "tables are among the tabs");
+    ui.press(Modifiers::COMMAND, Key::W);
+    assert!(ui.app.tables.is_empty() && ui.app.page_shown());
+    // Text that is open stays text.
+    ui.app.open(&ui.ctx.clone(), ui.at("visits.csv"));
+    ui.settle();
+    assert!(ui.app.tables.is_empty());
+}
+
+#[test]
+fn odd_tables_do_no_harm() {
+    let mut ui = Ui::new();
+    let wide: String = (0..400).map(|i| format!("column {i}")).collect::<Vec<_>>().join(",");
+    for (name, text, says) in [("empty.csv", "", None), ("one.csv", "a\n", None), ("wide.tsv", &*wide.replace(',', "\t"), None), ("gone.csv", "x\n1\n", Some("gone"))] {
+        ui.write(name, text);
+        if says.is_some() {
+            std::fs::remove_file(ui.dir.0.join(name)).unwrap();
+        }
+        let path = ui.at(name);
+        ui.app.open_table(&ui.ctx.clone(), path);
+        ui.wait_for(|ui| ui.app.table.is_some_and(|id| ui.app.tables.iter().any(|t| t.id == id && !t.is_behind() || t.id == id && t.trouble.is_some())));
+        let table = ui.app.table().unwrap();
+        assert_eq!(table.trouble.is_some(), says.is_some(), "{name}");
+        for key in [Key::ArrowDown, Key::End, Key::PageDown, Key::Home, Key::ArrowUp] {
+            ui.press(Modifiers::NONE, key);
+            ui.press(Modifiers::COMMAND, key);
+        }
+        for size in [egui::vec2(300.0, 200.0), egui::vec2(1200.0, 800.0)] {
+            ui.size = size;
+            ui.settle();
+        }
+    }
+    assert_eq!(ui.app.tables[2].head.as_ref().map(|h| (h.columns, h.names.len())), Some((400, 300)));
+}
+
+#[test]
+fn a_picture_opens_large() {
+    let mut ui = Ui::new();
+    std::fs::write(ui.dir.0.join("plot.PNG"), include_bytes!("../assets/run/samples/plot.png")).unwrap();
+    ui.write("broken.png", "no picture");
+    ui.app.open(&ui.ctx.clone(), ui.at("plot.PNG"));
+    ui.wait_for(|ui| ui.app.results.enlarged.is_some());
+    ui.press(Modifiers::NONE, Key::Escape);
+    assert!(ui.app.results.enlarged.is_none() && ui.app.docs.is_empty());
+    ui.app.open(&ui.ctx.clone(), ui.at("broken.png"));
+    ui.wait_for(|ui| ui.app.notice.is_some());
+    assert!(ui.message().contains("not a picture"));
+}
+
+// ---- Reports and notebooks
+
+const REPORT: &str = "---\ntitle: Flu\n---\n\n# Flu\n\n```{r}\na <- 1\nb <- 2\n```\n\nText with x <- 0.\n\n```{r, eval=FALSE}\nslow()\n```\n\n```{r}\nc <- f(a,\n  b)\n```\n";
+
+/// What reached the session, without what it says about it.
+fn code_of(ui: &Ui) -> Vec<String> {
+    ui.printed().iter().map(|p| p.replace("part <", "").trim_end().trim_end_matches('>').replace("\\n", "\n").trim_start_matches('\n').to_owned()).collect()
+}
+
+// ---- Terminals
+
+#[test]
+fn a_terminal_gets_the_keys_and_shows_what_is_printed() {
+    let mut ui = Ui::new();
+    ui.open("main.rs");
+    ui.press(CTRL_SHIFT, Key::Backtick);
+    assert_eq!(ui.app.terminals.len(), 1);
+    assert_eq!(ui.app.terminals[0].start.folder.as_deref(), Some(&*ui.dir.0.to_string_lossy()), "it starts in the project");
+    let name = ui.app.terminals[0].name().to_owned();
+    assert!(ui.sees(&name));
+    ui.typing("ls");
+    ui.press(Modifiers::NONE, Key::Enter);
+    // Chevron leaves these to the shell.
+    for key in [Key::K, Key::R, Key::W, Key::L] {
+        ui.ctrl(key);
+    }
+    ui.press(Modifiers::NONE, Key::Tab);
+    ui.press(Modifiers::NONE, Key::Escape);
+    ui.press(Modifiers::NONE, Key::ArrowUp);
+    assert_eq!(ui.app.terminals[0].given(), "ls\r\x0b\x12\x17\x0c\t\x1b\x1b[A");
+    assert!(ui.app.page_shown() && ui.app.dialog.is_none());
+    // Ctrl+C stops, unless something is selected.
+    ui.frame(vec![Event::Copy]);
+    assert_eq!(ui.app.terminals[0].given(), "\x03");
+    ui.app.terminals[0].print("first line\r\nsecond line\r\n");
+    ui.app.terminals[0].select_all();
+    ui.frame(vec![Event::Copy]);
+    assert_eq!(ui.copied.trim_end(), "first line\nsecond line");
+    assert_eq!(ui.app.terminals[0].given(), "");
+    // These still work: all commands, and hiding the terminal.
+    ui.press(CTRL_SHIFT, Key::P);
+    assert!(ui.app.palette.is_some());
+    ui.press(Modifiers::NONE, Key::Escape);
+    ui.ctrl(Key::Backtick);
+    assert!(!ui.app.results.shown);
+    ui.typing("x");
+    assert!(ui.text().contains('x'), "the page has the keyboard again");
+    ui.ctrl(Key::Backtick);
+    ui.typing("y");
+    assert_eq!(ui.app.terminals[0].given(), "y");
+}
+
+#[test]
+fn text_in_a_terminal_can_be_selected_and_followed() {
+    let mut ui = Ui::new();
+    ui.press(CTRL_SHIFT, Key::Backtick);
+    ui.app.terminals[0].print("Error in main.rs:2:5, see above\r\n");
+    ui.settle();
+    let id = ui.app.terminals[0].id;
+    let area = ui.ctx.read_response(crate::terminal_view::id(id)).unwrap().rect;
+    let size = ui.app.terminals[0].size;
+    assert!(size.columns > 60 && size.lines >= 4, "{size:?}");
+    let width = (area.width() - 10.0) / size.columns as f32;
+    let at = |column: f32| pos2(area.left() + column * width, area.top() + 9.0);
+    let button = |pos, pressed, modifiers| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
+    // Drag over the first word.
+    ui.frame(vec![Event::PointerMoved(at(0.1))]);
+    ui.frame(vec![button(at(0.1), true, Modifiers::NONE)]);
+    ui.frame(vec![Event::PointerMoved(at(3.0))]);
+    ui.frame(vec![Event::PointerMoved(at(4.9))]);
+    ui.frame(vec![button(at(4.9), false, Modifiers::NONE)]);
+    assert_eq!(ui.app.terminals[0].selected().as_deref(), Some("Error"));
+    // Ctrl+click opens the file at its line.
+    ui.app.docs.clear();
+    ui.app.active = None;
+    ui.settle();
+    let held = Modifiers::COMMAND | Modifiers::CTRL;
+    let area = ui.ctx.read_response(crate::terminal_view::id(id)).unwrap().rect;
+    let pos = pos2(area.left() + 14.0 * width, area.top() + 9.0);
+    ui.frame(vec![Event::PointerMoved(pos)]);
+    ui.frame(vec![Event::ModifiersChanged(held)]);
+    ui.frame(vec![button(pos, true, held)]);
+    ui.frame(vec![button(pos, false, held)]);
+    ui.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    ui.settle();
+    assert_eq!(ui.app.active_doc().map(|d| d.title()).as_deref(), Some("main.rs"));
+    let line = ui.app.active_doc().map(|d| crate::editing::line_col(&d.text, d.cursor.start).0);
+    assert_eq!(line, Some(1));
+}
+
+#[test]
+fn pasting_several_lines_needs_a_yes() {
+    let mut ui = Ui::new();
+    ui.press(CTRL_SHIFT, Key::Backtick);
+    ui.frame(vec![Event::Paste("one".into())]);
+    assert_eq!(ui.app.terminals[0].given(), "one");
+    ui.frame(vec![Event::Paste("rm a\nrm b\n".into())]);
+    ui.settle();
+    assert_eq!(ui.app.terminals[0].given(), "");
+    assert!(ui.sees("Paste 2 Lines?"));
+    ui.click("Cancel");
+    assert_eq!(ui.app.terminals[0].given(), "");
+    ui.frame(vec![Event::Paste("rm a\nrm b\n".into())]);
+    ui.settle();
+    ui.click("Paste");
+    assert_eq!(ui.app.terminals[0].given(), "rm a\rrm b\r");
+    ui.typing("x");
+    assert_eq!(ui.app.terminals[0].given(), "x");
+}
+
+#[test]
+fn terminals_have_names_and_can_be_closed() {
+    let mut ui = Ui::new();
+    ui.ctrl(Key::Backtick);
+    ui.click("Terminal");
+    let name = ui.app.terminals[0].name().to_owned();
+    ui.app.run(&ui.ctx.clone(), Command::NewTerminal);
+    ui.settle();
+    assert_eq!(ui.app.terminals.len(), 2);
+    ui.typing("b");
+    ui.click(&name);
+    ui.typing("a");
+    assert_eq!((ui.app.terminals[0].given(), ui.app.terminals[1].given()), ("a".into(), "b".into()));
+    // Results and terminals share the panel.
+    ui.echo(Language::R, "a.R", "one\n");
+    ui.click("a.R");
+    ui.ctrl(Key::Enter);
+    ui.finish();
+    assert!(ui.app.results.terminal.is_none() && ui.sees("R Results"));
+    ui.click(&format!("{name} 2"));
+    assert_eq!(ui.app.results.terminal, Some(ui.app.terminals[1].id));
+    ui.click("Close Terminal");
+    assert_eq!((ui.app.terminals.len(), ui.app.results.terminal), (1, Some(ui.app.terminals[0].id)));
+    ui.click("Close Terminal");
+    assert!(ui.app.terminals.is_empty() && ui.app.results.terminal.is_none() && ui.app.results.shown);
+}
+
+#[test]
+fn programs_that_fill_the_screen_get_the_mouse() {
+    let mut ui = Ui::new();
+    ui.press(CTRL_SHIFT, Key::Backtick);
+    let id = ui.app.terminals[0].id;
+    let area = ui.ctx.read_response(crate::terminal_view::id(id)).unwrap().rect;
+    let pos = area.min + vec2(2.0, 2.0);
+    ui.click_at(pos);
+    assert_eq!(ui.app.terminals[0].given(), "");
+    ui.app.terminals[0].print("\x1b[?1049h\x1b[?1000h\x1b[?1006h╭──╮\r\n│█ │\r\n╰──╯");
+    ui.click_at(pos);
+    assert_eq!(ui.app.terminals[0].given(), "\x1b[<0;1;1M\x1b[<0;1;1m");
+}
+
+#[test]
+fn columns_are_offered_for_tables_that_exist() {
+    let mut ui = Ui::new();
+    ui.echo(Language::R, "look.R", "x <- 1\n");
+    ui.ctrl(Key::Enter);
+    ui.finish();
+    ui.wait_for(|ui| ui.sees("Variable sample"));
+    ui.click("look.R");
+    ui.go(7);
+    ui.typing("other$");
+    assert!(ui.offered().is_empty(), "nothing is known about it");
+    ui.typing(" + sample$");
+    assert_eq!(ui.offered()[..2], ["name", "mpg"]);
+    ui.typing("w");
+    assert_eq!(ui.offered(), ["wt"]);
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert!(ui.text().ends_with(" + sample$wt"), "{}", ui.text());
+    // With the key, too.
+    ui.typing(" + sample[['");
+    ui.press(Modifiers::NONE, Key::Escape);
+    assert!(ui.offered().is_empty());
+    ui.ctrl(Key::Space);
+    assert_eq!(ui.offered()[..2], ["name", "mpg"]);
+}
+
+#[test]
+fn chunks_of_a_report_run_like_scripts() {
+    let mut ui = Ui::new();
+    ui.echo(Language::R, "report.qmd", REPORT);
+    assert!(ui.sees("Run Chunk at Line 7") && ui.sees("Run Chunk at Line 18"));
+    // Statement by statement, from one chunk into the next that runs.
+    ui.go(0);
+    for _ in 0..4 {
+        ui.ctrl(Key::Enter);
+    }
+    ui.finish();
+    assert_eq!(code_of(&ui), ["a <- 1", "b <- 2", "slow()", "c <- f(a,\n  b)"]);
+    let lines: Vec<usize> = ui.app.sessions[0].runs.iter().map(|r| r.code.line).collect();
+    assert_eq!(lines, [7, 8, 14, 18], "error messages name the right lines");
+    // The whole report leaves out what its options leave out.
+    ui.app.sessions[0].runs.clear();
+    ui.press(CTRL_SHIFT, Key::Enter);
+    ui.finish();
+    assert_eq!(code_of(&ui), ["a <- 1\nb <- 2", "c <- f(a,\n  b)"]);
+    // One chunk with the keyboard goes on to the next, and with the mouse it is the one that was meant.
+    ui.app.sessions[0].runs.clear();
+    ui.go(REPORT.chars().count() / 2 - 40);
+    ui.rest();
+    ui.press(Modifiers::COMMAND.plus(Modifiers::ALT), Key::Enter);
+    ui.rest();
+    ui.click("Run Chunk at Line 14");
+    ui.finish();
+    assert_eq!(code_of(&ui), ["a <- 1\nb <- 2", "slow()"]);
+    assert_eq!(ui.text(), REPORT);
+}
+
+#[test]
+fn scripts_with_cells_run_one_at_a_time() {
+    let mut ui = Ui::new();
+    ui.echo(Language::Python, "steps.py", "import a\n# %% first\nx = 1\n\n# %% second\ny = 2\n");
+    ui.go(20);
+    let keys = Modifiers::COMMAND.plus(Modifiers::ALT);
+    ui.press(keys, Key::Enter);
+    ui.press(keys, Key::Enter);
+    ui.rest();
+    ui.click("Run Chunk at Line 2");
+    ui.finish();
+    assert_eq!(code_of(&ui), ["x = 1\n", "y = 2\n", "x = 1\n"]);
+    ui.write("plain.py", "x\n");
+    ui.open("plain.py");
+    ui.press(keys, Key::Enter);
+    assert!(ui.message().contains("# %%"));
+}
+
+#[test]
+fn reports_without_code_say_so() {
+    let mut ui = Ui::new();
+    ui.write("words.qmd", "# Only words\n\n```{mermaid}\nA --> B\n```\n");
+    ui.open("words.qmd");
+    assert!(!ui.sees("Run File"));
+    ui.press(CTRL_SHIFT, Key::Enter);
+    assert!(ui.message().contains("no R or Python code"), "{}", ui.message());
+}
+
+#[test]
+fn a_report_in_two_languages_asks_about_both() {
+    let mut ui = Ui::new();
+    ui.write("both.qmd", "```{python}\nx = 1\n```\n\n```{r}\ny <- 2\n```\n");
+    ui.open("both.qmd");
+    for language in [Language::R, Language::Python] {
+        let code = |text: &str| crate::session::Code { text: text.into(), file: "both.qmd".into(), line: 1, scope: crate::session::Scope::Part };
+        ui.app.offer(Starting { language, programs: vec!["pretend".into()], chosen: 0, host: None, typed: String::new(), code: vec![code("x")] });
+    }
+    ui.settle();
+    assert!(ui.sees("Start R"));
+    ui.press(Modifiers::NONE, Key::Escape);
+    assert!(ui.sees("Start Python"), "no for one of them is not no for the other");
+    ui.press(Modifiers::NONE, Key::Escape);
+    assert!(ui.app.dialog.is_none());
+}
+
+#[test]
+fn a_notebook_is_edited_run_and_saved() {
+    let mut ui = Ui::new();
+    let file = "{\n \"cells\": [\n  {\n   \"cell_type\": \"markdown\",\n   \"metadata\": {},\n   \"source\": \"# Visits\"\n  },\n  {\n   \"cell_type\": \"code\",\n   \"execution_count\": 4,\n   \"metadata\": {},\n   \"outputs\": [{\"output_type\": \"stream\", \"name\": \"stdout\", \"text\": \"Ana\"}],\n   \"source\": \"%matplotlib inline\\nx = 1\"\n  },\n  {\n   \"cell_type\": \"code\",\n   \"execution_count\": 5,\n   \"metadata\": {},\n   \"outputs\": [{\"output_type\": \"stream\", \"name\": \"stdout\", \"text\": \"Ben\"}],\n   \"source\": \"%%bash\\nls\"\n  }\n ],\n \"metadata\": {},\n \"nbformat\": 4,\n \"nbformat_minor\": 4\n}\n";
+    ui.echo(Language::Python, "visits.ipynb", file);
+    assert_eq!(ui.text(), "# Visits\n\n```{python}\n%matplotlib inline\nx = 1\n```\n\n```{python}\n%%bash\nls\n```\n");
+    ui.press(CTRL_SHIFT, Key::Enter);
+    ui.finish();
+    assert_eq!(code_of(&ui), ["x = 1"]);
+    assert!(ui.message().contains("only run in Jupyter"));
+    // Changing the words leaves both results alone.
+    ui.go(8);
+    ui.typing(" in 2024");
+    ui.ctrl(Key::S);
+    ui.wait_for(|ui| !ui.app.has_unsaved());
+    assert_eq!(ui.disk("visits.ipynb"), file.replace("\"source\": \"# Visits\"", "\"source\": [\n    \"# Visits in 2024\"\n   ]"));
+    // The search sees the page, not the results.
+    ui.app.run(&ui.ctx.clone(), Command::SearchProject);
+    ui.settle();
+    ui.typing("x = 1");
+    ui.wait_for(|ui| ui.app.search.found.iter().any(|f| f.name == "visits.ipynb"));
+    assert_eq!(ui.app.search.found[0].lines[0].line, 4);
+    ui.app.search.query.text = "Ana".into();
+    ui.wait_for(|ui| ui.app.search.answered.as_ref().is_some_and(|q| q.text == "Ana"));
+    assert!(ui.app.search.found.is_empty());
+}
+
+#[test]
+fn a_new_notebook_starts_with_an_empty_page() {
+    let mut ui = Ui::new();
+    let root = ui.dir.0.to_string_lossy().into_owned();
+    ui.app.create(&ui.ctx.clone(), &root, "new.ipynb", false);
+    ui.wait_for(|ui| !ui.app.docs.is_empty());
+    ui.typing("# New");
+    ui.ctrl(Key::S);
+    ui.wait_for(|ui| !ui.app.has_unsaved());
+    let file: serde_json::Value = serde_json::from_str(&ui.disk("new.ipynb")).unwrap();
+    assert_eq!((&file["cells"][0]["source"][0], &file["nbformat"]), (&"# New".into(), &4.into()));
+}
+
+// ---- Servers. None of these connects to one: Git's own shell on this computer takes its place.
+
+impl Ui {
+    /// `None` if there is no shell that could play the server.
+    fn with_a_server() -> Option<Self> {
+        crate::ssh::fake("lab")?;
+        let mut ui = Self::empty();
+        ui.app.servers.pretend = Some(|host| match host {
+            "lab" => crate::ssh::fake(host).ok_or("no shell".into()),
+            _ => Err(format!("ssh: Could not resolve hostname {host}: No such host is known.")),
+        });
+        ui.make("trial/plot.R", "x <- 1\nx\n");
+        ui.make("trial/notes/ideas.md", "Harbour and HARBOUR and é\n");
+        Some(ui)
+    }
+
+    /// The same with its folder open.
+    fn on_a_server() -> Option<Self> {
+        let mut ui = Self::with_a_server()?;
+        let folder = ui.there("trial");
+        ui.app.connect(&ui.ctx.clone(), crate::server::Door { host: "lab".into(), folder, ..Default::default() });
+        ui.settle();
+        assert_eq!(ui.app.host(), Some("lab"), "{:?}", ui.message());
+        Some(ui)
+    }
+
+    /// A path as the server writes it.
+    fn there(&self, name: &str) -> String {
+        let machine = Machine::Ssh(std::sync::Arc::new(crate::ssh::fake("lab").unwrap()));
+        format!("{}/{name}", self.dir.on(&machine))
+    }
+}
+
+#[test]
+fn a_folder_on_a_server_opens_like_any_other() {
+    let Some(mut ui) = Ui::with_a_server() else { return };
+    let folder = ui.there("trial");
+    ui.app.run(&ui.ctx.clone(), Command::OpenServer);
+    ui.settle();
+    ui.typing("labb");
+    ui.click("Connect");
+    assert!(ui.sees("There is no server called labb, or this computer is not on its network."));
+    ui.press(CTRL, Key::A);
+    ui.app.dialog = Some(Dialog::Server(crate::server::Door { host: "lab".into(), folder: format!("{folder}x"), ..Default::default() }));
+    ui.settle();
+    ui.click("Connect");
+    assert!(ui.nodes.iter().any(|(l, _)| l.starts_with("There is no folder ")), "the sheet says so and stays");
+    let Some(Dialog::Server(door)) = &mut ui.app.dialog else { panic!("the sheet is gone") };
+    door.folder = folder.clone();
+    ui.settle();
+    ui.click("Connect");
+    assert!(ui.app.dialog.is_none());
+    assert!(ui.sees("On lab") && ui.sees("plot.R"));
+
+    // Reading, changing and saving happens there, with the line breaks of a server.
+    ui.click("plot.R");
+    assert_eq!(ui.text(), "x <- 1\nx\n");
+    ui.go(0);
+    ui.press(Modifiers::NONE, Key::Enter);
+    ui.ctrl(Key::S);
+    assert_eq!((ui.disk("trial/plot.R"), ui.message()), ("\nx <- 1\nx\n".into(), "Saved plot.R"));
+    ui.write_elsewhere("trial/plot.R", "changed\n");
+    ui.app.check_files(&ui.ctx.clone());
+    ui.settle();
+    assert_eq!(ui.text(), "changed\n", "what others change shows up");
+    ui.app.check_files(&ui.ctx.clone());
+    ui.settle();
+    assert_eq!(ui.text(), "changed\n");
+
+    // It is easy to come back.
+    assert_eq!(ui.app.settings.servers, [crate::server::Spot { host: "lab".into(), folder: folder.clone() }]);
+    assert!(ui.app.settings.recent.is_empty(), "that list is for this computer");
+    ui.app.docs.clear();
+    ui.app.active = None;
+    ui.app.run(&ui.ctx.clone(), Command::CloseFolder);
+    ui.settle();
+    ui.click(&format!("lab  ·  {folder}"));
+    assert!(ui.sees("On lab"));
+}
+
+#[test]
+fn new_pages_are_saved_on_the_server() {
+    let Some(mut ui) = Ui::on_a_server() else { return };
+    ui.ctrl(Key::N);
+    ui.typing("a");
+    ui.press(Modifiers::NONE, Key::Enter);
+    ui.typing("b");
+    ui.ctrl(Key::S);
+    let folder = ui.there("trial");
+    assert!(matches!(&ui.app.dialog, Some(Dialog::SaveThere { path, .. }) if *path == format!("{folder}/")));
+    ui.typing("new.R");
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert_eq!((ui.disk("trial/new.R"), ui.message()), ("a\nb".into(), "Saved new.R"));
+    assert_eq!(ui.app.active_doc().unwrap().machine.host(), Some("lab"));
+    // Nothing is replaced by accident.
+    ui.ctrl(Key::N);
+    ui.typing("c");
+    ui.ctrl(Key::S);
+    ui.typing("new.R");
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert_eq!((ui.disk("trial/new.R"), ui.message()), ("a\nb".into(), "A file with that name already exists"));
+}
+
+#[test]
+fn searching_on_a_server_reads_only_files_with_the_text() {
+    let Some(mut ui) = Ui::on_a_server() else { return };
+    ui.make("trial/.git/config", "harbour\n");
+    for (text, case, words, pattern, files) in [("harbour", false, false, false, 1), ("harbour", true, false, false, 0), ("bour a", false, false, false, 1), ("bour", false, true, false, 0), ("^x", false, false, true, 1), ("é", false, false, false, 1), ("nowhere", false, false, false, 0)] {
+        ui.app.show_search(false);
+        ui.app.search.query = crate::search::Query { text: text.into(), case, words, pattern };
+        ui.settle();
+        assert_eq!(ui.app.search.found.len(), files, "{text} {case} {words} {pattern}");
+    }
+    ui.make("trial/odd.txt", r"it's $HOME [a.b]*\^");
+    let machine = ui.app.workspace.as_ref().unwrap().machine.clone();
+    assert_eq!(machine.searchable(&ui.there("trial"), r"S $home [A.B]*\^", false).unwrap(), ["odd.txt"]);
+    assert_eq!(machine.searchable(&ui.there("trial"), "it's $HOMER", false).unwrap(), Vec::<String>::new());
+    assert_eq!(machine.searchable(&ui.there("trial"), "HARBOUR", false).unwrap(), ["notes/ideas.md"], "the server looks by itself");
+}
+
+#[test]
+fn code_runs_on_the_server_that_its_file_is_on() {
+    let Some(mut ui) = Ui::on_a_server() else { return };
+    // It takes the place of R: says that it is ready, and repeats what it gets.
+    ui.make("trial/bin/R", "#!/bin/sh\ncase $4 in --file=*) [ -s \"${4#--file=}\" ] || exit 1;; *) exit 1;; esac\nprintf '\\036ready 9.9\\n'\nwhile IFS='\t' read -r id kind name columns code; do [ $kind = part ] || continue; printf '\\036out <%s> in %s\\n\\036done %s\\n' \"$code\" \"${PWD##*/}\" \"$id\"; done\n");
+    ui.click("plot.R");
+    ui.app.job(&ui.ctx.clone(), || crate::app::Event::Found(Starting { language: Language::R, programs: vec!["/opt/R/9.9/bin/R".into()], chosen: 0, host: Some("lab".into()), typed: String::new(), code: vec![crate::session::Code { text: "x".into(), file: "plot.R".into(), line: 0, scope: crate::session::Scope::Part }] }));
+    ui.settle();
+    assert!(ui.sees("Start R on lab?") && ui.sees("/opt/R/9.9/bin/R"));
+    let program = ui.there("trial/bin/R");
+    let Some(Dialog::Start(starting)) = &mut ui.app.dialog else { panic!() };
+    starting.typed.clone_from(&program);
+    ui.settle();
+    ui.click("Start R");
+    ui.finish();
+    assert_eq!(ui.printed(), ["<x> in trial"]);
+    assert!(ui.sees("9.9 on lab"));
+    assert_eq!(ui.app.settings.program(Language::R, &format!("lab:{}", ui.there("trial"))), Some(program));
+    // A file of this computer does not go there.
+    ui.make("here.R", "secret <- 1\n");
+    ui.app.open_here(&ui.ctx.clone(), ui.at("here.R"));
+    ui.settle();
+    ui.ctrl(Key::Enter);
+    assert_eq!(ui.message(), "This file is on this computer, and the open folder is not. Open its folder to run it");
+    assert_eq!(ui.printed().len(), 1);
+    // The session belongs to the folder.
+    ui.app.open_folder(&ui.ctx.clone(), ui.at("trial"));
+    ui.settle();
+    assert!(ui.app.sessions.is_empty() && ui.app.host().is_none());
+}
+
+#[test]
+fn what_needs_this_computer_says_so() {
+    let Some(mut ui) = Ui::on_a_server() else { return };
+    for command in [Command::ShowBoard, Command::ShowGit, Command::Deploy, Command::ShareProject, Command::NewTask] {
+        ui.app.run(&ui.ctx.clone(), command);
+        ui.settle();
+        assert!(ui.message().ends_with(" only for folders on this computer. This one is on lab."), "{command:?}: {}", ui.message());
+        assert!(ui.app.page_shown() && ui.app.dialog.is_none(), "{command:?}");
+    }
+    ui.app.run(&ui.ctx.clone(), Command::NewTerminal);
+    ui.settle();
+    let start = &ui.app.terminals[0].start;
+    assert!(start.program.contains("ssh") && start.args.iter().any(|a| a == "lab"), "the terminal is one on the server");
+}
+
+#[test]
+fn smoke_every_command_on_a_server() {
+    let threads = 4;
+    std::thread::scope(|scope| {
+        for part in 0..threads {
+            scope.spawn(move || {
+                let commands: Vec<_> = Command::ALL.iter().skip(part).step_by(threads).collect();
+                // Connecting takes longest, so a few commands share a window.
+                for some in commands.chunks(6) {
+                    let Some(mut ui) = Ui::on_a_server() else { return };
+                    ui.click("plot.R");
+                    for command in some {
+                        ui.app.run(&ui.ctx.clone(), **command);
+                        ui.settle();
+                        ui.app.dialog = None;
+                        ui.app.palette = None;
+                        ui.app.picker = None;
+                        ui.app.front();
+                        ui.settle();
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// A question the way `ssh` would send it, and the answer to it.
+fn ssh_asks(ui: &mut Ui, process: &str, text: &str) -> std::sync::mpsc::Receiver<Option<String>> {
+    let (reply, answer) = std::sync::mpsc::channel();
+    let question = crate::server::Question::new(process.into(), "", text.into(), reply);
+    ui.app.server_happened(&ui.ctx.clone(), crate::server::Happened::Asked(question));
+    ui.settle();
+    answer
+}
+
+#[test]
+fn passwords_are_asked_for_and_remembered_only_if_wanted() {
+    let mut ui = Ui::new();
+    let prompt = "ana@lab's password: ";
+    let first = ssh_asks(&mut ui, "one", prompt);
+    assert!(ui.sees("Your Password on the Server") && ui.sees(prompt));
+    ui.typing("wrong");
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert_eq!(first.try_recv().unwrap().as_deref(), Some("wrong"));
+    // The same `ssh` asks again, so it was not right.
+    let second = ssh_asks(&mut ui, "one", prompt);
+    assert!(ui.sees("That was not right. Try again."));
+    ui.typing("secret");
+    assert!(!ui.nodes.iter().any(|(l, _)| l.contains("secret")), "nobody can read it over a shoulder");
+    ui.click("Continue");
+    assert_eq!(second.try_recv().unwrap().as_deref(), Some("secret"));
+    // The next connection does not have to ask.
+    assert_eq!(ssh_asks(&mut ui, "two", prompt).try_recv().unwrap().as_deref(), Some("secret"));
+    assert!(ui.app.servers.questions.is_empty());
+    let known = serde_json::to_string(&ui.app.settings).unwrap();
+    assert!(!known.contains("secret") && !known.contains("wrong"));
+    ui.app.forget_passwords();
+    let third = ssh_asks(&mut ui, "three", prompt);
+    ui.click("Remember it until the folder is closed");
+    ui.typing("secret");
+    ui.click("Continue");
+    assert!(third.try_recv().unwrap().is_some());
+    let fourth = ssh_asks(&mut ui, "four", prompt);
+    assert!(fourth.try_recv().is_err(), "it was not remembered");
+    // No answer at all is final for this connection.
+    ui.press(Modifiers::NONE, Key::Escape);
+    assert_eq!(fourth.try_recv().unwrap(), None);
+    assert_eq!(ssh_asks(&mut ui, "four", prompt).try_recv().unwrap(), None);
+    // A code from a phone works once.
+    let code = ssh_asks(&mut ui, "five", "Verification code: ");
+    assert!(ui.sees("The Server Asks") && !ui.sees("Remember it until the folder is closed"));
+    ui.typing("123456");
+    ui.click("Continue");
+    assert_eq!(code.try_recv().unwrap().as_deref(), Some("123456"));
+    assert!(ssh_asks(&mut ui, "six", "Verification code: ").try_recv().is_err());
+}
+
+#[test]
+fn unknown_servers_need_a_yes() {
+    let mut ui = Ui::new();
+    let text = "The authenticity of host 'lab (10.0.0.7)' can't be established.\nED25519 key fingerprint is SHA256:abc.\nAre you sure you want to continue connecting (yes/no/[fingerprint])? ";
+    let answer = ssh_asks(&mut ui, "one", text);
+    assert!(ui.sees("Do You Trust This Server?"));
+    assert!(ui.sees("The authenticity of host 'lab (10.0.0.7)' can't be established.\nED25519 key fingerprint is SHA256:abc."));
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert!(answer.try_recv().is_err(), "a key press is not enough");
+    ui.click("Trust and Connect");
+    assert_eq!(answer.try_recv().unwrap().as_deref(), Some("yes"));
+}
+
+#[test]
+fn pages_from_a_server_survive_a_crash_without_one() {
+    let Some(mut ui) = Ui::on_a_server() else { return };
+    let home = ui.dir.0.join("home");
+    ui.app.keep_safe(&ui.ctx.clone(), &home);
+    ui.click("plot.R");
+    ui.go(0);
+    ui.typing("# mine ");
+    ui.app.tend(&ui.ctx.clone());
+    std::thread::sleep(Duration::from_millis(1100));
+    ui.app.tend(&ui.ctx.clone());
+    let trial = ui.dir.0.join("trial/plot.R");
+    // The window is gone without closing. The next one has the page, but no place for it.
+    ui.app = App::new(Settings::default());
+    ui.app.keep_safe(&ui.ctx.clone(), &home);
+    ui.settle();
+    assert_eq!(ui.text(), "# mine x <- 1\nx\n");
+    assert!(ui.message().ends_with("plot.R from lab"), "{}", ui.message());
+    assert!(ui.app.active_doc().unwrap().path.is_none() && ui.app.active_doc().unwrap().dirty);
+    assert_eq!(fs::read_to_string(trial).unwrap(), "x <- 1\nx\n");
+}
+
+// ---- Going through code step by step
+
+const STEPS: &str = "def outer(x):\n    y = x + 1\n    return y\n\nouter(1)\n";
+
+impl Ui {
+    fn points(&self) -> Vec<(usize, &str)> {
+        self.app.debugging.files.iter().flat_map(|f| f.points.iter().map(|p| (p.line, p.condition.as_str()))).collect()
+    }
+
+    /// The middle of the margin beside a line, which has no text of its own.
+    fn margin(&mut self, line: usize) -> egui::Pos2 {
+        let at = crate::editing::char_of_line(&self.text(), line);
+        let spot = self.spot(at);
+        pos2(self.ctx.read_response(editor::id(self.app.active_doc().unwrap())).unwrap().rect.left() - 40.0, spot.y)
+    }
+
+    fn right_click(&mut self, pos: egui::Pos2) {
+        let button = |pressed| Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+        self.frame(vec![Event::PointerMoved(pos)]);
+        self.frame(vec![button(true)]);
+        self.frame(vec![button(false)]);
+        self.settle();
+    }
+
+    /// The line that is marked as the one where code waits.
+    fn waits_at(&mut self) -> Option<usize> {
+        self.app.active_doc()?;
+        let doc = self.app.docs.iter().find(|d| Some(d.id) == self.app.active)?;
+        self.app.paused_line(doc).map(|p| p.0 + 1)
+    }
+}
+
+#[test]
+fn breakpoints_are_set_in_the_margin_and_stay_with_their_lines() {
+    let mut ui = Ui::new();
+    ui.make("steps.py", STEPS);
+    ui.open("steps.py");
+    let at = ui.margin(1);
+    ui.click_at(at);
+    assert_eq!(ui.points(), [(1, "")]);
+    assert!(ui.sees("Breakpoint at Line 2"));
+    ui.typing("# ");
+    assert!(ui.text().starts_with("# def"), "the keyboard stays on the page");
+    ui.press(Modifiers::NONE, Key::Home);
+    ui.press(Modifiers::NONE, Key::Enter);
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert_eq!(ui.points(), [(3, "")], "it moves down with its line");
+    let third = crate::editing::char_of_line(&ui.text(), 4);
+    ui.go(third);
+    ui.press(Modifiers::NONE, Key::F9);
+    assert_eq!(ui.points(), [(3, ""), (4, "")]);
+    ui.press(Modifiers::NONE, Key::F9);
+    ui.click("Breakpoint at Line 4");
+    assert!(ui.points().is_empty(), "a second time removes it");
+    // Text files have none.
+    ui.open("notes.txt");
+    ui.press(Modifiers::NONE, Key::F9);
+    assert_eq!((ui.points().len(), ui.message()), (0, "Breakpoints work in R and Python files"));
+}
+
+#[test]
+fn a_breakpoint_can_have_a_condition() {
+    let mut ui = Ui::new();
+    ui.make("steps.py", STEPS);
+    ui.open("steps.py");
+    let at = ui.margin(1);
+    ui.click_at(at);
+    ui.right_click(at);
+    ui.click("When to Pause…");
+    ui.typing("x > 1");
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert_eq!(ui.points(), [(1, "x > 1")]);
+    assert!(ui.app.dialog.is_none());
+    ui.press(Modifiers::SHIFT, Key::F9);
+    ui.typing("!");
+    ui.press(Modifiers::NONE, Key::Escape);
+    assert_eq!(ui.points(), [(0, ""), (1, "x > 1")], "a new one without a condition, as the question was not answered");
+    ui.right_click(at);
+    ui.click("Remove Breakpoint");
+    ui.app.run(&ui.ctx.clone(), Command::ClearBreakpoints);
+    assert!(ui.points().is_empty());
+}
+
+#[test]
+fn breakpoints_come_back_with_their_project() {
+    let mut ui = Ui::new();
+    let keep = ui.dir.0.join("keep");
+    ui.app.keep_safe(&ui.ctx.clone(), &keep);
+    ui.make("steps.py", STEPS);
+    ui.open("steps.py");
+    let at = ui.margin(1);
+    ui.click_at(at);
+    ui.app.clear_desk();
+    let root = ui.dir.0.to_string_lossy().into_owned();
+    let steps = ui.dir.0.join("steps.py").to_string_lossy().into_owned();
+    ui.write("steps.py", &format!("{STEPS}# one more line\n"));
+    let mut again = Ui::empty();
+    again.app.settings.reopen = false;
+    again.app.keep_safe(&again.ctx.clone(), &keep);
+    again.app.open_folder(&again.ctx.clone(), root);
+    again.settle();
+    assert!(again.app.docs.is_empty());
+    let open = |ui: &mut Ui| {
+        ui.app.open_at(&ui.ctx.clone(), steps.clone(), None);
+        ui.settle();
+    };
+    open(&mut again);
+    assert!(again.sees("Breakpoint at Line 2"));
+    // A file that has become shorter loses those beyond its end.
+    again.app.debugging.files[0].points.push(crate::debug::Breakpoint { line: 99, condition: String::new() });
+    again.ctrl(Key::W);
+    open(&mut again);
+    assert_eq!(again.points(), [(1, "")]);
+}
+
+#[test]
+fn code_can_be_gone_through_step_by_step() {
+    let mut ui = Ui::new();
+    ui.echo(Language::Python, "steps.py", STEPS);
+    let at = ui.margin(1);
+    ui.click_at(at);
+    ui.press(Modifiers::NONE, Key::F5);
+    ui.finish();
+    assert!(ui.app.sessions[0].busy() && !ui.app.code_is_running(), "it waits");
+    assert_eq!(ui.waits_at(), Some(2));
+    assert_eq!(ui.cursor(), crate::editing::char_of_line(STEPS, 1)..crate::editing::char_of_line(STEPS, 1));
+    assert!(ui.sees("Variable inside"));
+    ui.press(Modifiers::NONE, Key::F10);
+    ui.finish();
+    assert_eq!(ui.waits_at(), Some(3));
+    // The function that called this one has other variables.
+    ui.click("Look at line 5 of steps.py");
+    ui.finish();
+    ui.wait_for(|ui| ui.sees("Variable outside"));
+    assert_eq!(ui.waits_at(), Some(5));
+    // Code at the prompt runs in the middle of it.
+    ui.app.results.focus = true;
+    ui.settle();
+    ui.typing("y");
+    ui.press(Modifiers::NONE, Key::Enter);
+    ui.finish();
+    assert_eq!(ui.printed(), ["before\n", "part <y>"]);
+    assert!(ui.app.sessions[0].paused.is_some());
+    ui.click("Step Into");
+    ui.finish();
+    ui.click("Continue");
+    ui.finish();
+    assert_eq!(ui.printed(), ["before\n", "part <y>", "after\n"], "the rest comes after what was asked in the meantime");
+    assert!(ui.sees("Run File") && !ui.sees("Continue") && ui.waits_at().is_none());
+    assert_eq!(ui.app.sessions[0].runs.len(), 3);
+}
+
+#[test]
+fn a_paused_program_can_be_stopped_in_both_languages() {
+    for (language, name) in [(Language::Python, "steps.py"), (Language::R, "steps.R")] {
+        let mut ui = Ui::new();
+        ui.echo(language, name, STEPS);
+        ui.press(Modifiers::NONE, Key::F11);
+        ui.finish();
+        assert_eq!(ui.waits_at(), Some(2));
+        ui.app.sessions[0].runs[0].output.clear();
+        ui.ctrl(Key::Period);
+        ui.finish();
+        assert!(!ui.app.sessions[0].busy() && ui.app.sessions[0].is_open(), "the session and its variables stay");
+        assert_eq!(ui.printed(), ["Stopped"]);
+        ui.ctrl(Key::Enter);
+        ui.finish();
+        assert_eq!(ui.printed().len(), 2, "and it goes on being useful");
+    }
+}
+
+#[test]
+fn an_error_pauses_where_it_happened() {
+    let mut ui = Ui::new();
+    ui.echo(Language::Python, "steps.py", "def fail(x):\n    return x / 0\n\n\nfail(1)\n");
+    ui.press(Modifiers::NONE, Key::F5);
+    ui.finish();
+    assert_eq!(ui.waits_at(), Some(2));
+    assert!(ui.sees("Continue") && !ui.sees("Step Over"), "there is nothing to go through after an error");
+    assert_eq!(ui.printed(), ["before\n", "it broke"]);
+    ui.press(Modifiers::NONE, Key::F5);
+    ui.finish();
+    assert!(!ui.app.sessions[0].busy());
+}
+
+#[test]
+fn only_code_files_can_be_debugged() {
+    let mut ui = Ui::new();
+    ui.echo(Language::Python, "report.qmd", "# Title\n\n```{python}\n1\n```\n");
+    ui.go(20);
+    ui.press(Modifiers::NONE, Key::F5);
+    assert!(ui.message().starts_with("Reports can't be debugged"), "{}", ui.message());
+    ui.open("notes.txt");
+    ui.press(Modifiers::NONE, Key::F5);
+    assert_eq!(ui.message(), "Only R and Python files can run");
+    // Without a program to choose from yet, the first line still counts once there is one.
+    assert!(ui.app.sessions[0].runs.is_empty());
+}
+
+#[test]
+fn a_breakpoint_in_another_file_opens_it() {
+    let mut ui = Ui::new();
+    ui.make("other.py", "a = 1\nb = 2\nc = 3\n");
+    let other = ui.dir.0.join("other.py").to_string_lossy().into_owned();
+    ui.echo(Language::Python, "steps.py", STEPS);
+    ui.press(Modifiers::NONE, Key::F5);
+    ui.finish();
+    ui.app.sessions[0].paused.as_mut().unwrap().frames[0].path = other.clone();
+    ui.app.sessions[0].pauses += 1;
+    ui.settle();
+    assert_eq!(ui.titles(), ["steps.py", "other.py"]);
+    assert_eq!((ui.app.active_doc().unwrap().path.clone(), ui.waits_at()), (Some(other), Some(2)));
+    ui.click("Look at line 5 of steps.py");
+    assert_eq!(ui.waits_at(), Some(5));
+}
+
+// ---- Checks before the review
+
+/// What the pretend programs were asked, as the first line and the name of the language.
+type Asked = std::sync::Arc<std::sync::Mutex<Vec<(Language, String)>>>;
+
+impl Ui {
+    /// A project with tests, and programs that only pretend. In code, “mistake” cannot be read. Each line of the test
+    /// file is a test, and it fails if the code has the same line.
+    fn with_checks() -> (Self, Asked) {
+        let mut ui = Self::new();
+        let program = if cfg!(windows) { "Tools/python.exe" } else { "Tools/python3" };
+        ui.make(program, "not a program");
+        ui.make("count.py", "one\n");
+        ui.make("tests/test_count.py", "two\nthree\n");
+        ui.make("visits.csv", "name\n");
+        let root = ui.dir.0.to_string_lossy().into_owned();
+        ui.app.settings.use_program(Language::Python, &root, &ui.at(program));
+        ui.app.checks.folder = Some(ui.dir.0.join("Copies"));
+        let asked = Asked::default();
+        let jobs = asked.clone();
+        ui.app.checks.runner = Some(std::sync::Arc::new(move |job, brake, hear| {
+            jobs.lock().unwrap().push((job.language, job.lines[0].clone()));
+            let Some(copy) = &job.copy else {
+                for line in job.lines.iter().filter(|l| l.contains("mistake")) {
+                    hear(&format!("wrong\t{}\t1\tthis makes no sense", line.split('\t').next().unwrap()));
+                }
+                return Ok(());
+            };
+            hear("tool\tpretend 1.0");
+            let code = std::fs::read_to_string(copy.join("count.py")).unwrap();
+            for (i, line) in std::fs::read_to_string(copy.join("tests/test_count.py")).unwrap().lines().enumerate() {
+                let failed = code.contains(line) || line == "data" && !copy.join("visits.csv").exists();
+                hear(&format!("test\t{}\ttest {line}\ttests/test_count.py\t{}\texpected something else", if failed { "failed" } else { "passed" }, i + 1));
+            }
+            while code.contains("forever") && !brake.is_pulled() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Ok(())
+        }));
+        (ui, asked)
+    }
+
+    fn sees_part(&self, part: &str) -> bool {
+        self.nodes.iter().any(|(l, _)| l.contains(part))
+    }
+
+    /// Something that an agent outside proposes for the file with code, and the page that shows it.
+    fn count_becomes(&mut self, text: &str) {
+        let root = self.dir.0.to_string_lossy().into_owned();
+        self.letter(&root, What::File { name: "count.py".into(), text: text.into() });
+        self.app.run(&self.ctx.clone(), Command::ReviewChanges);
+        self.settle();
+    }
+
+    fn noted(&self) -> Option<String> {
+        self.app.outside.mailbox.as_ref().unwrap().all().pop().unwrap().checks
+    }
+}
+
+#[test]
+fn tests_run_on_a_copy_and_only_after_a_click() {
+    let (mut ui, asked) = Ui::with_checks();
+    ui.count_becomes("one and a half\n");
+    ui.wait_for(|ui| ui.sees("Not tested yet."));
+    assert_eq!(*asked.lock().unwrap(), [(Language::Python, "syntax".to_owned())], "reading is all that happens by itself");
+    assert_eq!(ui.noted(), None);
+    ui.click("Run Tests");
+    ui.wait_for(|ui| ui.sees("All 2 tests pass with this change."));
+    assert_eq!(ui.disk("count.py"), "one\n", "nothing is saved before the user says so");
+    assert_eq!(ui.noted().as_deref(), Some("All 2 tests pass with this change."));
+    ui.click("Accept count.py");
+    assert_eq!(ui.disk("count.py"), "one and a half\n");
+    assert!(ui.sees("All 2 tests pass with this change."), "that still holds");
+}
+
+#[test]
+fn failures_are_shown_and_go_back_to_the_agent() {
+    let (mut ui, _) = Ui::with_checks();
+    ui.write("count.py", "one\nthree\n");
+    ui.count_becomes("one\ntwo\nthree\n");
+    ui.wait_for(|ui| ui.sees("Run Tests"));
+    ui.click("Run Tests");
+    ui.wait_for(|ui| ui.sees("1 of 2 tests fails because of this change, and 1 failed before."));
+    assert!(ui.sees("test two") && ui.sees("test three"));
+    let note = ui.noted().unwrap();
+    assert!(note.contains("Fails: test two (tests/test_count.py:1)") && !note.contains("test three") && !note.contains("expected something"), "{note}");
+    ui.click("Copy for Claude Code");
+    assert!(ui.copied.contains("test two (tests/test_count.py:1)\n  expected something else") && !ui.copied.contains("test three"), "{}", ui.copied);
+    // A new proposal is not tested yet.
+    ui.count_becomes("one\n2\nthree\n");
+    ui.wait_for(|ui| ui.sees("Not tested yet."));
+    assert!(!ui.sees("test two"));
+    ui.click("Run Tests");
+    ui.wait_for(|ui| ui.sees("Nothing new fails. 1 of 2 tests failed before, too."));
+    assert!(!ui.sees("Copy for Claude Code"), "that is not the agent's fault");
+    ui.click("test_count.py, line 2");
+    assert_eq!(ui.app.active_doc().unwrap().title(), "test_count.py");
+}
+
+#[test]
+fn an_agent_in_the_window_is_asked_to_correct_its_work() {
+    let (mut ui, _) = Ui::with_checks();
+    ui.ask("Count better");
+    ui.propose("count.py", "two\n");
+    ui.app.hear(&ui.ctx.clone(), 1, Message::Done);
+    ui.ctrl(Key::R);
+    ui.wait_for(|ui| ui.sees("Run Tests"));
+    ui.click("Run Tests");
+    ui.wait_for(|ui| ui.sees("1 of 2 tests fails with this change."));
+    ui.click("Ask Claude Code to Correct It");
+    assert!(ui.app.agents.draft.starts_with("These tests fail with your change:\n\ntest two (tests/test_count.py:1)\n  expected something else"), "{}", ui.app.agents.draft);
+    assert_eq!(ui.app.agents.outbox.len(), 1, "the user reads it first");
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert_eq!(ui.app.agents.outbox.len(), 2);
+}
+
+#[test]
+fn tests_can_run_by_themselves_in_a_project() {
+    let (mut ui, asked) = Ui::with_checks();
+    ui.count_becomes("1\n");
+    ui.wait_for(|ui| ui.sees("Run Tests"));
+    ui.click("Run Tests");
+    ui.wait_for(|ui| ui.sees("Always Run"));
+    ui.click("Always Run");
+    assert_eq!(ui.app.settings.tested.len(), 1);
+    ui.count_becomes("2\ntwo\n");
+    ui.wait_for(|ui| ui.sees("1 of 2 tests fails with this change."));
+    ui.click("Ask First");
+    asked.lock().unwrap().clear();
+    ui.count_becomes("3\n");
+    ui.wait_for(|ui| ui.sees("Not tested yet."));
+    ui.wait_for(|_| !asked.lock().unwrap().is_empty());
+    assert_eq!(asked.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn code_that_cannot_be_read_is_said_at_once() {
+    let (mut ui, _) = Ui::with_checks();
+    ui.count_becomes("a mistake\n");
+    ui.wait_for(|ui| ui.sees("count.py has a mistake in it."));
+    assert_eq!(ui.noted().as_deref(), Some("count.py cannot be read: line 1, this makes no sense"));
+    ui.count_becomes("fine\n");
+    ui.wait_for(|ui| !ui.sees("count.py has a mistake in it.") && ui.sees("Not tested yet."));
+    ui.wait_for(|ui| ui.noted().is_none());
+}
+
+#[test]
+fn data_only_goes_into_the_copy_if_the_user_says_so() {
+    let (mut ui, _) = Ui::with_checks();
+    ui.write("tests/test_count.py", "data\n");
+    ui.count_becomes("1\n");
+    ui.wait_for(|ui| ui.sees("Run Tests"));
+    ui.click("Run Tests");
+    ui.wait_for(|ui| ui.sees_part("The copy does not have"));
+    assert!(ui.app.agents.tasks[0].checks.tests.as_ref().unwrap().left_out.contains(&"visits.csv".to_owned()));
+    ui.click("Copy These Too");
+    ui.wait_for(|ui| ui.sees("The only test passes with this change."));
+    assert_eq!(ui.app.settings.copied.len(), 1);
+    assert_eq!(std::fs::read_dir(ui.dir.0.join("Copies")).unwrap().count(), 0, "it does not stay there");
+}
+
+#[test]
+fn running_tests_can_be_stopped() {
+    let (mut ui, _) = Ui::with_checks();
+    ui.count_becomes("forever\n");
+    ui.wait_for(|ui| ui.sees("Run Tests"));
+    ui.click("Run Tests");
+    ui.wait_for(|ui| ui.sees("2 tests passed so far"));
+    ui.click("Stop");
+    assert!(ui.sees("You stopped the tests.") && ui.sees("Run Again"));
+    ui.wait_for(|ui| std::fs::read_dir(ui.dir.0.join("Copies")).unwrap().count() == 0);
+}
+
+#[test]
+fn a_changed_test_is_pointed_out() {
+    let (mut ui, _) = Ui::with_checks();
+    let root = ui.dir.0.to_string_lossy().into_owned();
+    ui.letter(&root, What::File { name: "tests/test_count.py".into(), text: "four\n".into() });
+    ui.count_becomes("two\n");
+    ui.wait_for(|ui| ui.sees("Run Tests"));
+    ui.click("Run Tests");
+    ui.wait_for(|ui| ui.sees("The only test passes with this change."));
+    assert!(ui.sees("Claude Code changed test_count.py as well, so look at it yourself."));
+}
+
+#[test]
+fn the_user_chooses_the_program_for_the_tests() {
+    let (mut ui, asked) = Ui::with_checks();
+    let program = ui.app.settings.programs.pop().unwrap();
+    ui.count_becomes("1\n");
+    ui.wait_for(|ui| ui.sees("Run Tests"));
+    assert!(asked.lock().unwrap().is_empty(), "nothing starts that the user has not agreed to");
+    let path = serde_json::to_value(&program).unwrap()["path"].as_str().unwrap().to_owned();
+    let answer = |ui: &mut Ui| {
+        ui.wait_for(|ui| matches!(ui.app.dialog, Some(Dialog::Start(_))));
+        let Some(Dialog::Start(starting)) = &mut ui.app.dialog else { panic!() };
+        (starting.programs, starting.chosen) = (vec![path.clone()], 0);
+        ui.settle();
+    };
+    ui.click("Run Tests");
+    answer(&mut ui);
+    assert!(ui.sees("Which Python should run the tests?"));
+    ui.click("Cancel");
+    // The same question for another reason runs no tests, although the user wanted some before.
+    ui.app.find_programs(&ui.ctx.clone(), Language::Python, Vec::new());
+    answer(&mut ui);
+    assert!(ui.sees("Which Python should run your code?"));
+    ui.click("Use This One");
+    ui.wait_for(|ui| ui.app.dialog.is_none());
+    assert!(ui.sees("Run Tests") && asked.lock().unwrap().iter().all(|(_, line)| !line.starts_with("tests")), "{:?}", asked.lock());
+
+    ui.app.settings.programs.clear();
+    ui.click("Run Tests");
+    answer(&mut ui);
+    ui.click("Use This One");
+    ui.wait_for(|ui| ui.sees("All 2 tests pass with this change."));
+}
+
+#[test]
+fn a_project_without_tests_is_left_in_peace() {
+    let (mut ui, asked) = Ui::with_checks();
+    std::fs::remove_file(ui.dir.0.join("tests/test_count.py")).unwrap();
+    ui.count_becomes("1\n");
+    ui.wait_for(|ui| ui.app.agents.tasks[0].checks.has_tests == Some(false));
+    assert!(!ui.sees("Not tested yet.") && !ui.sees("Run Tests") && asked.lock().unwrap().len() == 1);
+}

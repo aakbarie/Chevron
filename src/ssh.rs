@@ -1,0 +1,411 @@
+//! One long-lived SSH connection that performs file operations on a remote machine.
+//!
+//! Uses the system's own `ssh`, so ~/.ssh/config, keys, agents and known hosts all apply.
+//! Nothing is installed on the server: a small shell loop reads requests and answers them.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::machine::hidden;
+use crate::terminal::Start;
+
+/// Runs on the server. It must stay on one line and must not contain single quotes.
+///
+/// Each request is four lines (operation, path, two arguments), sometimes followed by raw bytes.
+/// Each answer is the output, then a line with our marker and the exit status.
+const SCRIPT: &str = concat!(
+    r#"N=$1; LC_ALL=C; export LC_ALL; cd; "#,
+    r#"st() { stat -c "%.Y.%s" -- "$1" 2>/dev/null || stat -c "%Y.%s" -- "$1" 2>/dev/null || stat -f "%Fm.%z" -- "$1"; }; "#,
+    // Copy exactly $1 bytes of input to file $2.
+    r#"take() { if [ "$1" -gt 0 ]; then head -c "$1" > "$2"; else : > "$2"; fi; }; "#,
+    r#"printf "%s ready %s\n" "$N" "$HOME"; "#,
+    r#"while IFS= read -r op && IFS= read -r p && IFS= read -r a && IFS= read -r b; do ( case $op in "#,
+    r#"dir) cd -- "$p" && pwd;; "#,
+    r#"list) cd -- "$p" || exit 1; for f in * .*; do case $f in .|..) continue;; esac; "#,
+    r#"if [ -d "$f" ]; then printf "d%s\n" "$f"; elif [ -e "$f" ] || [ -L "$f" ]; then printf "f%s\n" "$f"; fi; done;; "#,
+    r#"walk) cd -- "$p" && find . \( -name .git -o -name node_modules -o -name target -o -name .venv -o -name __pycache__ \) -prune -o -type f -print 2>/dev/null | head -n "$a";; "#,
+    r#"read) [ -f "$p" ] || { echo "it is not a regular file"; exit 1; }; [ -r "$p" ] || { echo "permission denied"; exit 1; }; "#,
+    r#"[ "$(wc -c < "$p")" -le "$a" ] || { echo "it is larger than 5 MB"; exit 1; }; st "$p" && base64 < "$p";; "#,
+    r#"write) t=$(mktemp) || { take "$a" /dev/null; exit 1; }; take "$a" "$t"; r=0; "#,
+    r#"if [ "$(wc -c < "$t")" -ne "$a" ]; then echo "the upload was cut short"; r=1; "#,
+    r#"elif [ "$b" = new ] && [ -e "$p" ]; then r=4; "#,
+    r#"elif [ -n "$b" ] && [ "$b" != new ] && [ -e "$p" ] && [ "$(st "$p")" != "$b" ]; then r=3; "#,
+    r#"else cat "$t" > "$p" && st "$p" || r=1; fi; rm -f "$t"; exit $r;; "#,
+    r#"stat) st "$p";; "#,
+    r#"mkdir) mkdir -- "$p";; "#,
+    r#"run) i=$(mktemp) && e=$(mktemp) || { take "$b" /dev/null; exit 1; }; take "$b" "$i"; "#,
+    r#"cd -- "$p" && eval "$a" < "$i" 2> "$e"; r=$?; [ $r -eq 0 ] || cat "$e"; rm -f "$i" "$e"; exit $r;; "#,
+    r#"*) echo "unknown request"; exit 1;; esac ) 2>&1; printf "\n%s %s\n" "$N" "$?"; done"#,
+);
+
+/// How `ssh` can ask the user for a password, or whether to trust a server. See `server`.
+#[derive(Clone)]
+pub struct Askpass {
+    pub port: u16,
+    pub token: String,
+}
+
+/// Builds the process that runs a command on the server. Replaced in tests.
+type Launcher = Box<dyn Fn(&str) -> Command + Send + Sync>;
+
+/// How long somebody may look for a password.
+const PATIENCE: Duration = Duration::from_secs(300);
+
+pub struct Remote {
+    pub target: String,
+    home: OnceLock<String>,
+    launch: Launcher,
+    /// Nobody waits for the first connection any more.
+    stop: Arc<AtomicBool>,
+    /// The second connection is for slow work, so it cannot hold up opening a file.
+    connections: [Mutex<Option<Connection>>; 2],
+}
+
+pub struct Reply {
+    pub status: i32,
+    pub body: Vec<u8>,
+}
+
+pub struct Request<'a> {
+    pub op: &'a str,
+    pub path: &'a str,
+    pub a: &'a str,
+    pub b: &'a str,
+    pub bytes: &'a [u8],
+    pub timeout: Duration,
+    pub slow: bool,
+}
+
+impl Default for Request<'_> {
+    fn default() -> Self {
+        Self { op: "", path: "", a: "", b: "", bytes: &[], timeout: Duration::from_secs(30), slow: false }
+    }
+}
+
+impl Remote {
+    pub fn new(target: &str, askpass: Option<Askpass>) -> Result<Self, String> {
+        let target = target.trim().to_owned();
+        // A leading dash would be read as an ssh option, which can run local commands.
+        let bad = |c: char| c.is_whitespace() || c.is_control();
+        if target.is_empty() || target.starts_with('-') || target.contains(bad) {
+            return Err("Enter a host such as user@server or a name from your SSH config.".into());
+        }
+        let program = program().ok_or("This computer has no ssh program. On Windows it is an optional feature called OpenSSH Client.")?;
+        let destination = target.clone();
+        Ok(Self::with_launcher(
+            &target,
+            Box::new(move |remote_command| {
+                let mut c = Command::new(&program);
+                hidden(&mut c).arg("-T");
+                for option in [
+                    "ConnectTimeout=15",
+                    "ServerAliveInterval=15",
+                    "ServerAliveCountMax=3",
+                    "ClearAllForwardings=yes",
+                    "LogLevel=ERROR",
+                ] {
+                    c.args(["-o", option]);
+                }
+                match (&askpass, std::env::current_exe()) {
+                    (Some(ask), Ok(exe)) => {
+                        c.env("SSH_ASKPASS", exe)
+                            .env("SSH_ASKPASS_REQUIRE", "force")
+                            .env("DISPLAY", "chevron")
+                            .env(crate::server::ASKPASS, format!("{} {} {}", ask.port, ask.token, random_hex()));
+                    }
+                    _ => {
+                        c.args(["-o", "BatchMode=yes"]);
+                    }
+                }
+                c.args(["--", &destination, remote_command]);
+                c
+            }),
+        ))
+    }
+
+    fn with_launcher(target: &str, launch: Launcher) -> Self {
+        Self {
+            target: target.to_owned(),
+            home: OnceLock::new(),
+            launch,
+            stop: Arc::default(),
+            connections: [Mutex::new(None), Mutex::new(None)],
+        }
+    }
+
+    /// Give up as soon as this is set, for as long as there is no connection yet.
+    pub fn until(mut self, stop: Arc<AtomicBool>) -> Self {
+        self.stop = stop;
+        self
+    }
+
+    /// A process that runs a command on the server. What goes in and out here goes in and out there.
+    pub fn start(&self, command: &str) -> Command {
+        (self.launch)(command)
+    }
+
+    /// The shell of the account, in a terminal. It asks for a password there, if it needs one.
+    pub fn terminal(&self, folder: &str) -> Result<Start, String> {
+        let program = program().ok_or("This computer has no ssh program")?;
+        let command = format!("cd {} && exec \"${{SHELL:-sh}}\" -l", quote(folder));
+        let args = ["-tt", "-o", "ServerAliveInterval=15", "-o", "ClearAllForwardings=yes", "--", &self.target, &command];
+        Ok(Start { name: self.target.clone(), program, args: args.into_iter().map(str::to_owned).collect(), folder: None })
+    }
+
+    pub fn expand(&self, path: &str) -> String {
+        match (path.trim(), self.home.get()) {
+            ("" | "~", Some(home)) => home.clone(),
+            (p, Some(home)) if p.starts_with("~/") => format!("{home}{}", &p[1..]),
+            (p, _) => p.to_owned(),
+        }
+    }
+
+    pub fn connect(&self) -> Result<(), String> {
+        let mut slot = self.connections[0].lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(self.open()?);
+        }
+        Ok(())
+    }
+
+    fn open(&self) -> Result<Connection, String> {
+        let (connection, home) = Connection::open(&self.launch, &self.stop)?;
+        let _ = self.home.set(home);
+        Ok(connection)
+    }
+
+    pub fn request(&self, r: Request<'_>) -> Result<Reply, String> {
+        if [r.path, r.a, r.b].iter().any(|s| s.contains(['\n', '\0'])) {
+            return Err("names containing line breaks are not supported".into());
+        }
+        let mut slot = self.connections[usize::from(r.slow)].lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = slot.is_none();
+        if fresh {
+            *slot = Some(self.open()?);
+        }
+        let path = self.expand(r.path);
+        let mut result = slot.as_mut().expect("connected above").send(&r, &path);
+        // An idle connection may have dropped. Repeat only what is safe to do twice.
+        if result.is_err() && !fresh && matches!(r.op, "dir" | "list" | "walk" | "read" | "stat") {
+            *slot = None;
+            *slot = Some(self.open()?);
+            result = slot.as_mut().expect("connected above").send(&r, &path);
+        }
+        if result.is_err() {
+            *slot = None;
+        }
+        result
+    }
+}
+
+struct Connection {
+    child: Child,
+    stdin: ChildStdin,
+    lines: Receiver<Vec<u8>>,
+    errors: Arc<Mutex<String>>,
+    marker: String,
+}
+
+impl Connection {
+    fn open(launch: &Launcher, stop: &AtomicBool) -> Result<(Self, String), String> {
+        let marker = format!("chevron-{}", random_hex());
+        let mut child = launch(&format!("exec sh -c '{SCRIPT}' chevron {marker}"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Could not start ssh: {e}"))?;
+        let stdin = child.stdin.take().expect("stdin is piped");
+        let mut stdout = BufReader::new(child.stdout.take().expect("stdout is piped"));
+        let mut stderr = child.stderr.take().expect("stderr is piped");
+
+        let (tx, lines) = channel();
+        thread::spawn(move || {
+            let mut line = Vec::new();
+            while matches!(stdout.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+                if tx.send(std::mem::take(&mut line)).is_err() {
+                    break;
+                }
+            }
+        });
+        let errors = Arc::new(Mutex::new(String::new()));
+        let sink = errors.clone();
+        let watcher = thread::spawn(move || {
+            let mut chunk = [0; 1024];
+            while let Ok(n @ 1..) = stderr.read(&mut chunk) {
+                let mut text = sink.lock().unwrap_or_else(|e| e.into_inner());
+                if text.len() < 4096 {
+                    text.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                }
+            }
+        });
+
+        let connection = Self { child, stdin, lines, errors, marker };
+        let ready = format!("{} ready ", connection.marker);
+        // Skips any login banner.
+        let since = Instant::now();
+        loop {
+            match connection.lines.recv_timeout(Duration::from_millis(100)) {
+                Ok(line) => {
+                    let line = String::from_utf8_lossy(&line);
+                    if let Some(home) = line.trim_end().strip_prefix(&ready) {
+                        let home = home.to_owned();
+                        return Ok((connection, home));
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) if stop.load(Ordering::Relaxed) => return Err("Stopped".into()),
+                Err(RecvTimeoutError::Timeout) if since.elapsed() < PATIENCE => {}
+                Err(RecvTimeoutError::Timeout) => return Err("The server did not respond.".into()),
+                Err(RecvTimeoutError::Disconnected) => {
+                    let _ = watcher.join();
+                    return Err(connection.failure());
+                }
+            }
+        }
+    }
+
+    fn failure(&self) -> String {
+        let text = self.errors.lock().unwrap_or_else(|e| e.into_inner());
+        match text.trim() {
+            "" => "The connection was closed.".into(),
+            t => t.to_owned(),
+        }
+    }
+
+    fn send(&mut self, r: &Request<'_>, path: &str) -> Result<Reply, String> {
+        let mut message = format!("{}\n{path}\n{}\n{}\n", r.op, r.a, r.b).into_bytes();
+        message.extend_from_slice(r.bytes);
+        if self.stdin.write_all(&message).and_then(|()| self.stdin.flush()).is_err() {
+            return Err(self.failure());
+        }
+        let mut body = Vec::new();
+        loop {
+            match self.lines.recv_timeout(r.timeout) {
+                Ok(line) => {
+                    let end = std::str::from_utf8(&line)
+                        .ok()
+                        .and_then(|l| l.trim_end().strip_prefix(&self.marker))
+                        .and_then(|s| s.trim().parse().ok());
+                    if let Some(status) = end {
+                        // The script always adds one line break before the marker.
+                        body.pop();
+                        return Ok(Reply { status, body });
+                    }
+                    body.extend(line);
+                }
+                Err(RecvTimeoutError::Timeout) => return Err("The server took too long to respond.".into()),
+                Err(RecvTimeoutError::Disconnected) => return Err(self.failure()),
+            }
+        }
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The `ssh` that comes with the system, or else the first one on the search path.
+pub fn program() -> Option<String> {
+    let usual = if cfg!(windows) {
+        std::env::var("SystemRoot").map(|r| format!(r"{r}\System32\OpenSSH\ssh.exe")).unwrap_or_default()
+    } else {
+        "/usr/bin/ssh".into()
+    };
+    let name = if cfg!(windows) { "ssh.exe" } else { "ssh" };
+    let others = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default();
+    let all = std::iter::once(usual.into()).chain(others.into_iter().filter(|p| p.is_absolute()).map(|p| p.join(name)));
+    all.into_iter().find(|p: &std::path::PathBuf| p.is_file()).map(|p| p.to_string_lossy().into_owned())
+}
+
+pub fn random_hex() -> String {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).expect("the system can produce random numbers");
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Quote one word for a POSIX shell.
+pub fn quote(word: &str) -> String {
+    format!("'{}'", word.replace('\'', r"'\''"))
+}
+
+/// Host names the user has set up in their SSH config, without wildcard patterns.
+pub fn configured_hosts(config: &str) -> Vec<String> {
+    let mut hosts = Vec::new();
+    for line in config.lines() {
+        let mut words = line.split(|c: char| c.is_whitespace() || c == '=').filter(|w| !w.is_empty());
+        if words.next().is_some_and(|w| w.eq_ignore_ascii_case("host")) {
+            for name in words.take_while(|w| !w.starts_with('#')) {
+                let name = name.trim_matches('"');
+                if !name.contains(['*', '?', '!']) && !hosts.iter().any(|h| h == name) {
+                    hosts.push(name.to_owned());
+                }
+            }
+        }
+    }
+    hosts
+}
+
+/// A "server" that is really a local `sh`, started the way sshd starts a login shell.
+#[cfg(any(test, feature = "shot"))]
+pub fn fake(name: &str) -> Option<Remote> {
+    let sh = if cfg!(windows) { r"C:\Program Files\Git\bin\sh.exe" } else { "/bin/sh" };
+    std::path::Path::new(sh).exists().then(|| {
+        Remote::with_launcher(
+            name,
+            Box::new(move |command| {
+                let mut c = Command::new(sh);
+                hidden(&mut c);
+                c.args(["-c", command]);
+                c
+            }),
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn targets_cannot_smuggle_options() {
+        for bad in ["", "-oProxyCommand=calc", "a b", "a\nb"] {
+            assert!(Remote::new(bad, None).is_err(), "{bad:?}");
+        }
+        for good in ["server", "me@server", "ssh://me@server:2222"] {
+            assert!(Remote::new(good, None).is_ok(), "{good:?}");
+        }
+    }
+
+    #[test]
+    fn script_can_be_wrapped_in_single_quotes() {
+        assert!(!SCRIPT.contains('\'') && !SCRIPT.contains('\n'));
+    }
+
+    #[test]
+    fn reads_hosts_from_config() {
+        let text = "Host web db # note\n  HostName x\nhost *\nHost=\"box\"\nMatch host y\nHost web !z\n";
+        assert_eq!(configured_hosts(text), ["web", "db", "box"]);
+    }
+
+    #[test]
+    fn a_failed_login_reports_what_ssh_said() {
+        let sh = if cfg!(windows) { r"C:\Program Files\Git\bin\sh.exe" } else { "/bin/sh" };
+        let r = Remote::with_launcher(
+            "x",
+            Box::new(move |_| {
+                let mut c = Command::new(sh);
+                c.args(["-c", "echo Welcome; echo 'Permission denied (publickey).' >&2; exit 255"]);
+                c
+            }),
+        );
+        assert_eq!(r.connect().unwrap_err(), "Permission denied (publickey).");
+    }
+}

@@ -1,0 +1,21 @@
+ready 4.6.2
+done 1
+                mpg    wt cyl
+Toyota Corolla 33.9 1.835   4
+Fiat 128       32.4 2.200   4
+Honda Civic    30.4 1.615   4
+Lotus Europa   30.4 1.513   4
+done 2
+done 3
+(Intercept)          wt 
+      37.29       -5.34 
+done 4
+image C:/Temp/chevron-plot-7e304f4a65d0.png
+done 5
+note Warning in mean.default(cars$price): argument is not numeric or logical: returning NA\n
+[1] NA
+done 6
+error Error: no such column
+done 7
+error Error: prompt:1:10: unexpected '*'\n1: x <- (1 +*\n             ^
+done 8

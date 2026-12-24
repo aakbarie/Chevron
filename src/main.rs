@@ -1,0 +1,275 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod a2a;
+mod agent;
+mod agent_view;
+mod app;
+mod azure;
+mod board;
+mod board_view;
+mod chunks;
+mod notebook;
+mod bundle;
+mod connect;
+mod connect_view;
+mod debug;
+mod debug_view;
+mod deploy;
+mod deploy_view;
+mod desk;
+mod lsp;
+mod machine;
+mod markdown;
+mod mail;
+mod mcp;
+mod memory;
+mod memory_view;
+mod document;
+mod editing;
+mod editor;
+mod errand;
+mod errand_view;
+mod explorer;
+mod explorer_view;
+mod flow_view;
+mod checks;
+mod checks_view;
+mod git;
+mod git_view;
+mod fx;
+mod help;
+mod help_view;
+mod highlight;
+mod history;
+mod history_view;
+mod integrations;
+mod integrations_view;
+mod html;
+mod network;
+mod network_view;
+mod oauth;
+mod outside;
+mod overview;
+mod overview_view;
+mod places;
+mod planning;
+mod project;
+mod prose;
+mod recall;
+mod repo;
+mod results;
+mod running;
+mod search;
+mod search_view;
+mod server;
+mod server_view;
+mod services;
+mod services_view;
+mod session;
+mod settings;
+mod source;
+mod spec;
+mod ssh;
+mod statement;
+mod table;
+mod table_view;
+mod terminal;
+mod terminal_view;
+mod tdx;
+mod team;
+mod theme;
+mod view;
+mod web;
+mod worker;
+mod wrike;
+
+#[cfg(feature = "shot")]
+mod shot;
+#[cfg(test)]
+mod tests;
+
+use app::App;
+use eframe::egui;
+use settings::Settings;
+
+struct Window(App);
+
+impl eframe::App for Window {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        view::draw(&mut self.0, ui);
+        self.0.tend(ui.ctx());
+        #[cfg(feature = "shot")]
+        shot::tick(&mut self.0, ui.ctx());
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // If the system closes the window without a question, everything stays where it is safe.
+        if self.0.may_quit || !self.0.has_unsaved() {
+            self.0.clear_desk();
+        }
+    }
+
+    /// Pictures show the window in use, also while another one is in front.
+    #[cfg(feature = "shot")]
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        input.focused |= shot::wanted();
+    }
+}
+
+/// A ring with one lit mark, the same as `packaging/chevron.svg`.
+fn icon() -> egui::IconData {
+    const SIZE: u32 = 64;
+    const FINE: u32 = 4;
+    let look = &theme::LIGHT;
+    let colour = |x: f32, y: f32| {
+        let corner = egui::vec2((x - 32.0).abs() - 18.0, (y - 32.0).abs() - 18.0).max(egui::Vec2::ZERO).length();
+        // Twice the triangle: once a little larger, as a gap between it and the ring.
+        let mark = |edge: f32| y > 8.0 - edge && (x - 32.0).abs() < (21.0 + edge * 1.6 - y) * 0.615;
+        match () {
+            () if corner > 14.0 => [0; 4],
+            () if mark(0.0) => look.spark.to_array(),
+            () if mark(1.5) => look.side.to_array(),
+            () if (egui::vec2(x - 32.0, y - 34.0).length() - 17.0).abs() < 1.5 => look.text.to_array(),
+            () => look.side.to_array(),
+        }
+    };
+    let pixel = |i: u32| {
+        // Averaging a few points inside each pixel gives smooth edges.
+        let mut sum = [0u32; 4];
+        for n in 0..FINE * FINE {
+            let at = |whole: u32, part: u32| whole as f32 + (part as f32 + 0.5) / FINE as f32;
+            let c = colour(at(i % SIZE, n % FINE), at(i / SIZE, n / FINE));
+            for k in 0..3 {
+                sum[k] += c[k] as u32 * c[3] as u32;
+            }
+            sum[3] += c[3] as u32;
+        }
+        let [r, g, b, a] = sum;
+        [r, g, b].map(|v| (v / a.max(1)) as u8).into_iter().chain([(a / (FINE * FINE)) as u8])
+    };
+    egui::IconData { rgba: (0..SIZE * SIZE).flat_map(pixel).collect(), width: SIZE, height: SIZE }
+}
+
+/// Print into the terminal that started us. A program with a window has none by itself.
+fn join_terminal() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetStdHandle(which: u32) -> isize;
+            fn AttachConsole(process: u32) -> i32;
+        }
+        const OUTPUT: u32 = -11i32 as u32;
+        const PARENT: u32 = u32::MAX;
+        // SAFETY: both calls only take numbers. Output that already goes somewhere stays there.
+        unsafe {
+            if matches!(GetStdHandle(OUTPUT), 0 | -1) {
+                AttachConsole(PARENT);
+            }
+        }
+    }
+}
+
+/// Libraries come from Windows and from the folder of this program, never from the folder somebody works in.
+#[cfg(windows)]
+fn only_known_libraries() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetDefaultDllDirectories(which: u32) -> i32;
+    }
+    const USUAL: u32 = 0x1000;
+    // SAFETY: the call takes a number and changes nothing that was loaded before.
+    unsafe {
+        SetDefaultDllDirectories(USUAL);
+    }
+}
+
+fn main() -> eframe::Result {
+    #[cfg(windows)]
+    only_known_libraries();
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if let (Ok(setting), [text]) = (std::env::var(server::ASKPASS), arguments.as_slice()) {
+        // `ssh` started this to ask for a password. The window that is open does the asking.
+        std::process::exit(server::pass_on(&setting, &std::env::var("SSH_ASKPASS_PROMPT").unwrap_or_default(), text));
+    }
+    if let [first, rest @ ..] = arguments.as_slice()
+        && first == "deploy"
+        && !rest.is_empty()
+    {
+        join_terminal();
+        let code = deploy::without_window(rest, &Settings::load(), &settings::flow(), &|name| std::env::var(name).ok().filter(|v| !v.is_empty()), &|text| println!("{text}"));
+        std::process::exit(code);
+    }
+    if let [first, rest @ ..] = arguments.as_slice()
+        && first == "mcp"
+        && rest.len() < 2
+    {
+        // An agent started this. It reads and writes messages, and there is no window.
+        let project = settings::mailbox().ok_or("Chevron's own folder was not found.".into()).and_then(|m| Ok((mcp::project(rest.first().map(String::as_str))?, m)));
+        mcp::Server::new(project, settings::flow(), Settings::load).with_history(settings::history()).for_task(std::env::var(worker::TASK).ok()).serve(std::io::stdin().lock(), std::io::stdout());
+        return Ok(());
+    }
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Chevron")
+            .with_app_id("chevron")
+            .with_icon(icon())
+            .with_inner_size([1360.0, 860.0])
+            .with_min_inner_size([720.0, 460.0]),
+        centered: true,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Chevron",
+        options,
+        Box::new(|cc| {
+            #[cfg(feature = "shot")]
+            let settings = if shot::wanted() { Settings::default() } else { Settings::load() };
+            #[cfg(not(feature = "shot"))]
+            let settings = Settings::load();
+            theme::install(&cc.egui_ctx, settings.appearance);
+            let mut app = App::new(settings);
+            app.flow = settings::flow();
+            if let Some(why) = app.flow.broken() {
+                app.fail(&cc.egui_ctx, format!("Nothing may leave this computer, because the rules for it cannot be read: {why}"));
+            }
+            #[cfg(feature = "shot")]
+            let alone = shot::wanted();
+            #[cfg(not(feature = "shot"))]
+            let alone = false;
+            if !alone {
+                if let Some(mailbox) = settings::mailbox() {
+                    app.watch_mail(&cc.egui_ctx, mailbox);
+                }
+                app.past.history = settings::history();
+                app.errands.folder = settings::errands();
+                app.resume_errands(&cc.egui_ctx);
+                app.servers.config = Some(places::home().join(".ssh").join("config"));
+                app.outside.computer = connect::Computer::this();
+                if let Some(copies) = checks::folder() {
+                    app.checks = checks::Checks::new(checks::runner(app.settings.scripts()), copies);
+                }
+                app.look_for_agents(&cc.egui_ctx);
+                app.watch_board(&cc.egui_ctx);
+                app.watch_projects(&cc.egui_ctx);
+                if let Some(folder) = settings::folder() {
+                    app.keep_safe(&cc.egui_ctx, &folder);
+                    app.help.home = Some(folder.join("Helpers"));
+                    app.agents.start = Some(agent::start(folder.join("Agent Desk")));
+                }
+                if arguments.is_empty() {
+                    app.open_last(&cc.egui_ctx);
+                }
+            }
+            for path in arguments {
+                if std::path::Path::new(&path).is_dir() {
+                    app.open_folder(&cc.egui_ctx, path);
+                } else {
+                    let full = std::path::absolute(&path).map_or(path, |p| p.to_string_lossy().into_owned());
+                    app.open(&cc.egui_ctx, full);
+                }
+            }
+            Ok(Box::new(Window(app)))
+        }),
+    )
+}

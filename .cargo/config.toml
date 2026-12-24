@@ -1,0 +1,6 @@
+# This project builds without the Microsoft C++ tools. In that setup LLVM's `dlltool` creates the
+# Windows import libraries, and programs that GNU `ld` links from them crash as they start.
+# Rust ships LLVM's linker too, which handles them correctly.
+[target.x86_64-pc-windows-gnu]
+linker = "rust-lld"
+rustflags = ["-C", "linker-flavor=ld.lld", "-C", "link-self-contained=yes"]

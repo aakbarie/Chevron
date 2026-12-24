@@ -1,0 +1,46 @@
+[package]
+name = "chevron"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+members = ["dataflow"]
+
+[dependencies]
+base64 = "0.23.1"
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "default_fonts", "glow", "clipboard", "links", "x11", "wayland"] }
+getrandom = "0.4.4"
+png = "0.18"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
+sha2 = { version = "0.11.3", default-features = false }
+syntect = { version = "5.3.0", default-features = false, features = ["default-fancy"] }
+similar = "3.3.0"
+ignore = "0.4.35"
+chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
+chevron-dataflow = { path = "dataflow" }
+tar = { version = "0.4.47", default-features = false }
+md5 = "0.8.1"
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+regex = { version = "1.13.2", default-features = false, features = ["std", "unicode", "perf"] }
+alacritty_terminal = "0.26.0"
+pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
+arboard = { version = "3.7.0", default-features = false, features = ["image-data"] }
+
+[features]
+shot = []
+# Lets CHEVRON_SHOTS=<folder> save a picture of every screen and exit (development only).
+
+# Optimise libraries even in debug builds, so the editor feels fast while developing.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[target."cfg(windows)".dependencies]
+windows-registry = "0.101.0"

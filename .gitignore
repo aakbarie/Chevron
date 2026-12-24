@@ -1,0 +1,8 @@
+/target
+/uat
+# What people make with Chevron is not part of its source.
+/Projects
+/Notes
+# Where the team's shared folder is. Inside knowledge, so not part of the source.
+/defaults.json
+*.log

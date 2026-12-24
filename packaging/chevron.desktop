@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Chevron
+GenericName=Code Editor
+Comment=A code editor with a starship console and a gate
+Exec=chevron %F
+Icon=chevron
+Terminal=false
+Categories=Development;TextEditor;
+MimeType=text/plain;inode/directory;
+StartupWMClass=chevron

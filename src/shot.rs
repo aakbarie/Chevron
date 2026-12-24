@@ -1,0 +1,1856 @@
+//! Screenshots of the real window for acceptance testing (`--features shot`).
+//!
+//! `CHEVRON_SHOTS=<folder>` walks through the scenes below, saves a picture of each and quits.
+//! Nothing is written except the pictures: the scenes only change documents in memory.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use eframe::egui::{Context, Id, vec2};
+
+use crate::agent::{Agent, Message};
+use crate::app::{App, Command, Dialog, Palette, Pick};
+use crate::terminal::Terminal;
+use crate::board::Idea;
+use crate::connect::{Client, Computer, Link, State};
+use crate::deploy::{self, Trouble};
+use crate::explorer::Which;
+use crate::git::Look;
+use crate::history;
+use crate::integrations;
+use crate::mail::{Answer, Letter, What};
+use crate::oauth;
+use crate::project::{Draft, Kind};
+use crate::running::Starting;
+use crate::server::{Door, Question, Spot};
+use crate::session::{Code, Language, Output, recording};
+use crate::source::{Account, Place, Service};
+
+type Step = fn(&mut App, &Context);
+
+/// A name, what to do, and how many seconds to wait before the picture.
+const SCENES: &[(&str, Step, f64)] = &[
+    ("01-welcome", |app, ctx| {
+        app.settings.recent = vec![folder(), join(&folder(), "src"), join(&folder(), "scripts")];
+        demo();
+        app.settings.home = Some(in_demo(""));
+        app.look_for_projects(ctx);
+        app.run(ctx, Command::LightAppearance);
+    }, 0.8),
+    ("02-dialling", |app, ctx| app.open_folder(ctx, folder()), 0.6),
+    ("03-ring-open", |_, _| {}, 0.1),
+    ("04-folder", |_, _| {}, 1.2),
+    ("05-working", |app, ctx| {
+        app.busy += 1;
+        app.open(ctx, join(&join(&folder(), "src"), "fx.rs"));
+    }, 0.9),
+    ("06-editing", |app, ctx| {
+        app.busy -= 1;
+        let src = join(&folder(), "src");
+        app.toggle_folder(ctx, src.clone());
+        app.open(ctx, join(&src, "editing.rs"));
+    }, 1.5),
+    ("07-unsaved", |app, _| {
+        if let Some(doc) = app.active_doc() {
+            doc.text.insert_str(0, "// An unsaved change\n");
+            doc.touch();
+            doc.jump = Some(400..400);
+        }
+    }, 0.6),
+    ("08-find", |app, ctx| {
+        app.run(ctx, Command::Find);
+        app.find.as_mut().unwrap().query.text = "text".into();
+        app.update_find();
+        for _ in 0..3 {
+            app.find_step(true);
+        }
+    }, 0.6),
+    ("09-commands", |app, ctx| app.run(ctx, Command::Commands), 0.6),
+    ("10-go-to-file", |app, ctx| {
+        app.run(ctx, Command::GoToFile);
+        app.palette = Some(Palette { query: "ed".into(), selected: 1, fresh: true });
+    }, 1.0),
+    ("11-close-unsaved", |app, _| {
+        app.palette = None;
+        let id = app.active.unwrap();
+        app.close(id);
+    }, 0.6),
+    ("12-conflict", |app, _| app.dialog = Some(Dialog::Conflict(app.active.unwrap())), 0.4),
+    ("13-new-file", |app, _| app.dialog = Some(Dialog::Create { parent: folder(), folder: false, name: "report.py".into() }), 0.4),
+    ("14-error", |app, ctx| {
+        app.dialog = None;
+        app.find = None;
+        app.open(ctx, join(&folder(), "missing.txt"));
+    }, 0.6),
+    ("15-markdown", |app, ctx| {
+        app.notice = None;
+        app.open(ctx, join(&folder(), "README.md"));
+    }, 0.8),
+    // The agent below is pretend. Its changes are only shown, never accepted.
+    ("16-agent-new-task", |app, ctx| {
+        app.agents.connected = Agent::ALL.to_vec();
+        app.agents.draft = "Make the ring dial a little slower, and note it in the docs".into();
+        app.run(ctx, Command::AskAgent);
+        app.open(ctx, join(&join(&folder(), "src"), "fx.rs"));
+    }, 0.8),
+    ("17-agent-working", |app, ctx| {
+        app.ask(ctx);
+        app.hear(ctx, 1, Message::Say("I'll look at how the ring is timed first.".into()));
+        app.hear(ctx, 1, Message::Step("Read src/fx.rs".into()));
+        app.hear(ctx, 1, Message::Step("Searched for LOCK_TIME".into()));
+    }, 0.9),
+    ("18-agent-proposes", |app, ctx| {
+        let file = std::fs::read_to_string(join(&join(&folder(), "src"), "fx.rs")).unwrap();
+        let slower = file
+            .replace("const LOCK_TIME: f32 = 0.1;", "/// Slow enough to see each mark light up.\nconst LOCK_TIME: f32 = 0.14;")
+            .replace("const HOLD_TIME: f32 = 0.25;", "const HOLD_TIME: f32 = 0.3;");
+        propose(app, ctx, "src/fx.rs", &slower);
+        propose(app, ctx, "docs/ring.md", "# The ring\n\nEach mark takes 0.14 seconds to light up.\n");
+        app.hear(ctx, 1, Message::Say("Each mark now takes 0.14 seconds instead of 0.1, and the open ring stays a moment longer.".into()));
+        app.hear(ctx, 1, Message::Done);
+    }, 0.9),
+    ("19-review", |app, ctx| app.run(ctx, Command::ReviewChanges), 0.8),
+    ("20-dark-review", |app, ctx| app.run(ctx, Command::DarkAppearance), 0.8),
+    ("21-dark-second-task", |app, ctx| {
+        app.review = None;
+        app.agents.current = None;
+        app.agents.chosen = 1;
+        app.agents.draft = "Explain the find bar".into();
+        app.ask(ctx);
+    }, 0.6),
+    ("22-dark-markdown", |app, ctx| app.open(ctx, join(&folder(), "README.md")), 0.6),
+    ("23-dark-commands", |app, ctx| app.run(ctx, Command::Commands), 0.6),
+    // The programs offered here are the ones on this computer. None of them is started.
+    ("24-r-start", |app, ctx| {
+        app.palette = None;
+        app.agents = Default::default();
+        app.run(ctx, Command::LightAppearance);
+        app.open(ctx, join(&folder(), recording::FILE));
+    }, 0.8),
+    ("25-r-asks-first", |app, ctx| app.run(ctx, Command::RunStatement), 0.8),
+    // From here on a recorded R session is played back.
+    ("26-r-results", |app, ctx| {
+        app.dialog = None;
+        let again = ctx.clone();
+        app.sessions.push(recording::play(folder(), move || again.request_repaint()));
+        app.active_doc().unwrap().jump = Some(0..0);
+        app.results.shown = true;
+    }, 0.4),
+    ("27-r-table", |app, ctx| {
+        for _ in 0..4 {
+            app.run(ctx, Command::RunStatement);
+            // The page would do this between two key presses.
+            let doc = app.active_doc().unwrap();
+            doc.cursor = doc.jump.clone().unwrap();
+        }
+    }, 1.0),
+    ("28-r-plot", |app, _| {
+        let doc = app.active_doc().unwrap();
+        let find = |what: &str| doc.text[..doc.text.find(what).unwrap()].chars().count();
+        doc.jump = Some(find("plot(")..find("\n\nmean"));
+        doc.focus = true;
+    }, 0.4),
+    ("29-r-plot-done", |app, ctx| app.run(ctx, Command::RunStatement), 1.2),
+    ("30-r-plot-large", |app, _| {
+        let picture = app.sessions[0].runs.iter().flat_map(|r| &r.output).find_map(|o| match o {
+            Output::Picture(p) => Some((p.image.clone(), p.texture.clone()?)),
+            _ => None,
+        });
+        app.results.enlarged = picture;
+    }, 0.6),
+    ("31-r-error", |app, ctx| {
+        app.results.enlarged = None;
+        for line in ["mean(cars$price)", "stop(\"no such column\")", "x <- (1 +* 2)"] {
+            app.results.prompt = line.into();
+            app.run_prompt(ctx);
+        }
+    }, 1.2),
+    ("32-r-typing-mistake", |app, ctx| {
+        app.results.prompt = "x <- (1 +* 2)".into();
+        app.run_prompt(ctx);
+    }, 0.8),
+    ("33-dark-r", |app, ctx| app.run(ctx, Command::DarkAppearance), 0.8),
+    ("34-python-missing", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        app.offer(Starting { language: Language::Python, programs: Vec::new(), chosen: 0, host: None, typed: String::new(), code: Vec::new() });
+    }, 0.6),
+    ("35-choose-version", |app, _| {
+        app.dialog = None;
+        let programs = [r"C:\Projects\weather\.venv\Scripts\python.exe", r"C:\Program Files\Python314\python.exe"].map(Into::into).to_vec();
+        app.offer(Starting { language: Language::Python, programs, chosen: 0, host: None, typed: String::new(), code: Vec::new() });
+    }, 0.6),
+    ("36-small-r", |app, ctx| {
+        app.dialog = None;
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(720.0, 460.0)));
+    }, 1.2),
+    ("37-small-window", |app, ctx| {
+        app.results.shown = false;
+        app.open(ctx, join(&join(&folder(), "src"), "fx.rs"));
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(720.0, 460.0)));
+    }, 1.2),
+    ("38-small-welcome", |app, ctx| {
+        for doc in std::mem::take(&mut app.docs) {
+            app.caches.remove(&doc.id);
+        }
+        app.active = None;
+        app.workspace = None;
+        app.agents = Default::default();
+        app.run(ctx, Command::LightAppearance);
+    }, 0.8),
+    // Memory Alpha, with made-up projects.
+    ("40-memory-off", |app, ctx| {
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1360.0, 860.0)));
+        demo();
+        app.settings.home = Some(in_demo(""));
+        app.settings.recent = ["Air Quality", "Station Map", "Weather Station"].map(|p| in_demo(p)).to_vec();
+        app.open_folder(ctx, in_demo("Rain Forecast"));
+        app.run(ctx, Command::ShowMemory);
+    }, 3.0),
+    ("41-memory-offer", |app, ctx| app.show_memory(ctx), 0.6),
+    ("42-memory", |app, ctx| app.turn_on_memory(ctx, in_demo("Notes")), 1.6),
+    ("43-memory-search", |app, _| app.memory.query = "stations report twice".into(), 0.8),
+    ("44-memory-tag", |app, _| app.memory.query = "#data-quality".into(), 0.8),
+    ("45-note", |app, ctx| app.open_at(ctx, join(&in_demo("Notes"), "Cleaning station data.md"), None), 0.8),
+    ("46-note-linked", |app, ctx| app.open_at(ctx, join(&in_demo("Notes"), "Station rules.md"), Some(usize::MAX)), 0.8),
+    // Only in memory, like every other change here.
+    ("46-note-names", |app, ctx| {
+        let doc = app.active_doc().unwrap();
+        doc.text.push_str("\nCompare with [[a");
+        doc.touch();
+        let end = doc.text.chars().count();
+        doc.cursor = end..end;
+        doc.jump = Some(end..end);
+        doc.focus = true;
+        crate::editor::offer_names(ctx, doc);
+    }, 0.5),
+    ("47-memory-agent", |app, ctx| {
+        app.open(ctx, join(&in_demo("Rain Forecast"), "forecast.py"));
+        app.agents.connected = Agent::ALL.to_vec();
+        app.settings.show_agents = true;
+        app.agents.draft = "Load the station readings and drop the duplicates".into();
+        app.ask(ctx);
+    }, 1.0),
+    ("48-memory-agent-text", |app, ctx| {
+        let id = app.agents.current.unwrap();
+        ctx.data_mut(|d| d.insert_temp(Id::unique(("shared", (id, 1usize), 0usize)), true));
+        app.hear(ctx, id, Message::Say("In Weather Station you kept the first of two readings around midnight. I'll do the same here.".into()));
+        app.hear(ctx, id, Message::Done);
+    }, 1.0),
+    ("49-keep-as-note", |app, ctx| {
+        let project = "Keep the first of two readings around midnight.";
+        app.offer_note(ctx, "Midnight readings".into(), project.into());
+    }, 0.8),
+    ("50-dark-memory", |app, ctx| {
+        app.dialog = None;
+        app.memory.query.clear();
+        app.let_agents_use(ctx, &in_demo("Air Quality"), false);
+        app.run(ctx, Command::DarkAppearance);
+        app.show_memory(ctx);
+    }, 1.0),
+    ("51-small-memory", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(720.0, 460.0)));
+    }, 1.2),
+    ("52-projects", |app, ctx| {
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1280.0, 800.0)));
+        app.settings.show_agents = false;
+        app.run(ctx, Command::ShowMemory);
+        app.docs.clear();
+        app.run(ctx, Command::CloseFolder);
+        app.look_for_projects(ctx);
+    }, 1.2),
+    ("53-new-project", |app, _| app.dialog = Some(Dialog::Project(flu_season(Kind::R))), 0.8),
+    ("54-new-project-made", |app, ctx| {
+        app.dialog = None;
+        app.create_project(ctx, flu_season(Kind::R));
+    }, 1.6),
+    ("55-switcher", |_, ctx| eframe::egui::Popup::open_id(ctx, Id::unique("project switcher").with("popup")), 0.8),
+    ("56-name-taken", |app, ctx| {
+        eframe::egui::Popup::close_all(ctx);
+        app.dialog = Some(Dialog::Project(flu_season(Kind::Python)));
+    }, 0.8),
+    ("56a-new-project-from-github", |app, _| app.dialog = Some(Dialog::Project(Draft { address: "github.com/example/flu-report".into(), goal: "A first report for three clinics".into(), kind: Kind::Repository, ..Default::default() })), 0.8),
+    ("56b-getting-from-github", |app, _| {
+        let progress = crate::git::Progress::default();
+        *progress.step.lock().unwrap() = "Receiving: 45%".into();
+        // Nothing is on its way. This only looks like it.
+        app.repo.copying = Some(crate::repo::Copying { from: crate::git::Repository::parse("github.com/example/flu-report", "").unwrap(), progress: Arc::new(progress) });
+        app.dialog = Some(Dialog::Copying);
+    }, 0.6),
+    ("57-dark-new-project", |app, ctx| {
+        app.repo.copying = None;
+        app.dialog = Some(Dialog::Project(Draft::default()));
+        app.run(ctx, Command::DarkAppearance);
+    }, 0.8),
+    ("58-links", |app, ctx| {
+        app.dialog = None;
+        app.run(ctx, Command::LightAppearance);
+        app.show_memory(ctx);
+        app.memory.links = true;
+    }, 1.0),
+    ("59-map-pointing", |_, ctx| ctx.memory_mut(|m| m.request_focus(Id::unique(("star", 0usize)))), 0.6),
+    ("60-search-nothing", |app, _| app.memory.query = "Vaccination calendar".into(), 0.8),
+    ("61-small-new-project", |app, ctx| {
+        app.dialog = Some(Dialog::Project(flu_season(Kind::Python)));
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(720.0, 460.0)));
+    }, 1.2),
+    ("62-clusters", |app, ctx| {
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1280.0, 940.0)));
+        app.dialog = None;
+        app.memory.links = false;
+        app.memory.query.clear();
+        app.settings.projects.extend(MANY.iter().map(|(name, _)| in_demo(name)));
+        app.learn(ctx, None);
+    }, 2.0),
+    ("63-clusters-pointing", |app, ctx| {
+        let star = app.memory.network.between.first().copied().unwrap_or(0);
+        ctx.memory_mut(|m| m.request_focus(Id::unique(("star", star))));
+    }, 0.6),
+    ("64-dark-clusters", |app, ctx| {
+        ctx.memory_mut(|m| m.stop_text_input());
+        app.run(ctx, Command::DarkAppearance);
+    }, 0.8),
+    ("65-small-clusters", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(720.0, 700.0)));
+    }, 1.2),
+    // ---- The explorer, and projects of a team
+    ("70-explorer", |app, ctx| {
+        demo();
+        app.settings.animations = false;
+        app.settings.show_agents = false;
+        app.settings.home = Some(in_demo(""));
+        app.settings.team = Some(in_demo("Team"));
+        app.run(ctx, Command::LightAppearance);
+        app.look_for_projects(ctx);
+        app.open_folder(ctx, in_demo("Weather Station"));
+        app.places = crate::places::usual();
+    }, 1.0),
+    ("70-explorer", |app, ctx| {
+        app.explorer.folder = in_demo("");
+        app.show_explorer(ctx);
+        app.explorer.arriving = Some((vec!["Rain Forecast".into()], false));
+    }, 0.9),
+    ("71-explorer-preview", |app, ctx| {
+        app.show_explorer(ctx);
+        app.browse(ctx, Which::Page, in_demo("Weather Station"));
+        app.explorer.arriving = Some((vec!["clean.py".into()], false));
+        app.explorer.previewing = true;
+    }, 0.9),
+    ("72-explorer-search", |app, ctx| {
+        app.explorer.previewing = false;
+        app.browse(ctx, Which::Page, in_demo("").replace("Projects", ""));
+        app.explorer.filter = "station".into();
+        app.explorer.deep = true;
+        app.look_again(ctx, Which::Page);
+    }, 0.9),
+    ("73-explorer-rename", |app, ctx| {
+        app.browse(ctx, Which::Page, in_demo("Air Quality"));
+        app.explorer.arriving = Some((vec!["compare.R".into()], true));
+    }, 0.9),
+    ("74-dark-explorer", |app, ctx| {
+        app.run(ctx, Command::DarkAppearance);
+        app.explorer.renaming = None;
+        app.browse(ctx, Which::Page, folder());
+        app.explorer.arriving = Some((vec!["src".into(), "assets".into(), "README.md".into()], false));
+        app.explorer.previewing = true;
+    }, 0.9),
+    ("75-dark-open-file", |app, ctx| {
+        app.explorer.previewing = false;
+        app.back();
+        app.start_picking(ctx, Pick::File);
+    }, 0.9),
+    ("76-save-as", |app, ctx| {
+        app.cancel_picking(ctx);
+        app.run(ctx, Command::LightAppearance);
+        app.run(ctx, Command::NewFile);
+        app.start_picking(ctx, Pick::SaveAs(app.active.unwrap()));
+    }, 0.9),
+    ("77-replace", |app, _| app.picker.as_mut().unwrap().name = "clean.py".into(), 0.5),
+    ("78-team-folder", |app, ctx| {
+        app.cancel_picking(ctx);
+        app.settings.team = None;
+        app.run(ctx, Command::TeamFolder);
+    }, 0.7),
+    ("79-share", |app, ctx| {
+        app.dialog = None;
+        app.settings.team = Some(in_demo("Team"));
+        app.share_folder(ctx, in_demo("Many/Clinic Waiting Times"));
+    }, 0.9),
+    ("80-shared-project", |app, ctx| {
+        app.dialog = None;
+        let id = app.active.unwrap();
+        app.remove(id);
+        app.open_folder(ctx, in_demo("Team/Vaccine Uptake"));
+        app.open(ctx, join(&in_demo("Team/Vaccine Uptake"), "uptake.R"));
+    }, 2.5),
+    ("81-same-lines", |app, _| app.dialog = Some(Dialog::Conflict(app.active.unwrap())), 0.6),
+    ("82-new-shared-project", |app, _| app.dialog = Some(Dialog::Project(Draft { shared: true, ..flu_season(Kind::R) })), 0.7),
+    ("83-dark-shared-project", |app, ctx| {
+        app.dialog = None;
+        app.run(ctx, Command::DarkAppearance);
+    }, 0.7),
+    ("84-small-explorer", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(720.0, 460.0)));
+        app.show_explorer(ctx);
+        app.browse(ctx, Which::Page, folder());
+    }, 1.2),
+    ("85-small-save-as", |app, ctx| app.start_picking(ctx, Pick::SaveAs(app.active.unwrap())), 0.9),
+    // The server in these pictures does not exist, and nothing is sent anywhere.
+    ("89-what-left", |app, ctx| {
+        app.cancel_picking(ctx);
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1280.0, 800.0)));
+        app.dialog = Some(Dialog::Left(made_up_journal()));
+    }, 1.0),
+    ("89-dark-what-left", |app, ctx| app.run(ctx, Command::DarkAppearance), 0.6),
+    // No agent is asked or changed here. The paths and the proposals are made up.
+    ("89a-agents", |app, ctx| {
+        app.dialog = None;
+        demo();
+        app.run(ctx, Command::LightAppearance);
+        app.settings.show_agents = true;
+        app.agents = Default::default();
+        app.outside.links = made_up_links();
+        let project = in_demo("Apps/Flu Watch");
+        app.open_folder(ctx, project.clone());
+        app.open(ctx, join(&project, "app.R"));
+    }, 2.5),
+    ("89b-connect-agents", |app, _| {
+        app.outside.computer = Some(Computer { home: PathBuf::new(), path: vec![], var: |_| None, chevron: "C:/Users/sam/Apps/Chevron/chevron.exe".into(), run: |_, _| Ok(()) });
+        app.dialog = Some(Dialog::Agents);
+    }, 0.8),
+    ("89c-dark-connect-agents", |app, ctx| app.run(ctx, Command::DarkAppearance), 0.6),
+    ("89d-outside-agent", |app, ctx| {
+        app.dialog = None;
+        app.run(ctx, Command::LightAppearance);
+        app.receive(ctx, made_up_letters());
+    }, 0.9),
+    ("89e-outside-review", |app, ctx| app.run(ctx, Command::ReviewChanges), 0.9),
+    ("89f-dark-outside-review", |app, ctx| app.run(ctx, Command::DarkAppearance), 0.7),
+    ("90-deploy-button", |app, ctx| {
+        app.dialog = None;
+        app.cancel_picking(ctx);
+        demo();
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1280.0, 800.0)));
+        app.run(ctx, Command::LightAppearance);
+        let project = in_demo("Apps/Flu Watch");
+        app.settings.use_program(Language::R, &project, &in_demo("R/bin/x64/Rterm.exe"));
+        app.open_folder(ctx, project.clone());
+        app.open(ctx, join(&project, "app.R"));
+    }, 2.5),
+    ("91-deploy-sign-in", |app, ctx| app.run(ctx, Command::Deploy), 0.9),
+    ("92-deploy-wrong-key", |app, _| {
+        if let Some(deploy) = &mut app.deploy {
+            deploy.address = "connect.example.org".into();
+            deploy.key = "a made-up key".into();
+            deploy.trouble = Some("The server does not accept this API key.".into());
+        }
+    }, 0.5),
+    ("93-deploy-files", |app, _| {
+        app.settings.connect = Some(("https://connect.example.org".into(), "ana".into()));
+        if let Some(deploy) = &mut app.deploy {
+            (deploy.signing_in, deploy.trouble) = (false, None);
+        }
+    }, 0.9),
+    ("94-deploying", |app, _| pretend_deployment(app, "The server is setting it up. The first time can take several minutes…", &SERVER_LOG[..4], None), 0.9),
+    ("95-deployed", |app, _| {
+        app.busy -= 1;
+        pretend_deployment(app, "", &SERVER_LOG, Some(Ok(())));
+    }, 1.5),
+    ("96-deploy-failed", |app, _| {
+        let text = "The server could not set it up: An error occurred while building the bundle. The lines below say more.".into();
+        let log = [&SERVER_LOG[..4], &["Error: package 'sf' needs the system library GDAL, which is not on this server"]].concat();
+        pretend_deployment(app, "", &log, Some(Err(Trouble { status: 0, text })));
+    }, 0.9),
+    ("97-dark-deploy-update", |app, ctx| {
+        app.run(ctx, Command::DarkAppearance);
+        let folder = app.deploy.as_ref().unwrap().app().unwrap().folder.clone();
+        app.settings.deployed(crate::settings::Deployment { folder, file: "app.R".into(), server: "https://connect.example.org".into(), title: "Flu Watch".into(), ..Default::default() });
+        app.deploy_again(ctx);
+    }, 0.9),
+    ("98-dark-deploy-data", |app, _| {
+        if let Some(Ok(plan)) = app.deploy.as_mut().and_then(|d| d.plan.as_mut()) {
+            plan.files.iter_mut().filter(|f| f.name.ends_with(".csv")).for_each(|f| f.goes = true);
+        }
+    }, 0.5),
+    ("98-dark-deploy-automation", |app, _| {
+        if let Some(deploy) = &mut app.deploy {
+            deploy.automating = true;
+        }
+    }, 0.6),
+    ("99-small-deploy-files", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(720.0, 460.0)));
+        if let Some(deploy) = &mut app.deploy {
+            deploy.automating = false;
+        }
+        app.choose_app(ctx, 0);
+    }, 1.2),
+    ("B1-board-start", |app, ctx| {
+        demo_board();
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1280.0, 800.0)));
+        app.dialog = None;
+        app.run(ctx, Command::LightAppearance);
+        app.settings.show_agents = false;
+        app.settings.name = Some("Ana".into());
+        app.open_folder(ctx, in_demo("Apps/Empty Board"));
+        app.planning.next = true;
+    }, 2.5),
+    ("B2-board", |app, ctx| {
+        app.planning.next = true;
+        app.open_folder(ctx, in_demo("Apps/Flu Report"));
+    }, 2.5),
+    ("B3-dark-board", |app, ctx| app.run(ctx, Command::DarkAppearance), 0.6),
+    ("B4-dark-board-task", |app, _| app.open_card("FR-6"), 0.7),
+    ("B5-board-task", |app, ctx| app.run(ctx, Command::LightAppearance), 0.7),
+    ("B6-board-new-task", |app, ctx| {
+        app.planning.only = Some("FR-3".into());
+        app.run(ctx, Command::NewTask);
+    }, 0.7),
+    ("B7-board-epic", |app, _| app.dialog = None, 0.6),
+    ("B8-board-plan", |app, ctx| {
+        app.planning.only = None;
+        app.settings.show_agents = true;
+        app.outside.links = made_up_links();
+        app.receive(ctx, vec![made_up_plan()]);
+    }, 0.9),
+    ("B9-dark-board-plan", |app, ctx| app.run(ctx, Command::DarkAppearance), 0.6),
+    ("BA-small-board", |app, ctx| {
+        app.planning.plans.clear();
+        app.run(ctx, Command::LightAppearance);
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(720.0, 460.0)));
+    }, 0.9),
+    // Git is never started here. What the page shows is made up.
+    ("C0-choose-a-file", |app, ctx| {
+        demo_board();
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1280.0, 800.0)));
+        app.dialog = None;
+        app.run(ctx, Command::LightAppearance);
+        app.settings.show_agents = false;
+        app.repo.git = Some(None);
+        app.open_folder(ctx, in_demo("Apps/Flu Report"));
+    }, 2.5),
+    ("C1-git-start", |app, _| made_up_git(app, Look::Nothing), 0.6),
+    ("C2-git", |app, _| {
+        made_up_git(app, Look::Here(Box::new(crate::repo::made_up(""))));
+        app.repo.message = "FR-7 Plot visits for every week".into();
+    }, 0.8),
+    ("C3-git-changes", |app, _| {
+        let before = "plot_weeks <- function(visits) {\n  ggplot(visits, aes(week, count)) +\n    geom_line()\n}\n";
+        let after = "plot_weeks <- function(visits) {\n  ggplot(visits, aes(week, count, colour = clinic)) +\n    geom_line() +\n    label_lines(visits)\n}\n";
+        app.repo.open = Some(("R/plot_weeks.R".into(), Some(crate::repo::Details::Lines(crate::agent::compare(before, after)))));
+    }, 0.6),
+    ("C4-dark-git", |app, ctx| app.run(ctx, Command::DarkAppearance), 0.6),
+    ("C5-git-before-pushing", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        app.dialog = Some(Dialog::Push(Box::new(crate::git::Outgoing {
+            commits: 1,
+            files: vec![("data/clinics.csv".into(), 14_000), ("R/connect.R".into(), 900)],
+            data: vec!["data/clinics.csv".into()],
+            warnings: vec!["R/connect.R: line 4 may hold a password or key".into()],
+            ..Default::default()
+        })));
+    }, 0.7),
+    ("C6-git-publish", |app, _| app.dialog = Some(Dialog::Publish { address: String::new(), trouble: None }), 0.7),
+    ("C7-git-unsure", |app, _| {
+        app.dialog = None;
+        app.repo.open = None;
+        made_up_git(app, Look::Unsure { programs: vec!["filter.tidy.clean: C:/Tools/tidy.exe".into(), "Hook: pre-commit".into()], mark: "x".into() });
+    }, 0.6),
+    ("C8-small-git", |app, ctx| {
+        made_up_git(app, Look::Here(Box::new(crate::repo::made_up(""))));
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(720.0, 460.0)));
+    }, 0.9),
+    // No service is asked here. Its answers are made up, like the projects.
+    ("D0-no-projects", |app, ctx| {
+        app.settings.home = Some(in_demo("Nothing here"));
+        app.settings.recent.clear();
+        app.settings.team = None;
+        app.projects.clear();
+        app.run(ctx, Command::LightAppearance);
+        app.run(ctx, Command::CloseFolder);
+        app.show_overview(ctx);
+    }, 0.8),
+    ("D1-all-projects", |app, ctx| {
+        demo_together(app);
+        app.show_overview(ctx);
+    }, 1.2),
+    ("D2-all-tasks", |app, _| app.overview.as_board = true, 0.6),
+    ("D3-add-projects", |app, ctx| {
+        app.overview.as_board = false;
+        app.offer_projects(ctx, None, None);
+    }, 0.6),
+    ("D4-sign-in", |app, _| {
+        app.settings.accounts.clear();
+        app.offer_sign_in(Service::Azure, None);
+        if let Some(Dialog::Adding(adding)) = &mut app.dialog {
+            adding.address = "dev.azure.com/example".into();
+        }
+    }, 0.6),
+    ("D5-choose", |app, _| {
+        app.settings.accounts = made_up_accounts();
+        let place = |id: &str, name: &str, about: &str| Place { id: id.into(), name: name.into(), about: about.into(), parts: true };
+        let team = |id: &str, name: &str| Place { id: id.into(), name: name.into(), about: "Vaccine Supply".into(), parts: false };
+        if let Some(Dialog::Adding(adding)) = &mut app.dialog {
+            adding.signing_in = false;
+            adding.places = Some(vec![place("flu", "Flu Report", "Weekly counts for the clinics"), place("harbour", "Harbour Study", ""), place("lab", "Lab Orders", "Orders and results"), place("supply", "Vaccine Supply", "From the depot to the clinics"), place("waiting", "Waiting Times", "")]);
+            adding.parts.insert("supply".into(), Some(vec![team("supply|team|Data", "Data Team"), team("supply|team|Web", "Web Team")]));
+            adding.open.insert("supply".into());
+            adding.chosen = vec![place("harbour", "Harbour Study", ""), Place { name: "Vaccine Supply - Data Team".into(), ..team("supply|team|Data", "Data Team") }];
+        }
+    }, 0.6),
+    ("D6-send", |app, ctx| {
+        app.dialog = None;
+        app.offer_changes(ctx, None);
+    }, 0.8),
+    ("D7-linked-board", |app, ctx| {
+        app.dialog = None;
+        app.open_board_of(ctx, in_demo("Together/Flu Report"), None);
+    }, 2.2),
+    ("D8-linked-card", |app, _| app.open_card("FR-6"), 0.6),
+    ("D9-connect", |app, ctx| {
+        app.dialog = None;
+        app.connect_plan(ctx);
+    }, 0.6),
+    ("DA-dark-projects", |app, ctx| {
+        app.dialog = None;
+        app.run(ctx, Command::DarkAppearance);
+        app.settings.accounts.truncate(2);
+        app.show_overview(ctx);
+    }, 0.9),
+    ("DB-dark-tasks", |app, _| app.overview.as_board = true, 0.6),
+    ("DC-dark-send", |app, ctx| app.offer_changes(ctx, None), 0.8),
+    ("DD-small-projects", |app, ctx| {
+        app.dialog = None;
+        app.overview.as_board = false;
+        app.run(ctx, Command::LightAppearance);
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(720.0, 460.0)));
+    }, 0.9),
+    ("DE-small-tasks", |app, _| app.overview.as_board = true, 0.6),
+    ("DF-small-choose", |app, _| {
+        app.offer_sign_in(Service::Wrike, None);
+        app.settings.accounts = made_up_accounts();
+        if let Some(Dialog::Adding(adding)) = &mut app.dialog {
+            adding.signing_in = false;
+            adding.places = Some((1..40).map(|i| Place { id: i.to_string(), name: format!("Project {i}"), about: "Project".into(), parts: false }).collect());
+        }
+    }, 0.6),
+    ("DG-large-plan", |app, ctx| {
+        app.dialog = None;
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1360.0, 860.0)));
+        app.open_board_of(ctx, demo_large(), None);
+    }, 2.5),
+    ("E0-list-of-pages", |app, ctx| {
+        app.dialog = None;
+        app.settings.accounts.clear();
+        app.settings.connect = None;
+        app.open_folder(ctx, in_demo("Apps/Flu Report"));
+    }, 2.6),
+    ("E1-integrations-start", |app, _| app.show_integrations(), 0.6),
+    ("E2-integrations", |app, _| {
+        made_up_integrations(app);
+        app.show_integrations();
+    }, 0.6),
+    ("E3-choose", |app, _| app.add_integration(), 0.6),
+    ("E4-api-key", |app, _| {
+        if let Some(Dialog::Integration(setup)) = &mut app.dialog {
+            setup.choose(integrations::Kind::Key);
+            setup.name = "Weather Archive".into();
+            setup.renamed();
+            setup.rows[0].value = "not a real key".into();
+            setup.rows[1].value = "https://weather.example.org/api".into();
+        }
+    }, 0.6),
+    ("E5-oauth", |app, _| {
+        app.add_integration();
+        if let Some(Dialog::Integration(setup)) = &mut app.dialog {
+            setup.choose(integrations::Kind::OAuth);
+            setup.name = "Microsoft Graph".into();
+            setup.renamed();
+            setup.provider.address = "login.microsoftonline.com/example.org/v2.0".into();
+            setup.provider.client = "00000000-1111-2222-3333-444444444444".into();
+            setup.provider.scopes = "User.Read offline_access".into();
+        }
+    }, 0.6),
+    ("E6-waiting", |app, _| {
+        if let Some(Dialog::Integration(setup)) = &mut app.dialog {
+            (setup.page, setup.busy) = (Some("https://login.microsoftonline.com/example.org".into()), true);
+        }
+    }, 0.6),
+    ("E7-edit", |app, _| app.edit_integration("redcap"), 0.6),
+    ("E8-remove", |app, _| {
+        if let Some(Dialog::Integration(setup)) = &mut app.dialog {
+            setup.removing = true;
+        }
+    }, 0.6),
+    ("E9-dark-integrations", |app, ctx| {
+        app.dialog = None;
+        app.run(ctx, Command::DarkAppearance);
+    }, 0.8),
+    ("EA-dark-edit", |app, _| app.edit_integration("warehouse"), 0.6),
+    ("EB-small-integrations", |app, ctx| {
+        app.dialog = None;
+        app.run(ctx, Command::LightAppearance);
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(720.0, 460.0)));
+    }, 0.9),
+    ("EC-small-edit", |app, _| app.edit_integration("redcap"), 0.6),
+    ("F0-list-of-files", |app, ctx| {
+        demo_scripts();
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1360.0, 860.0)));
+        app.dialog = None;
+        app.run(ctx, Command::LightAppearance);
+        app.settings.show_agents = false;
+        app.open_folder(ctx, in_demo("Apps/Weekly Visits"));
+    }, 2.6),
+    ("F1-open-files", |app, ctx| {
+        app.open(ctx, in_demo("Apps/Weekly Visits/scripts/01-load.R"));
+        app.open(ctx, in_demo("Apps/Weekly Visits/scripts/02-clean.R"));
+    }, 0.6),
+    ("F2-replace-in-file", |app, ctx| {
+        app.run(ctx, Command::Replace);
+        let find = app.find.as_mut().unwrap();
+        (find.query.text, find.query.words, find.with) = ("visits".into(), true, Some("visits_all".into()));
+        app.update_find();
+        app.find_step(true);
+    }, 0.6),
+    ("F3-search", |app, ctx| {
+        app.find = None;
+        app.run(ctx, Command::SearchProject);
+        app.search.query.text = "clinic".into();
+    }, 1.0),
+    ("F4-replace-everywhere", |app, _| {
+        app.search.replacing = true;
+        app.search.with = "site".into();
+        app.search.spared.insert("README.md".into());
+    }, 0.6),
+    ("F5-two-pages", |app, ctx| {
+        app.back();
+        app.run(ctx, Command::Beside);
+        app.open(ctx, in_demo("Apps/Weekly Visits/README.md"));
+    }, 0.8),
+    ("F6-dark-replace-everywhere", |app, ctx| {
+        app.run(ctx, Command::DarkAppearance);
+        app.run(ctx, Command::ReplaceProject);
+        app.search.query.text = "clinic".into();
+    }, 1.0),
+    ("F7-small-replace", |app, ctx| {
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(720.0, 460.0)));
+        app.run(ctx, Command::LightAppearance);
+        app.run(ctx, Command::Beside);
+        app.run(ctx, Command::Replace);
+        app.find.as_mut().unwrap().query.text = "clinic".into();
+    }, 0.8),
+    ("G0-project-again", |app, ctx| {
+        demo_scripts();
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1360.0, 860.0)));
+        app.settings.show_agents = false;
+        app.open_folder(ctx, in_demo("Apps/Weekly Visits"));
+    }, 2.6),
+    ("G1-code-with-help", |app, ctx| demo_help(app, ctx), 1.5),
+    ("G2-names", |app, ctx| {
+        type_at(app, "    return week", "    unused = weeks\n    return oops + hig\n");
+        put_cursor(app, "+ hig");
+        let doc = app.active_doc().unwrap();
+        let at = doc.cursor.end + 2;
+        (doc.cursor, doc.jump, doc.focus) = (at..at, Some(at..at), true);
+        app.run(ctx, Command::OfferNames);
+    }, 1.0),
+    ("G3-call", |app, ctx| {
+        app.help.names = None;
+        type_at(app, "oops + hig", "her_than_usual(weeks, ");
+        let (id, at) = app.active_doc().map(|d| (d.id, d.cursor.end)).unwrap();
+        app.ask_again(ctx, crate::lsp::Question::Signature, id, at);
+    }, 1.0),
+    ("G4-explained", |app, ctx| {
+        app.help.signature = None;
+        app.problem_step(ctx, true);
+        app.problem_step(ctx, true);
+        app.run(ctx, Command::Explain);
+    }, 1.0),
+    ("G5-list-of-problems", |app, ctx| {
+        app.leave_card();
+        app.run(ctx, Command::ShowProblems);
+    }, 0.8),
+    ("G6-rename", |app, ctx| {
+        app.help.listing = false;
+        put_cursor(app, "higher_than");
+        app.run(ctx, Command::RenameName);
+    }, 0.8),
+    ("G7-uses", |app, ctx| {
+        app.dialog = None;
+        app.run(ctx, Command::ShowUses);
+    }, 1.0),
+    ("G8-set-up", |app, ctx| {
+        app.back();
+        app.help.home = Some(std::path::PathBuf::from("C:\\Users\\areyes\\AppData\\Roaming\\Chevron\\Helpers"));
+        let folder = app.workspace.as_ref().unwrap().root.clone();
+        // Only its files matter here, and it is never started.
+        let python = PathBuf::from(in_demo("Python314"));
+        std::fs::create_dir_all(python.join("include")).expect("the demo can be written");
+        std::fs::write(python.join("include").join("patchlevel.h"), "#define PY_VERSION \"3.14.11\"\n").expect("the demo can be written");
+        app.settings.use_program(Language::Python, &folder, &python.join("python.exe").to_string_lossy());
+        app.dialog = Some(Dialog::CodeHelp { language: Language::Python, trouble: None });
+        let _ = ctx;
+    }, 0.8),
+    ("G9-dark-code", |app, ctx| {
+        app.dialog = None;
+        demo_help(app, ctx);
+        app.run(ctx, Command::DarkAppearance);
+        put_cursor(app, "higher_than");
+    }, 1.0),
+    ("GA-dark-explained", |app, ctx| app.run(ctx, Command::Explain), 0.8),
+    // ---- Agents in the window. What they say here is made up, and nothing is asked.
+    ("H0-agents-ready", |app, ctx| {
+        demo();
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1280.0, 860.0)));
+        app.run(ctx, Command::LightAppearance);
+        app.settings.animations = false;
+        app.settings.show_agents = true;
+        app.agents = Default::default();
+        app.docs.clear();
+        app.open_folder(ctx, in_demo("Apps/Flu Watch"));
+        app.outside.links = made_up_links();
+        app.choose_agents();
+    }, 1.2),
+    ("H1-connect-agents", |app, _| app.dialog = Some(Dialog::Agents), 0.8),
+    ("H2-copilot-switched-on", |app, ctx| app.let_agent_in(ctx, Agent::Copilot, true), 0.6),
+    ("H3-ask", |app, ctx| {
+        app.dialog = None;
+        app.open(ctx, join(&in_demo("Apps/Flu Watch"), "R/plot_weeks.R"));
+        app.agents.draft = "Start the axis at zero and tell me how to check it".into();
+        app.run(ctx, Command::AskAgent);
+    }, 0.9),
+    ("H4-copilot-works", |app, ctx| {
+        app.ask(ctx);
+        app.hear(ctx, 1, Message::Say("I'll look at how the plot is made.".into()));
+        app.hear(ctx, 1, Message::Step("Read R/plot_weeks.R".into()));
+        app.hear(ctx, 1, Message::Step("Searched the files for “geom_line”".into()));
+    }, 0.9),
+    ("H5-copilot-answers", |app, ctx| {
+        let page = std::fs::read_to_string(join(&in_demo("Apps/Flu Watch"), "R/plot_weeks.R")).unwrap();
+        propose(app, ctx, "R/plot_weeks.R", &page.replace("geom_line()", "geom_line() +\n    expand_limits(y = 0)"));
+        app.hear(ctx, 1, Message::Step("Proposed a change to R/plot_weeks.R".into()));
+        app.hear(ctx, 1, Message::Say("The axis starts at zero now. To check it:\n\n- Run the file and look at a quiet week.\n- Compare it with the plot from before.\n\n```r\nplot_weeks(weeks_of(\"North\"))\n```".into()));
+        app.hear(ctx, 1, Message::Done);
+    }, 0.9),
+    ("H6-dark-review", |app, ctx| {
+        app.run(ctx, Command::DarkAppearance);
+        app.run(ctx, Command::ReviewChanges);
+    }, 0.9),
+    ("H7-policy", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        app.review = None;
+        app.hear(ctx, 1, Message::Failed("GitHub Copilot is not signed in. Run “copilot login” in a terminal and ask again. If your organisation has an address of its own at ghe.com, add --host and that address.".into()));
+    }, 0.9),
+    // ---- Variables, tables, reports and notebooks. The R session is the recorded one.
+    ("I0-variables", |app, ctx| {
+        demo();
+        demo_values();
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1280.0, 860.0)));
+        app.run(ctx, Command::LightAppearance);
+        app.settings.animations = false;
+        app.settings.show_agents = false;
+        app.settings.show_files = true;
+        app.agents = Default::default();
+        app.docs.clear();
+        app.sessions.clear();
+        app.open_folder(ctx, in_demo("Apps/Flu Watch"));
+        app.open(ctx, join(&folder(), recording::FILE));
+    }, 1.2),
+    ("I1-variables", |app, ctx| {
+        let again = ctx.clone();
+        app.sessions.push(recording::play(app.workspace.as_ref().unwrap().root.clone(), move || again.request_repaint()));
+        app.results.shown = true;
+        for _ in 0..4 {
+            app.run(ctx, Command::RunStatement);
+            let doc = app.active_doc().unwrap();
+            doc.cursor = doc.jump.clone().unwrap();
+        }
+    }, 1.4),
+    ("I2-table-of-r", |app, _| {
+        app.open_variable(Language::R, "cars");
+        app.table().unwrap().picked = Some((2, 1));
+    }, 1.2),
+    ("I3-file-with-values", |app, ctx| {
+        app.results.shown = false;
+        app.open(ctx, join(&in_demo("Apps/Flu Watch"), "data/encounters.csv"));
+    }, 1.6),
+    ("I4-sorted-and-picked", |app, _| {
+        let table = app.table().unwrap();
+        table.sort(5);
+        table.sort(5);
+        table.order.holding = "harbour".into();
+        table.picked = Some((4, 5));
+    }, 1.2),
+    ("I5-dark-table", |app, ctx| app.run(ctx, Command::DarkAppearance), 0.8),
+    ("I6-report", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        app.close_table(app.table.unwrap_or_default());
+        app.docs.clear();
+        app.open(ctx, join(&in_demo("Apps/Flu Watch"), "winter.qmd"));
+    }, 1.2),
+    ("I7-report-in-dark", |app, ctx| app.run(ctx, Command::DarkAppearance), 0.8),
+    ("I8-notebook", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        app.open(ctx, join(&in_demo("Apps/Flu Watch"), "waiting-times.ipynb"));
+    }, 1.2),
+    ("J0-terminal", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        app.settings.animations = false;
+        app.settings.show_agents = false;
+        app.docs.clear();
+        app.open(ctx, join(&in_demo("Apps/Flu Watch"), "R/plot_weeks.R"));
+        app.settings.show_files = true;
+        app.open_folder(ctx, in_demo("Apps/Flu Watch"));
+        let mut terminal = Terminal::pretend(9001, "PowerShell");
+        terminal.start.folder = Some(in_demo("Apps/Flu Watch"));
+        terminal.print(SHELL);
+        app.terminals = vec![terminal];
+        app.go_to_terminal(9001);
+    }, 1.2),
+    ("J1-program-in-terminal", |app, _| {
+        let mut terminal = Terminal::pretend(9002, "PowerShell");
+        terminal.print(PROGRAM);
+        app.terminals.push(terminal);
+        app.go_to_terminal(9002);
+    }, 1.0),
+    ("J2-terminal-in-dark", |app, ctx| app.run(ctx, Command::DarkAppearance), 0.8),
+    ("J3-shell-in-dark", |app, _| app.go_to_terminal(9001), 0.8),
+    ("J4-paste-lines", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        app.paste_into_terminal("cd data\nRscript clean.R\nRscript weeks.R\n".into(), false);
+    }, 0.8),
+    // ---- Servers. A shell on this computer takes the place of one, and nothing connects anywhere.
+    ("K0-open-on-a-server", |app, ctx| {
+        demo();
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1280.0, 860.0)));
+        app.run(ctx, Command::LightAppearance);
+        app.settings.animations = false;
+        app.settings.show_agents = false;
+        app.docs.clear();
+        app.terminals.clear();
+        app.results.shown = false;
+        app.open_folder(ctx, in_demo("Apps/Flu Watch"));
+        app.servers.pretend = Some(|host| crate::ssh::fake(host).ok_or("no shell".into()));
+        app.settings.servers = vec![Spot { host: "server01".into(), folder: "/srv/projects/flu-watch".into() }, Spot { host: "server02".into(), folder: "/srv/projects/air-quality".into() }];
+        app.run(ctx, Command::OpenServer);
+        app.servers.names = vec!["server02".into(), "connect-test".into(), "gpu-box".into()];
+    }, 1.2),
+    ("K1-password", |app, ctx| {
+        ssh_asks(app, ctx, "ana@server01's password: ");
+        app.servers.questions[0].typed = "made up".into();
+    }, 0.9),
+    ("K2-unknown-server", |app, ctx| {
+        app.answer_ssh(Some("made up".into()));
+        app.run(ctx, Command::DarkAppearance);
+        ssh_asks(app, ctx, "The authenticity of host 'server01 (10.20.30.40)' can't be established.\nED25519 key fingerprint is SHA256:4YdQm1mB7vYk0iTzWcXo9sR2uJhNfLpAeGtKqVbDx8E.\nThis key is not known by any other names.\nAre you sure you want to continue connecting (yes/no/[fingerprint])? ");
+    }, 0.9),
+    ("K3-not-connected", |app, ctx| {
+        app.answer_ssh(Some("yes".into()));
+        app.run(ctx, Command::LightAppearance);
+        app.servers.pretend = Some(|_| Err("ssh: connect to host server01 port 22: Connection timed out".into()));
+        app.connect(ctx, Door { host: "server01".into(), folder: "/srv/projects/flu-watch".into(), ..Default::default() });
+    }, 0.9),
+    ("K4-folder-on-a-server", |app, ctx| {
+        app.servers.pretend = Some(|host| crate::ssh::fake(host).ok_or("no shell".into()));
+        app.connect(ctx, Door { host: "server01".into(), folder: in_demo("Apps/Flu Watch").replace('\\', "/"), ..Default::default() });
+    }, 4.0),
+    ("K5-page-on-a-server", |app, ctx| {
+        let w = app.workspace.as_ref().unwrap();
+        let path = w.machine.join(&w.root, "R/plot_weeks.R");
+        app.open(ctx, path);
+    }, 1.8),
+    ("K6-start-r-there", |app, _| {
+        let code = Code { text: "1".into(), file: "x.R".into(), line: 0, scope: crate::session::Scope::Part };
+        app.offer(Starting { language: Language::R, programs: vec!["/opt/R/4.5.1/bin/R".into(), "/usr/bin/R".into()], chosen: 0, host: Some("server01".into()), typed: String::new(), code: vec![code] });
+    }, 0.8),
+    ("K7-welcome-with-servers", |app, ctx| {
+        app.dialog = None;
+        app.docs.clear();
+        app.active = None;
+        app.settings.servers = vec![Spot { host: "server01".into(), folder: "/srv/projects/flu-watch".into() }, Spot { host: "server02".into(), folder: "/srv/projects/air-quality".into() }];
+        app.run(ctx, Command::CloseFolder);
+    }, 0.9),
+    ("L0-breakpoints", |app, ctx| {
+        demo_scripts();
+        app.run(ctx, Command::LightAppearance);
+        app.dialog = None;
+        app.settings.show_agents = false;
+        app.settings.show_files = true;
+        app.open_folder(ctx, in_demo("Apps/Weekly Visits"));
+        app.open(ctx, in_demo("Apps/Weekly Visits/scripts/02-clean.R"));
+    }, 3.0),
+    ("L1-paused", |app, ctx| {
+        demo_debugging(app, ctx, Language::R, "02-clean.R", &[
+            "\u{1e}paused stop\\n6\\tremove_twice\\t{here}\\n10\\t\\t{here}",
+            "\u{1e}names table\\tvisits\\tdata.frame\\t5,210 × 4\\tdate, number, reason, clinic\\t\\nvalues\\tkey\\tcharacter\\t5,210\\t\"north 2026-10-05 1\", …\\t",
+        ]);
+        app.settings.show_variables = true;
+        let id = app.active.unwrap();
+        app.toggle_breakpoint(ctx, id, 5);
+        app.toggle_breakpoint(ctx, id, 10);
+        app.offer_condition(id, 10);
+        if let Some(Dialog::Condition(mut to)) = app.dialog.take() {
+            to.text = "before > 5000".into();
+            app.set_condition(to);
+        }
+        app.run(ctx, Command::DebugFile);
+    }, 1.4),
+    ("L2-paused-dark", |app, ctx| {
+        app.run(ctx, Command::DarkAppearance);
+        app.run_code(ctx, Language::R, Code { text: "sum(duplicated(key))".into(), file: "prompt".into(), line: 0, scope: crate::session::Scope::Part });
+        app.choose_frame(ctx, Language::R, 1);
+    }, 1.0),
+    ("L3-condition", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        let id = app.active.unwrap();
+        app.offer_condition(id, 10);
+    }, 0.9),
+    ("L4-error", |app, ctx| {
+        app.dialog = None;
+        app.end_sessions();
+        app.debugging.files.clear();
+        app.open(ctx, in_demo("Apps/Weekly Visits/scripts/03-count.py"));
+    }, 0.9),
+    ("L5-error", |app, ctx| {
+        demo_debugging(app, ctx, Language::Python, "03-count.py", &[
+            "\u{1e}error Traceback (most recent call last):\\n  File \"03-count.py\", line 22, in <module>\\n    print(higher_than_usual(count(visits), 40))\\n  File \"03-count.py\", line 10, in count\\n    weeks[visit[\"clinic\"], visit[\"week\"]] += 1\\nKeyError: 'week'\n\u{1e}paused error\\n10\\tcount\\t{here}\\n17\\t\\t{here}",
+            "\u{1e}names value\\tvisits\\tlist\\t5210\\t{'clinic': 'north'}, …\\t\\nvalue\\tweeks\\tCounter\\t41\\t\\t\\nvalue\\tvisit\\tdict\\t2\\t'clinic', 'date'\\t",
+        ]);
+        app.run(ctx, Command::DebugFile);
+    }, 1.2),
+    ("L6-narrow", |app, ctx| {
+        app.settings.show_files = false;
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(eframe::egui::vec2(600.0, 760.0)));
+    }, 1.2),
+    ("M0-proposal", |app, ctx| {
+        demo();
+        let project = in_demo("Apps/Flu Watch");
+        let tests = PathBuf::from(&project).join("tests/testthat");
+        _ = std::fs::create_dir_all(&tests).and_then(|()| std::fs::write(tests.join("test-weeks.R"), "test_that(\"weeks start on Monday\", {})\n"));
+        let r = PathBuf::from(in_demo("R/bin/x64/Rterm.exe"));
+        _ = std::fs::create_dir_all(r.parent().expect("a folder")).and_then(|()| std::fs::write(&r, "not a program"));
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1360.0, 860.0)));
+        app.run(ctx, Command::LightAppearance);
+        app.settings.show_files = true;
+        app.settings.show_agents = true;
+        app.settings.use_program(Language::R, &project, &in_demo("R/bin/x64/Rterm.exe"));
+        app.open_folder(ctx, project);
+        app.agents.tasks.clear();
+        app.agents.current = None;
+        app.checks.folder = Some(PathBuf::from(in_demo("Copies")));
+        app.checks.runner = Some(pretend_tests(&[]));
+        app.receive(ctx, made_up_letters());
+    }, 2.6),
+    ("M1-not-tested", |app, ctx| app.run(ctx, Command::ReviewChanges), 1.2),
+    ("M2-tests-pass", |app, ctx| press_tests(app, ctx, &[]), 1.6),
+    ("M3-tests-fail", |app, ctx| press_tests(app, ctx, FAILING), 1.6),
+    ("M4-tests-fail-dark", |app, ctx| app.run(ctx, Command::DarkAppearance), 1.0),
+    ("M5-tests-pass-dark", |app, ctx| press_tests(app, ctx, &[]), 1.6),
+    ("M6-mistake", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        if let Some(task) = app.agents.tasks.last_mut() {
+            task.checks.tests = None;
+            task.checks.wrong = vec![crate::checks::Fault { file: "R/weeks_of.R".into(), line: 4, text: "unexpected symbol".into() }];
+        }
+    }, 1.0),
+    ("M7-tests-narrow", |app, ctx| {
+        app.settings.show_files = false;
+        app.settings.show_agents = false;
+        if let Some(task) = app.agents.tasks.last_mut() {
+            task.checks.wrong.clear();
+        }
+        press_tests(app, ctx, FAILING);
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(620.0, 860.0)));
+    }, 1.6),
+    // The specification of an epic
+    ("N0-board-again", |app, ctx| {
+        demo_board();
+        let page = "# Report\n\n## What is it for?\n\nThe three clinics see on Monday morning how last week went, before they plan the next one.\n\n## What does it do?\n\n- One line for each clinic, and last winter in grey behind it\n- A sentence on top that says what changed\n- The number of visits that were entered twice and left out\n\n## What does it leave out?\n\n- No forecast\n- Nothing about single patients, not even as an example\n\n## What is still open?\n\n- Do weeks start on Sunday or on Monday?\n";
+        _ = std::fs::write(in_demo("Apps/Flu Report/board/FR-4-spec.md"), page);
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1280.0, 860.0)));
+        app.run(ctx, Command::LightAppearance);
+        app.settings.show_files = true;
+        app.settings.show_agents = false;
+        app.planning.next = true;
+        app.open_folder(ctx, in_demo("Apps/Flu Report"));
+    }, 2.5),
+    ("N1-epic", |app, _| app.planning.only = Some("FR-4".into()), 0.7),
+    ("N2-epic-without-a-page", |app, _| app.planning.only = Some("FR-3".into()), 0.7),
+    ("N3-specification", |app, ctx| app.open_spec(ctx, "FR-4"), 1.2),
+    ("N4-specification-dark", |app, ctx| {
+        app.run(ctx, Command::DarkAppearance);
+        app.agents.connected = vec![Agent::Claude];
+        app.say_to_agent(ctx, crate::spec::plan_it("FR-4"));
+    }, 0.9),
+    ("N5-epic-dark", |app, _| {
+        app.planning.shown = true;
+        app.planning.only = Some("FR-4".into());
+    }, 0.8),
+    ("N6-epic-sheet", |app, _| app.open_card("FR-4"), 0.8),
+    // What agents proposed, and what the user decided
+    ("O0-history", |app, ctx| {
+        app.dialog = None;
+        app.run(ctx, Command::LightAppearance);
+        app.settings.show_agents = false;
+        app.show_history(ctx, None);
+        app.finish_looking_back(made_up_history());
+    }, 0.8),
+    ("O1-accepted", |app, _| app.past.open = Some(0), 0.7),
+    ("O2-rejected-dark", |app, ctx| {
+        app.run(ctx, Command::DarkAppearance);
+        app.past.open = Some(1);
+    }, 0.7),
+    ("O3-history-of-a-task", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        app.show_board(ctx);
+        app.open_card("FR-7");
+    }, 0.8),
+    ("O4-all-narrow", |app, ctx| {
+        app.dialog = None;
+        app.show_history(ctx, None);
+        app.finish_looking_back(made_up_history());
+        app.past.everywhere = true;
+        app.settings.show_files = false;
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(620.0, 700.0)));
+    }, 0.9),
+    // An agent on a server
+    ("P0-look-for-an-agent", |app, ctx| {
+        demo_board();
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1360.0, 860.0)));
+        app.run(ctx, Command::LightAppearance);
+        app.settings.show_files = true;
+        app.settings.show_agents = false;
+        // The plot is there by now, so this one can begin.
+        _ = std::fs::write(in_demo("Apps/Flu Report/board/FR-9.md"), "---\nkind: task\npart of: FR-4\norder: 1\n---\n\n# Compare with last winter\n\nStart from `scripts/01-load.R`.\n\n## Done when\n\n- [ ] Both winters are in one plot\n- [ ] Weeks line up\n");
+        app.open_folder(ctx, in_demo("Apps/Flu Report"));
+        app.meet_agent();
+        if let Some(Dialog::Meeting(meeting)) = &mut app.dialog {
+            meeting.address = "agents.example.org".into();
+        }
+    }, 2.5),
+    ("P1-its-card", |app, _| {
+        if let Some(Dialog::Meeting(meeting)) = &mut app.dialog {
+            meeting.found = Some(made_up_agent());
+        }
+    }, 0.7),
+    ("P2-task", |app, _| {
+        app.settings.elsewhere = vec![made_up_agent()];
+        app.open_card("FR-9");
+    }, 0.8),
+    ("P3-what-it-gets", |app, ctx| app.offer_errand(ctx, "FR-9", made_up_agent()), 0.9),
+    ("P4-word-by-word", |app, ctx| {
+        if let Some(Dialog::Packing(mut packing)) = app.dialog.take() {
+            packing.words = "Use the colours that the report has already.".into();
+            packing.showing = true;
+            app.preview_errand(ctx, &mut packing);
+            app.dialog = Some(Dialog::Packing(packing));
+        }
+    }, 0.9),
+    ("P5-word-by-word-dark", |app, ctx| app.run(ctx, Command::DarkAppearance), 0.6),
+    ("P6-question-dark", |app, ctx| {
+        app.dialog = None;
+        app.agents.tasks.clear();
+        app.settings.show_agents = true;
+        let id = app.agents.begin(crate::agent::Who::Elsewhere(made_up_agent()), crate::machine::Machine::Local, in_demo("Apps/Flu Report"), "FR-9 Compare with last winter".into());
+        app.agents.current = Some(id);
+        if let Some(task) = app.agents.task(id) {
+            use crate::agent::Entry;
+            task.card = Some("FR-9".into());
+            task.entries = vec![
+                Entry::You("FR-9 Compare with last winter\n\nUse the colours that the report has already.".into()),
+                Entry::Step("Gets the task and its specification, with 01-load.R".into()),
+                Entry::Agent("Last winter has 53 weeks and this one has 52. Should week 53 be left out, or should it stand alone at the end?".into()),
+            ];
+            (task.working, task.asks) = (false, true);
+        }
+        app.show_board(ctx);
+    }, 0.9),
+    ("P7-question", |app, ctx| app.run(ctx, Command::LightAppearance), 0.6),
+    ("P8-integrations", |app, ctx| {
+        app.settings.show_agents = false;
+        app.run(ctx, Command::ShowIntegrations);
+    }, 0.9),
+    ("P9-what-it-gets-narrow", |app, ctx| {
+        app.settings.show_files = false;
+        app.show_board(ctx);
+        app.offer_errand(ctx, "FR-9", made_up_agent());
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(620.0, 700.0)));
+    }, 1.0),
+];
+
+/// Nobody is asked for this card: it stands here.
+fn made_up_agent() -> crate::a2a::Contact {
+    let card = serde_json::json!({
+        "name": "Plot Agent",
+        "description": "Draws and checks plots in R for reports about public health.",
+        "version": "2.1.0",
+        "provider": { "organization": "Data Team", "url": "https://example.org" },
+        "supportedInterfaces": [{ "url": "https://agents.example.org/a2a", "protocolBinding": "JSONRPC", "protocolVersion": "1.0" }],
+        "capabilities": {},
+        "securitySchemes": { "token": { "httpAuthSecurityScheme": { "scheme": "Bearer" } } },
+        "securityRequirements": [{ "schemes": { "token": { "list": [] } } }],
+        "defaultInputModes": ["text/plain"],
+        "defaultOutputModes": ["text/plain"],
+        "skills": [{ "id": "r", "name": "Draw plots", "description": "", "tags": [] }, { "id": "t", "name": "Write tests", "description": "", "tags": [] }],
+    });
+    crate::a2a::read_card(&card, "https://agents.example.org/.well-known/agent-card.json").expect("a card")
+}
+
+fn made_up_history() -> Vec<history::Entry> {
+    use crate::history::{Decision, Entry, Sort};
+    let now = chrono::Local::now();
+    let entry = |hours: i64, agent: &str, task: Option<(&str, &str)>, sort, name: &str, why: &str, before: &str, after: &str, checks: Option<&str>, decision| {
+        let lines = crate::agent::compare(before, after);
+        let count = |kind| lines.iter().filter(|l| l.kind == kind).count();
+        let sign = |kind| match kind {
+            crate::agent::Kind::Added => '+',
+            crate::agent::Kind::Removed => '-',
+            crate::agent::Kind::Same => '=',
+            crate::agent::Kind::Gap => '~',
+        };
+        Entry {
+            when: (now - chrono::Duration::hours(hours)).to_rfc3339(),
+            root: in_demo("Apps/Flu Report"),
+            agent: agent.into(),
+            task: task.map(|(k, t)| (k.into(), t.into())),
+            sort,
+            name: name.into(),
+            why: vec![why.into()],
+            added: count(crate::agent::Kind::Added),
+            removed: count(crate::agent::Kind::Removed),
+            lines: lines.iter().map(|l| (sign(l.kind), l.number, l.text.clone())).collect(),
+            checks: checks.map(str::to_owned),
+            decision,
+            by: "Ana".into(),
+        }
+    };
+    let plot = "plot_weeks <- function(visits) {\n  ggplot(visits, aes(week, count, colour = clinic)) +\n    geom_line()\n}\n";
+    let seven = Some(("FR-7", "Plot visits for every week"));
+    let six = Some(("FR-6", "Remove visits that were entered twice"));
+    vec![
+        entry(0, "Codex", seven, Sort::Change, "R/plot_weeks.R", "The lines have names now, so nobody has to look for a colour in the legend.", plot, &plot.replace("geom_line()\n", "geom_line() +\n    label_lines(visits)\n"), Some("All 42 tests pass with this change."), Decision::Accepted),
+        entry(1, "Codex", seven, Sort::NewFile, "R/theme_flu.R", "A theme of its own makes all plots look alike.", "", "theme_flu <- function() {\n  theme_dark() + theme(legend.position = \"none\")\n}\n", Some("3 of 42 tests fail with this change."), Decision::Rejected),
+        entry(26, "Claude Code", six, Sort::Change, "scripts/02-clean.R", "Some visits arrive again on Mondays. This keeps the first entry.", "visits <- load()\n", "visits <- load()\nvisits <- visits[!duplicated(visits$id), ]\n", Some("All 41 tests pass with this change."), Decision::Accepted),
+        entry(27, "Claude Code", six, Sort::Change, "scripts/01-load.R", "Read the third clinic too.", "a\n", "b\n", None, Decision::Unfit("You wanted this, but the file had changed since.".into())),
+        entry(27, "Claude Code", None, Sort::Note, "Visits that arrive twice", "The next project with data from this clinic will meet them as well.", "", "The clinic in the north sends some visits again on Mondays.\n", None, Decision::Accepted),
+        entry(52, "Claude Code", None, Sort::Plan, "Plan with 6 items", "Data first, and a first page after one week.", "", "Milestone: A first report\nEpic: Data\nEpic: Report\nTask: Load the visits of three clinics\n", None, Decision::Accepted),
+    ]
+}
+
+const FAILING: &[&str] = &[
+    "test\tfailed\ta week without visits stays in the plot\ttests/testthat/test-weeks.R\t18\t`rows` (`actual`) is not equal to 52 (`expected`).\\n\\n  `actual`: 51\\n`expected`: 52",
+    "test\tfailed\tthe north clinic counts once\ttests/testthat/test-weeks.R\t31\t1 is not 2",
+];
+
+fn press_tests(app: &mut App, ctx: &Context, failing: &'static [&'static str]) {
+    app.checks.runner = Some(pretend_tests(failing));
+    if let Some(id) = app.review {
+        app.test_changes(ctx, id);
+    }
+}
+
+/// Tests with results that are made up. The last one of those that fail has failed before.
+fn pretend_tests(failing: &'static [&'static str]) -> crate::checks::Runner {
+    Arc::new(move |job, _, hear| {
+        if job.copy.is_none() {
+            return Ok(());
+        }
+        hear("tool\ttestthat 3.3.2, R 4.6.2");
+        if job.lines.iter().any(|l| l.starts_with("only")) {
+            failing.last().into_iter().for_each(|f| hear(f));
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        for i in 0..42 - failing.len() {
+            hear(&format!("test\tpassed\ttest {i}\ttests/testthat/test-weeks.R\t{i}\t"));
+        }
+        failing.iter().for_each(|f| hear(f));
+        if !failing.is_empty() {
+            hear("remark\tR/weeks_of.R\t3\tKeep lines shorter than 80 characters.");
+        }
+        Ok(())
+    })
+}
+
+/// A session that is about to pause, with what it says then and what variables there are.
+fn demo_debugging(app: &mut App, ctx: &Context, language: Language, file: &str, says: &'static [&'static str]) {
+    use std::io::{BufRead, BufReader, Write, pipe};
+    let (requests, input) = pipe().expect("a pipe can be made");
+    let (output, mut replies) = pipe().expect("a pipe can be made");
+    let folder = in_demo("Apps/Weekly Visits");
+    let here = app.docs.iter().filter_map(|d| d.path.clone()).find(|p| p.ends_with(file)).unwrap_or_default().replace('\\', "\\\\");
+    std::thread::spawn(move || {
+        _ = writeln!(replies, "\u{1e}ready {}", if language == Language::R { "4.6.2" } else { "3.14.11" });
+        for request in BufReader::new(requests).lines().map_while(Result::ok) {
+            let fields: Vec<&str> = request.split('\t').collect();
+            _ = match fields.get(1).copied() {
+                Some("debug") => writeln!(replies, "{}", says[0].replace("{here}", &here)),
+                Some("names") => writeln!(replies, "{}", says[1]),
+                Some("part") => writeln!(replies, "[1] 41\n\u{1e}done {}", fields[0]),
+                _ => Ok(()),
+            };
+        }
+    });
+    let ctx = ctx.clone();
+    app.sessions.retain(|s| s.language != language);
+    app.sessions.push(crate::session::Session::pretend(language, folder, input, output, move || ctx.request_repaint()));
+}
+
+/// A file with made-up visits to made-up clinics.
+fn demo_values() {
+    let mut text = String::from("visit,week,clinic,reason,age group,waited (min),comes back\n");
+    let mut seed = 7u32;
+    let mut roll = |n: u32| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        (seed >> 16) % n
+    };
+    for i in 1..=48_210 {
+        let clinic = ["North", "Harbour", "Old Town", "Riverside", "University"][roll(5) as usize];
+        let reason = ["Flu shot", "Fever", "Cough", "Check-up", "Flu, suspected"][roll(5) as usize];
+        let reason = if reason.contains(',') { format!("\"{reason}\"") } else { reason.into() };
+        let age = ["0–4", "5–17", "18–49", "50–64", "65+"][roll(5) as usize];
+        let waited = if roll(20) == 0 { String::new() } else { (3 + roll(40) + roll(60)).to_string() };
+        text += &format!("{i},{},{clinic},{reason},{age},{waited},{}\n", 1 + i / 928, ["yes", "no"][roll(2) as usize]);
+    }
+    std::fs::write(in_demo("Apps/Flu Watch/data/encounters.csv"), text).expect("the demo can be written");
+    let report = "---\ntitle: Flu This Winter\nformat: html\n---\n\n# Flu this winter\n\nEvery week the clinics report how many people came with a fever. This page shows where the season stands.\n\n```{r}\n#| label: weeks\nvisits <- read.csv(\"data/encounters.csv\")\nweeks <- aggregate(visit ~ week, visits, length)\n```\n\nThe number of visits per week says more than any single day:\n\n```{r, fig.height=3}\nplot(weeks, type = \"l\", col = \"steelblue\")\n```\n\nThe forecast takes a few minutes, so it only runs by hand.\n\n```{r, eval=FALSE}\nsource(\"R/forecast.R\")\n```\n";
+    std::fs::write(in_demo("Apps/Flu Watch/winter.qmd"), report).expect("the demo can be written");
+    let cell = |kind: &str, text: &str| {
+        let mut cell = serde_json::json!({ "cell_type": kind, "metadata": {}, "source": text.split_inclusive('\n').collect::<Vec<_>>() });
+        if kind == "code" {
+            cell["outputs"] = serde_json::json!([]);
+            cell["execution_count"] = serde_json::Value::Null;
+        }
+        cell
+    };
+    let cells = [
+        cell("markdown", "# Waiting times\n\nHow long do people wait, and does it differ between the clinics?"),
+        cell("code", "import pandas as pd\n\nvisits = pd.read_csv(\"data/encounters.csv\")\nvisits.shape"),
+        cell("markdown", "Half of all people wait shorter than the **median**, so a few very long waits don't change it."),
+        cell("code", "waits = visits.groupby(\"clinic\")[\"waited (min)\"].median()\nwaits.sort_values()"),
+        cell("code", "waits.plot.barh(color=\"steelblue\")"),
+    ];
+    let python = serde_json::json!({ "language_info": { "name": "python" } });
+    let notebook = serde_json::json!({ "cells": cells, "metadata": python, "nbformat": 4, "nbformat_minor": 5 });
+    std::fs::write(in_demo("Apps/Flu Watch/waiting-times.ipynb"), serde_json::to_string_pretty(&notebook).unwrap()).expect("the demo can be written");
+}
+
+/// A change that the agent of the first task proposes.
+fn propose(app: &mut App, ctx: &Context, name: &str, text: &str) {
+    let task = &app.agents.tasks[0];
+    let what = What::File { name: name.into(), text: text.into() };
+    let letter = Letter { id: format!("0000000001-{}-{name}", task.token), agent: task.who.name().into(), by: Some(task.token.clone()), root: task.root.clone(), why: String::new(), task: None, what, answer: Answer::Waiting, checks: None };
+    app.receive(ctx, vec![letter]);
+}
+
+/// A pretend language server for the small project.
+fn demo_help(app: &mut App, ctx: &Context) {
+    app.run(ctx, Command::LightAppearance);
+    app.find = None;
+    app.beside = None;
+    let folder = app.workspace.as_ref().unwrap().root.clone();
+    app.pretend_help(ctx, Language::Python, &folder);
+    app.open(ctx, in_demo("Apps/Weekly Visits/scripts/03-count.py"));
+}
+
+fn put_cursor(app: &mut App, before: &str) {
+    let doc = app.active_doc().expect("a document is open");
+    let at = doc.text.find(before).map_or(0, |b| doc.text[..b].chars().count()) + 3;
+    doc.cursor = at..at;
+    doc.jump = Some(at..at);
+}
+
+/// Write something behind a text, as if somebody had typed it.
+fn type_at(app: &mut App, after: &str, new: &str) {
+    let doc = app.active_doc().expect("a document is open");
+    let byte = doc.text.find(after).expect("the text is there") + after.len();
+    let byte = if new.starts_with(' ') { doc.text[..byte].rfind('\n').expect("not the first line") + 1 } else { byte };
+    doc.text.insert_str(byte, new);
+    let at = doc.text[..byte + new.len()].chars().count();
+    doc.touch();
+    doc.cursor = at..at;
+    doc.jump = Some(at..at);
+    doc.focus = true;
+}
+
+/// A small project with a few scripts. The numbers in it are made up.
+fn demo_scripts() {
+    let files = [
+        ("README.md", "# Weekly Visits\n\nCounts the visits of every clinic for each week, and marks weeks that are higher than usual.\n\n## Steps\n\n1. `01-load.R` reads the files that the clinics send.\n2. `02-clean.R` removes visits that a clinic sent twice.\n3. `03-count.py` counts them for each week.\n"),
+        ("scripts/01-load.R", "# Read one file for each clinic.\nread_clinic <- function(name) {\n  path <- file.path(\"data\", \"raw\", paste0(name, \".csv\"))\n  visits <- read.csv(path)\n  visits$clinic <- name\n  visits\n}\n\nclinics <- c(\"north\", \"harbour\", \"hill\")\nvisits <- do.call(rbind, lapply(clinics, read_clinic))\n"),
+        ("scripts/02-clean.R", "source(\"scripts/01-load.R\")\n\n# The clinic in the north sends some visits again on Mondays.\nremove_twice <- function(visits) {\n  key <- paste(visits$clinic, visits$date, visits$number)\n  visits[!duplicated(key), ]\n}\n\nbefore <- nrow(visits)\nvisits <- remove_twice(visits)\nmessage(before - nrow(visits), \" visits were there twice\")\n\nvisits$week <- as.integer(format(as.Date(visits$date), \"%V\"))\nby_clinic <- aggregate(number ~ clinic + week, data = visits, FUN = length)\n"),
+        ("scripts/03-count.py", "\"\"\"Count the visits of each clinic for every week.\"\"\"\n\nfrom collections import Counter\n\n\ndef count(visits):\n    \"\"\"Return the number of visits for each clinic and week.\"\"\"\n    weeks = Counter()\n    for visit in visits:\n        weeks[visit[\"clinic\"], visit[\"week\"]] += 1\n    return weeks\n\n\ndef higher_than_usual(weeks, usual):\n    \"\"\"Find weeks with more than one and a half times the usual visits.\"\"\"\n    return [week for week, visits in weeks.items() if visits > 1.5 * usual]\n"),
+    ];
+    for (name, text) in files {
+        let path = PathBuf::from(in_demo("Apps/Weekly Visits")).join(name);
+        std::fs::create_dir_all(path.parent().expect("a folder")).and_then(|()| std::fs::write(&path, text)).expect("the demo can be written");
+    }
+}
+
+/// Every kind once, in every state. None of the services exists.
+fn made_up_integrations(app: &mut App) {
+    use integrations::{Integration, Kind::{Key, Login, OAuth, Other}, made_up};
+    let here = in_demo("Apps/Flu Report");
+    let other = in_demo("Together/Vaccine Uptake");
+    let names = |all: &[&str]| all.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+    let one = |id: &str, name: &str, kind, variables: &[&str], everywhere: bool, projects: &[&String]| Integration {
+        id: id.into(),
+        name: name.into(),
+        kind,
+        variables: names(variables),
+        provider: (kind == OAuth).then(|| oauth::Provider { address: "https://login.example.org".into(), client: "chevron".into(), ..Default::default() }),
+        everywhere,
+        projects: projects.iter().map(|p| (*p).clone()).collect(),
+    };
+    let day = 24 * 60 * 60;
+    let redcap = one("redcap", "REDCap", Key, &["REDCAP_API_KEY", "REDCAP_URL"], false, &[&here, &other]);
+    made_up(&redcap, &[("REDCAP_URL", "https://redcap.example.org/api/")], None, false);
+    let warehouse = one("warehouse", "Data Warehouse", Login, &["WAREHOUSE_USER", "WAREHOUSE_PASSWORD", "WAREHOUSE_SERVER"], true, &[]);
+    made_up(&warehouse, &[("WAREHOUSE_USER", "areyes"), ("WAREHOUSE_SERVER", "warehouse.example.org")], None, false);
+    let graph = one("graph", "Microsoft Graph", OAuth, &["GRAPH_ACCESS_TOKEN"], false, &[&here]);
+    made_up(&graph, &[], Some(oauth::now() + 3000), true);
+    let census = one("census", "Census", Other, &["CENSUS_API_KEY"], false, &[&other]);
+    made_up(&census, &[], None, false);
+    let survey = one("survey", "Survey Tool", OAuth, &["SURVEY_ACCESS_TOKEN"], false, &[&here]);
+    made_up(&survey, &[], Some(oauth::now() - day), false);
+    app.settings.integrations = vec![redcap, warehouse, graph, census, survey];
+    app.settings.accounts = made_up_accounts();
+    app.settings.accounts.pop();
+    app.settings.connect = Some(("https://connect.example.org".into(), "areyes".into()));
+}
+
+/// A plan as large as they get in a department that has used the same tool for years.
+fn demo_large() -> String {
+    let root = in_demo("Large/Warehouse");
+    // Made by an earlier round of pictures.
+    _ = std::fs::remove_dir_all(&root);
+    let board = PathBuf::from(&root).join("board");
+    std::fs::create_dir_all(&board).expect("the demo can be written");
+    let write = |number: usize, head: String, title: String| std::fs::write(board.join(format!("WA-{number}.md")), format!("---\n{head}\norder: {number}\n---\n\n# {title}\n")).expect("the demo can be written");
+    let topics = ["Claims", "Members", "Providers", "Pharmacy", "Laboratory", "Referrals", "Quality", "Finance"];
+    (1..=9).for_each(|i| write(i, format!("kind: milestone\ndue: 2027-0{i}-15"), format!("Release {i}")));
+    (0..60).for_each(|i| write(i + 10, format!("kind: epic\npart of: WA-{}", i % 9 + 1), format!("{} {}", topics[i % 8], ["loading", "checks", "history", "reports"][i / 8 % 4])));
+    for i in 0..500 {
+        let state = ["to do", "done", "doing", "done", "review", "done", "done"][i % 7];
+        write(i + 70, format!("kind: task\nstate: {state}\npart of: WA-{}\nwho: {}", i % 60 + 10, ["Ana Reyes", "Bo Li", "Sam Okafor"][i % 3]), format!("{} table {}", topics[i % 8], i / 8 + 1));
+    }
+    root
+}
+
+fn made_up_accounts() -> Vec<Account> {
+    let account = |service, server: &str| Account { service, server: server.into(), user: "Ana Reyes".into() };
+    vec![account(Service::Azure, "https://dev.azure.com/example"), account(Service::Wrike, "https://www.wrike.com"), account(Service::Tdx, "https://example.teamdynamix.com/TDWebApi")]
+}
+
+/// A few projects with plans in different places. Everything about them is invented.
+fn demo_together(app: &mut App) {
+    use crate::board::{self, Item, Kind::{self, Epic, Milestone, Task}, State::{self, Doing, Done, Review, ToDo}};
+    use crate::source::{self, Source};
+    let top = in_demo("Together");
+    // Made by an earlier round of pictures.
+    _ = std::fs::remove_dir_all(&top);
+    let day = |days: i64| (chrono::Local::now().date_naive() + chrono::Duration::days(days)).to_string();
+    let service = |service: Service, id: &str, name: &str| {
+        let server = made_up_accounts().into_iter().find(|a| a.service == service).unwrap().server;
+        Some(Source { service, server, id: id.into(), name: name.into(), everything: false, left_out: Vec::new() })
+    };
+    type Line<'a> = (Kind, State, &'a str, &'a str, Option<i64>, &'a str);
+    let make = |project: &str, letters: &str, from: Option<Source>, lines: &[Line]| {
+        let root = join(&top, project);
+        std::fs::create_dir_all(&root).expect("the demo can be written");
+        std::fs::write(PathBuf::from(&root).join("README.md"), format!("# {project}\n")).expect("the demo can be written");
+        for (i, (kind, state, title, who, due, part_of)) in lines.iter().enumerate() {
+            let number = i + 1;
+            let url = from.as_ref().map(|s| match s.service {
+                Service::Azure => format!("{}/{}/_workitems/edit/{}", s.server, source::escape(&s.name), 4100 + number),
+                Service::Tdx => format!("{}/api/projects/7/plans/{}/tasks/{}", s.server, s.id, 900 + number),
+                Service::Wrike => format!("https://www.wrike.com/open.htm?id={}#IEAA{number}", 7000 + number),
+            });
+            let mut item = Item { kind: *kind, state: *state, title: (*title).into(), order: number as f64, from: url, ..Default::default() };
+            item.who = Some((*who).to_owned()).filter(|w| !w.is_empty());
+            item.part_of = Some((*part_of).to_owned()).filter(|p| !p.is_empty());
+            item.due = due.map(|d| day(d).parse().unwrap());
+            item.seen = if from.is_some() { source::marks(&item).join(" ") } else { String::new() };
+            board::put(&root, &format!("{letters}-{number}"), &item).expect("the demo can be written");
+        }
+        if let Some(from) = from {
+            source::change_sources(&root, |all| all.push(from.clone())).expect("the demo can be written");
+        }
+        root
+    };
+    let flu = make("Flu Report", "FR", service(Service::Azure, "flu", "Flu Report"), &[
+        (Milestone, ToDo, "A first report", "", Some(18), ""),
+        (Epic, ToDo, "Data", "", None, "FR-1"),
+        (Epic, ToDo, "Report", "", None, "FR-1"),
+        (Task, Done, "Load the visits of three clinics", "Ana Reyes", None, "FR-2"),
+        (Task, Review, "Remove visits that were entered twice", "Claude Code", None, "FR-2"),
+        (Task, Doing, "Plot visits for every week", "Codex", Some(9), "FR-3"),
+        (Task, ToDo, "Compare with last winter", "", None, "FR-3"),
+        (Task, ToDo, "Write the first paragraph", "Ana Reyes", Some(12), "FR-3"),
+    ]);
+    make("Clinic Openings", "CO", service(Service::Wrike, "folders/A1", "Clinic Openings"), &[
+        (Milestone, ToDo, "Harbour clinic opens", "", Some(40), ""),
+        (Task, Done, "Agree on the opening hours", "Maria Santos", None, "CO-1"),
+        (Task, Done, "Order the furniture", "Maria Santos", None, "CO-1"),
+        (Task, Done, "Hire two nurses", "Sam Okafor", None, "CO-1"),
+        (Task, Doing, "Connect the phones", "Sam Okafor", Some(-2), "CO-1"),
+        (Task, ToDo, "Tell the neighbours", "Maria Santos", Some(20), "CO-1"),
+    ]);
+    let uptake = make("Vaccine Uptake", "VU", service(Service::Tdx, "20", "Uptake 2027"), &[
+        (Milestone, ToDo, "Numbers for the board meeting", "", Some(-1), ""),
+        (Task, Done, "Collect the counts", "Ana Reyes", None, "VU-1"),
+        (Task, Doing, "Check them against last year", "Ana Reyes", None, "VU-1"),
+        (Task, ToDo, "Make the slides", "Bo Li", None, "VU-1"),
+    ]);
+    make("Weather Station", "WS", None, &[
+        (Milestone, ToDo, "Hourly readings without gaps", "", Some(66), ""),
+        (Task, Done, "Drop readings that came twice", "Claude Code", None, "WS-1"),
+        (Task, Review, "Fill short gaps", "Claude Code", None, "WS-1"),
+        (Task, ToDo, "Mark stations that are silent", "", None, "WS-1"),
+    ]);
+    make("Station Map", "SM", None, &[]);
+    // What the user and an agent changed since then.
+    let change = |root: &str, key: &str, act: &dyn Fn(&mut Item)| board::change(root, key, |i| { act(i); Ok(()) }).expect("the demo can be written");
+    change(&flu, "FR-5", &|i| i.state = Done);
+    change(&flu, "FR-6", &|i| (i.state, i.due) = (Review, Some(day(7).parse().unwrap())));
+    change(&uptake, "VU-4", &|i| i.state = Doing);
+    let new = Item { title: "Add the clinic at the harbour".into(), text: "It opens soon, and its first weeks should not look like a gap.".into(), order: 9.0, part_of: Some("FR-2".into()), points: vec![(false, "It appears in every plot".into())], ..Default::default() };
+    board::add(&flu, "FR", &new).expect("the demo can be written");
+    app.settings.home = Some(top);
+    app.settings.recent.clear();
+    app.settings.name = Some("Ana Reyes".into());
+    app.settings.accounts = made_up_accounts();
+    let roots: Vec<String> = ["Flu Report", "Clinic Openings", "Vaccine Uptake", "Weather Station", "Station Map"].iter().map(|n| in_demo(&format!("Together/{n}"))).collect();
+    app.pretend_updated(&roots);
+    app.projects = roots;
+}
+
+fn made_up_git(app: &mut App, look: Look) {
+    app.front();
+    app.repo.shown = true;
+    app.repo.root = in_demo("Apps/Flu Report");
+    app.repo.look = Some(Ok(look));
+}
+
+/// A project in the middle of its work. Everything on this board is invented.
+fn demo_board() {
+    let items = [
+        ("FR-1", "kind: milestone\ndue: 2027-01-29", "A first report", "Three clinics, one page. Good enough to show at the Monday meeting."),
+        ("FR-2", "kind: milestone\ndue: 2027-03-12", "Every clinic, every week", "It updates itself, and nobody has to start it."),
+        ("FR-3", "kind: epic\npart of: FR-1", "Data", ""),
+        ("FR-4", "kind: epic\npart of: FR-1", "Report", ""),
+        ("FR-5", "kind: task\nstate: done\npart of: FR-3\nwho: Claude Code\norder: 1", "Load the visits of three clinics", ""),
+        ("FR-6", "kind: task\nstate: review\npart of: FR-3\nwho: Claude Code\norder: 2", "Remove visits that were entered twice", "The clinic in the north sends some visits again on Mondays. Keep the first entry.\n\n## Done when\n\n- [x] No visit is there twice\n- [x] A test shows it with ten made-up visits\n- [ ] The report says how many were removed\n\n## Log\n\n- 2026-12-21 09:12 Claude Code: Started\n- 2026-12-21 09:31 Claude Code: Duplicates are gone. 41 of 5,210 visits were entered twice.\n- 2026-12-21 10:05 Ana: Please also say so in the report."),
+        ("FR-7", "kind: task\nstate: doing\npart of: FR-4\nwho: Codex\norder: 1", "Plot visits for every week", "\n## Done when\n\n- [x] One line for each clinic\n- [ ] The lines have labels"),
+        ("FR-8", "kind: task\nstate: doing\npart of: FR-4\nwho: Ana\ndue: 2027-01-15\norder: 2", "Write the first paragraph", ""),
+        ("FR-9", "kind: task\npart of: FR-4\nafter: FR-7\norder: 1", "Compare with last winter", "\n## Done when\n\n- [ ] Both winters are in one plot\n- [ ] Weeks line up"),
+        ("FR-10", "kind: task\npart of: FR-3\norder: 2", "Add the clinic at the harbour", ""),
+        ("FR-11", "kind: task\npart of: FR-2\nafter: FR-10\norder: 3", "Run the report every Monday morning", ""),
+        ("FR-12", "kind: task\nstate: done\npart of: FR-3\nwho: Ana\norder: 2", "Agree on which visits count", ""),
+    ];
+    let files = items.iter().map(|(key, head, title, text)| (format!("Apps/Flu Report/board/{key}.md"), format!("---\n{head}\n---\n\n# {title}\n\n{text}\n")));
+    let others = [("Apps/Flu Report/README.md", "# Flu Report\n\nShows how many people visit the clinics with the flu.\n"), ("Apps/Flu Report/scripts/01-load.R", "visits <- read.csv(\"data/raw/visits.csv\")\n"), ("Apps/Empty Board/README.md", "# Empty Board\n")];
+    for (name, text) in files.chain(others.map(|(name, text)| (name.to_owned(), text.to_owned()))) {
+        let path = PathBuf::from(in_demo(&name));
+        let written = std::fs::create_dir_all(path.parent().expect("a folder")).and_then(|()| std::fs::write(&path, text));
+        written.expect("the demo can be written");
+    }
+}
+
+fn made_up_plan() -> Letter {
+    let idea = |id: &str, kind, title: &str, part_of: &str, points: &[&str]| Idea {
+        id: id.into(),
+        kind,
+        title: title.into(),
+        part_of: Some(part_of.to_owned()).filter(|p| !p.is_empty()),
+        done_when: points.iter().map(|p| (*p).to_owned()).collect(),
+        ..Default::default()
+    };
+    use crate::board::Kind::{Epic, Milestone, Task};
+    let ideas = vec![
+        idea("alert", Milestone, "The clinics hear of a wave early", "", &[]),
+        idea("signal", Epic, "Signal", "alert", &[]),
+        idea("normal", Task, "Work out how many visits are normal for each week", "signal", &["It uses the last five winters", "Holidays do not count as quiet weeks"]),
+        idea("above", Task, "Mark the weeks that are clearly above that", "signal", &["Last winter's wave is marked in its first two weeks"]),
+        idea("mail", Task, "Write to the clinics when a week is marked", "alert", &["The text says what to do", "Nobody gets it twice"]),
+    ];
+    Letter { id: "0000000009-plan".into(), agent: "Claude Code".into(), by: None, root: in_demo("Apps/Flu Report"), why: "The report shows a wave when it is over. These steps warn the clinics when one begins.".into(), task: None, what: What::Plan { ideas }, answer: Answer::Waiting, checks: None }
+}
+
+/// More made-up projects, to see clusters. They are kept apart from the others.
+const MANY: &[(&str, &str)] = &[
+    ("Many/Vaccination Reminders", "Reminds patients of flu vaccinations at the clinic. Nurses check each appointment before visits."),
+    ("Many/Clinic Waiting Times", "Measures how long patients wait at the clinic between appointment and nurse. Mornings have the most visits."),
+    ("Many/Missed Appointments", "Finds out which patients miss an appointment at the clinic, and whether reminders and shorter waiting help. Rain matters too."),
+    ("Many/Referral Tracker", "Follows referrals from the clinic to hospitals until patients had their appointment. Nurses close each referral."),
+    ("Many/Bus Arrivals", "Predicts when buses reach each stop on their route. Traffic and road repairs cause most delays."),
+    ("Many/Bike Counts", "Counts bikes on each road from sensors. Traffic falls when it rains, and weather stations explain most of it."),
+    ("Many/Route Planner", "Plans the shortest route by bus and bike. Uses traffic, delays and closed roads."),
+    ("Many/Road Repairs", "Lists road repairs, their budget and the traffic delays they cause. Payments to vendors follow the invoice."),
+    ("Many/Monthly Ledger", "Closes the ledger each month. Compares the budget with payments and expenses."),
+    ("Many/Vendor Payments", "Matches each invoice with payments to vendors, and posts them to the ledger."),
+    ("Many/Travel Expenses", "Checks travel expenses against the budget, one invoice at a time, before they reach the ledger."),
+    ("Many/Grant Budget", "Splits the grant budget over quarters. Expenses and payments come from the ledger."),
+];
+
+/// The sheet as it looks while a server that does not exist is at work.
+fn pretend_deployment(app: &mut App, step: &str, log: &[&str], end: Option<Result<(), Trouble>>) {
+    let progress = deploy::Progress { step: step.into(), log: log.iter().map(|l| (*l).to_owned()).collect(), end, ..Default::default() };
+    app.busy += progress.end.is_none() as usize;
+    if let Some(deploy) = &mut app.deploy {
+        deploy.running = Some(Arc::new(Mutex::new(progress)));
+    }
+}
+
+const SERVER_LOG: [&str; 6] = [
+    "Building Shiny application...",
+    "Bundle created with R version 4.6.2 is compatible with environment Local with R version 4.6.2",
+    "Installing shiny (1.11.1) ...",
+    "Installing bslib (0.9.0) ...",
+    "Installing ggplot2 (4.0.0) ...",
+    "Completed packages build",
+];
+
+fn flu_season(kind: Kind) -> Draft {
+    Draft { name: "Flu Season".into(), about: "Shows how flu visits changed from week to week".into(), goal: "A first report for three clinics".into(), kind, ..Default::default() }
+}
+
+/// The folder of a made-up project, or of the notes.
+fn in_demo(name: &str) -> String {
+    let top = join(&join(&folder(), "target"), "uat-demo");
+    match name {
+        "" => join(&top, "Projects"),
+        name if ["Notes", "Many/", "Team", "Apps", "R/", "Together", "Large/", "Nothing here"].iter().any(|n| name.starts_with(n)) => join(&top, name),
+        name => join(&join(&top, "Projects"), name),
+    }
+}
+
+/// Writes the made-up projects. Everything in them is invented.
+fn demo() {
+    // Made by scene 54 of an earlier run.
+    _ = std::fs::remove_dir_all(in_demo("Flu Season"));
+    let files = [
+        ("Weather Station/README.md", "# Weather Station\n\nCollects hourly readings from the coastal stations. Runs every night.\n"),
+        ("Weather Station/clean.py", "import pandas as pd\n\n\ndef drop_duplicate_readings(frame):\n    \"\"\"Stations report twice around midnight. Keep the first reading.\"\"\"\n    frame = frame.sort_values([\"station\", \"time\"])\n    return frame.drop_duplicates([\"station\", \"time\"], keep=\"first\")\n\n\ndef load_readings(path):\n    frame = pd.read_csv(path, parse_dates=[\"time\"])\n    return drop_duplicate_readings(frame)\n"),
+        ("Air Quality/README.md", "# Air Quality\n\nCompares particle counts between neighbourhoods.\n"),
+        ("Air Quality/compare.R", "library(ggplot2)\n\n# One row for each station and day.\ndaily <- aggregate(count ~ station + day, readings, median)\nggplot(daily, aes(day, count, colour = station)) + geom_line()\n"),
+        ("Station Map/README.md", "# Station Map\n\nShows every station on a map, with its last reading.\n"),
+        ("Station Map/map.js", "export function drawStation(map, station) {\n  return map.circle(station.at, { radius: 6 });\n}\n"),
+        ("Rain Forecast/README.md", "# Rain Forecast\n\nPredicts tomorrow's rain from today's readings.\n"),
+        ("Rain Forecast/forecast.py", "# Predict tomorrow's rain from the station readings.\n\nreadings = None\n"),
+        ("Notes/Cleaning station data.md", "# Cleaning station data\n\nProject: [[Weather Station]]\n\nStations report **twice around midnight**, once for each day. Keep the first reading, never the average. #data-quality\n\nThe rule comes from [[Station rules]], and [[Air Quality]] needs it too.\n"),
+        ("Notes/Station rules.md", "# Station rules\n\nA station that has been silent for six hours counts as closed. #data-quality #stations\n\nSee also [[Station Map]] and [[Calibration schedule]].\n"),
+        ("Notes/Chart style.md", "# Chart style\n\nOne idea for each chart. Label the lines, and leave out the legend. #writing\n\nUsed in [[Air Quality]] and [[Rain Forecast]].\n"),
+        ("Notes/Rain model.md", "# Rain model\n\nProject: [[Rain Forecast]]\n\nStart with yesterday's rain as the forecast. A model has to beat that first. #models\n"),
+    ];
+    for (name, text) in files {
+        let path = PathBuf::from(in_demo(name));
+        let written = std::fs::create_dir_all(path.parent().expect("a folder")).and_then(|()| std::fs::write(&path, text));
+        written.expect("the demo can be written");
+        // Some of it is not from today.
+        let days = match name.split('/').next() {
+            Some("Weather Station") => 900,
+            Some("Air Quality") => 70,
+            Some("Notes") => name.len() as u64,
+            _ => continue,
+        };
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 24 * 3600);
+        _ = std::fs::File::options().append(true).open(&path).and_then(|f| f.set_modified(then));
+    }
+    let team = [
+        ("Team/Vaccine Uptake/README.md", "# Vaccine Uptake\n\nShows which neighbourhoods are behind with flu vaccinations.\n"),
+        ("Team/Vaccine Uptake/uptake.R", "library(dplyr)\n\n# One row for each clinic and week.\nuptake <- visits |>\n  filter(kind == \"flu vaccination\") |>\n  count(clinic, week)\n\n# Compare with the same week last year.\nchange <- uptake |>\n  group_by(clinic) |>\n  mutate(change = n / lag(n, 52) - 1)\n"),
+        ("Team/Vaccine Uptake/chart.R", "library(ggplot2)\n\nggplot(change, aes(week, change)) + geom_line()\n"),
+        ("Team/Vaccine Uptake/report.qmd", "# Vaccine uptake\n\nWritten together.\n"),
+        ("Team/Clinic Capacity/README.md", "# Clinic Capacity\n\nPlans how many nurses each clinic needs.\n"),
+        ("Many/Clinic Waiting Times/.gitignore", "/data/\n"),
+        ("Many/Clinic Waiting Times/data/waiting.csv", "minutes\n12\n"),
+        ("Many/Clinic Waiting Times/waiting.R", "median(waiting$minutes)\n"),
+        ("Many/Clinic Waiting Times/output/table.csv", "clinic,minutes\nNorth,12\n"),
+        ("Many/Clinic Waiting Times/slides.pptx", "not really\n"),
+        // Two colleagues who do not exist.
+        ("Team/Vaccine Uptake/.chevron/people/maria example 1.json", "{\"name\":\"Maria\",\"file\":\"uptake.R\",\"editing\":true}"),
+        ("Team/Vaccine Uptake/.chevron/people/sam example 1.json", "{\"name\":\"Sam\",\"file\":\"report.qmd\",\"editing\":false}"),
+    ];
+    for (name, text) in team {
+        let path = PathBuf::from(in_demo(name));
+        let written = std::fs::create_dir_all(path.parent().expect("a folder")).and_then(|()| std::fs::write(&path, text));
+        written.expect("the demo can be written");
+    }
+    let app = [
+        ("Apps/Flu Watch/app.R", "library(shiny)\nlibrary(bslib)\nlibrary(ggplot2)\n\nclinics <- read.csv(\"data/clinics.csv\")\n\nui <- page_sidebar(\n  title = \"Flu Watch\",\n  sidebar = sidebar(selectInput(\"clinic\", \"Clinic\", clinics$name)),\n  plotOutput(\"weeks\")\n)\n\nserver <- function(input, output) {\n  output$weeks <- renderPlot(plot_weeks(input$clinic))\n}\n\nshinyApp(ui, server)\n"),
+        ("Apps/Flu Watch/R/plot_weeks.R", "plot_weeks <- function(clinic) {\n  ggplot(weeks_of(clinic), aes(week, visits)) + geom_line()\n}\n"),
+        ("Apps/Flu Watch/www/style.css", "h1 { font-weight: 600; }\n"),
+        ("Apps/Flu Watch/data/clinics.csv", "name\nNorth\nHarbour\n"),
+        ("Apps/Flu Watch/data/visits.csv", "week,visits\n1,12\n"),
+        ("Apps/Flu Watch/.Renviron", "DATABASE=example\n"),
+        ("Apps/Flu Watch/summary.qmd", "---\ntitle: Flu This Winter\n---\n\nText.\n"),
+        // Enough of an R library to see which packages the app needs. There is no R here.
+        ("R/library/base/DESCRIPTION", "Package: base\nVersion: 4.6.2\nPriority: base\n"),
+        ("R/library/shiny/DESCRIPTION", "Package: shiny\nVersion: 1.11.1\nImports: htmltools, R6\nRepository: CRAN\n"),
+        ("R/library/bslib/DESCRIPTION", "Package: bslib\nVersion: 0.9.0\nImports: htmltools, sass\nRepository: CRAN\n"),
+        ("R/library/ggplot2/DESCRIPTION", "Package: ggplot2\nVersion: 4.0.0\nImports: scales\nRepository: CRAN\n"),
+        ("R/library/htmltools/DESCRIPTION", "Package: htmltools\nVersion: 0.5.8\nRepository: CRAN\n"),
+        ("R/library/R6/DESCRIPTION", "Package: R6\nVersion: 2.6.1\nRepository: CRAN\n"),
+        ("R/library/sass/DESCRIPTION", "Package: sass\nVersion: 0.4.10\nRepository: CRAN\n"),
+        ("R/library/scales/DESCRIPTION", "Package: scales\nVersion: 1.4.0\nRepository: CRAN\n"),
+    ];
+    for (name, text) in app {
+        let path = PathBuf::from(in_demo(name));
+        let written = std::fs::create_dir_all(path.parent().expect("a folder")).and_then(|()| std::fs::write(&path, text));
+        written.expect("the demo can be written");
+    }
+    for (name, about) in MANY {
+        let path = PathBuf::from(in_demo(name));
+        let title = name.trim_start_matches("Many/");
+        let written = std::fs::create_dir_all(&path).and_then(|()| std::fs::write(path.join("README.md"), format!("# {title}\n\n{about}\n")));
+        written.expect("the demo can be written");
+    }
+}
+
+fn folder() -> String {
+    env!("CARGO_MANIFEST_DIR").into()
+}
+
+fn join(dir: &str, name: &str) -> String {
+    crate::machine::Machine::Local.join(dir, name)
+}
+
+fn target() -> Option<PathBuf> {
+    std::env::var_os("CHEVRON_SHOTS").map(PathBuf::from)
+}
+
+pub fn wanted() -> bool {
+    target().is_some()
+}
+
+/// `CHEVRON_FIRST=40` starts with scene 40.
+fn first() -> usize {
+    let wanted = std::env::var("CHEVRON_FIRST").unwrap_or_default();
+    SCENES.iter().position(|(name, ..)| name.starts_with(&wanted)).unwrap_or(0)
+}
+
+/// `CHEVRON_LAST=39` stops after scene 39.
+fn last() -> usize {
+    let wanted = std::env::var("CHEVRON_LAST").unwrap_or_default();
+    SCENES.iter().rposition(|(name, ..)| name.starts_with(&wanted)).unwrap_or(SCENES.len() - 1)
+}
+
+#[derive(Clone, Copy)]
+struct Progress {
+    scene: usize,
+    /// When to take the picture. `None` before the scene has started.
+    due: Option<f64>,
+}
+
+fn save(file: &std::path::Path, width: u32, height: u32, rgba: &[u8]) {
+    let out = std::fs::File::create(file).expect("the picture can be created");
+    let mut png = png::Encoder::new(std::io::BufWriter::new(out), width, height);
+    png.set_color(png::ColorType::Rgba);
+    png.write_header().and_then(|mut p| p.write_image_data(rgba)).expect("the picture can be saved");
+    println!("saved {}", file.display());
+}
+
+pub fn tick(app: &mut App, ctx: &Context) {
+    let Some(target) = target() else { return };
+    let id = Id::unique("screenshots");
+    let mut progress = ctx.data(|d| d.get_temp(id)).unwrap_or_else(|| Progress { scene: first(), due: None });
+    let now = ctx.input(|i| i.time);
+    let Some((name, step, wait)) = SCENES.get(progress.scene).filter(|_| progress.scene <= last()) else {
+        let icon = crate::icon();
+        save(&target.join("icon.png"), icon.width, icon.height, &icon.rgba);
+        app.quit(ctx);
+        return;
+    };
+    match progress.due {
+        None => {
+            // Wherever the pictures begin, projects that they make never go to the real folder.
+            app.settings.home.get_or_insert_with(|| in_demo(""));
+            step(app, ctx);
+            progress.due = Some(now + wait);
+        }
+        Some(due) if now >= due => {
+            let file = target.join(format!("{name}.png"));
+            ctx.request_screenshot(move |image| {
+                let [w, h] = image.resolution();
+                let bytes: Vec<u8> = image.pixels().iter().flat_map(|p| p.to_array()).collect();
+                std::thread::spawn(move || save(&file, w as u32, h as u32, &bytes));
+            });
+            progress = Progress { scene: progress.scene + 1, due: None };
+            // Leave a moment for the picture before the next scene changes anything.
+            ctx.data_mut(|d| d.insert_temp(id, Progress { due: Some(f64::INFINITY), ..progress }));
+            ctx.data_mut(|d| d.insert_temp(Id::unique("resume at"), now + 0.3));
+            ctx.request_repaint();
+            return;
+        }
+        Some(due) if due.is_infinite() && now >= ctx.data(|d| d.get_temp(Id::unique("resume at"))).unwrap_or(0.0) => {
+            progress.due = None;
+        }
+        Some(_) => {}
+    }
+    ctx.data_mut(|d| d.insert_temp(id, progress));
+    ctx.request_repaint();
+}
+
+fn made_up_links() -> Vec<Link> {
+    let link = |client, program: &str, state| Link { client, program: Some(program).filter(|p| !p.is_empty()).map(PathBuf::from), state };
+    vec![
+        link(Client::Claude, "C:/Users/sam/.local/bin/claude.exe", State::On),
+        link(Client::Codex, "", State::Off),
+        link(Client::Copilot, "C:/Users/sam/Apps/copilot.exe", State::Off),
+        link(Client::Code, "C:/Users/sam/Apps/VS Code/bin/code.cmd", State::On),
+    ]
+}
+
+fn made_up_letters() -> Vec<Letter> {
+    let letter = |id: &str, why: &str, what| Letter { id: id.into(), agent: "Claude Code".into(), by: None, root: in_demo("Apps/Flu Watch"), why: why.into(), task: None, what, answer: Answer::Waiting, checks: None };
+    vec![
+        letter("1", "Start the axis at zero, so that a quiet week does not look like a collapse.", What::Edit {
+            name: "R/plot_weeks.R".into(),
+            old: "geom_line()\n".into(),
+            new: "\n    geom_line() +\n    expand_limits(y = 0) +\n    labs(x = \"Week\", y = \"Visits\")\n".into(),
+        }),
+        letter("2", "The plot needs its data, and nothing read it yet.", What::File {
+            name: "R/weeks_of.R".into(),
+            text: "# Visits per week for one clinic.\nweeks_of <- function(clinic) {\n  visits <- read.csv(\"data/visits.csv\")\n  visits[visits$clinic == clinic, ]\n}\n".into(),
+        }),
+    ]
+}
+
+/// Made up, like everything else in these pictures.
+fn made_up_journal() -> Vec<dataflow::Entry> {
+    use dataflow::Kind::{Agent, Server, Team};
+    let now = chrono::Local::now();
+    let entry = |minutes: i64, kind, to: &str, project: &str, what: &[&str], count, size, left: &[(&str, usize)], refused: Option<&str>| dataflow::Entry {
+        when: (now - chrono::Duration::minutes(minutes)).to_rfc3339(),
+        kind,
+        to: to.into(),
+        project: project.into(),
+        what: what.iter().map(|w| (*w).to_owned()).collect(),
+        count,
+        size,
+        left_out: left.iter().map(|(w, n)| ((*w).to_owned(), *n)).collect(),
+        refused: refused.map(str::to_owned),
+    };
+    vec![
+        entry(2, Agent, "Claude Code", "Flu Watch", &["R/helpers.R"], 1, 2_140, &[], None),
+        entry(3, Agent, "Claude Code", "Flu Watch", &["data/visits.csv"], 1, 0, &[], Some("data/visits.csv may hold data. That never goes to agents.")),
+        entry(4, Agent, "Claude Code", "Flu Watch", &["Your message"], 1, 212, &[("a medical record number", 2)], None),
+        entry(55, Server, "https://connect.example.org", "Flu Watch", &["app.R", "R/helpers.R", "manifest.json"], 6, 48_300, &[], None),
+        entry(60 * 26, Team, "S:/Team/Chevron Projects", "Vaccine Uptake", &["README.md", "uptake.R"], 14, 91_000, &[], None),
+    ]
+}
+
+/// What a shell looks like after some work. The colours are those that Git and PowerShell choose.
+const SHELL: &str = "PS C:\\Projects\\Flu Watch> \x1b[93mgit\x1b[0m status\r\nOn branch main\r\nYour branch is ahead of 'origin/main' by 1 commit.\r\n\r\nChanges not staged for commit:\r\n        \x1b[31mmodified:   R/plot_weeks.R\x1b[m\r\n\r\nUntracked files:\r\n        \x1b[31mwinter.qmd\x1b[m\r\n\r\nPS C:\\Projects\\Flu Watch> \x1b[93mRscript\x1b[0m \x1b[90m-e\x1b[0m \x1b[36m\"testthat::test_local()\"\x1b[0m\r\n\x1b[32m✔\x1b[39m | \x1b[32mF\x1b[39m \x1b[33mW\x1b[39m  S  OK | Context\r\n\x1b[32m✔\x1b[39m |          14 | weeks\r\n\x1b[32m✔\x1b[39m |           6 | clinics\r\n\r\n\x1b[36m══ \x1b[39mResults \x1b[36m═══════════════════════════════════\x1b[39m\r\n[ FAIL 0 | WARN 0 | SKIP 0 | \x1b[32mPASS\x1b[39m 20 ]\r\n\r\nPS C:\\Projects\\Flu Watch> ";
+
+/// A program that draws: frames, bars and colours of its own.
+const PROGRAM: &str = "\x1b[2J\x1b[H\x1b[?25l\x1b[38;5;208m╭─ Tests ─────────────────────────────╮\x1b[0m\r\n\x1b[38;5;208m│\x1b[0m \x1b[1mweeks\x1b[0m     \x1b[32m██████████████████\x1b[90m░░\x1b[0m 90 % \x1b[38;5;208m│\x1b[0m\r\n\x1b[38;5;208m│\x1b[0m \x1b[1mclinics\x1b[0m   \x1b[34m████████████\x1b[90m░░░░░░░░\x1b[0m 60 % \x1b[38;5;208m│\x1b[0m\r\n\x1b[38;5;208m│\x1b[0m \x1b[1mforecast\x1b[0m  \x1b[31m████\x1b[90m░░░░░░░░░░░░░░░░\x1b[0m 20 % \x1b[38;5;208m│\x1b[0m\r\n\x1b[38;5;208m├─────────────────────────────────────┤\x1b[0m\r\n\x1b[38;5;208m│\x1b[0m ▁▂▃▄▅▆▇█▇▆▅▄▃▂▁  \x1b[3mper minute\x1b[0m         \x1b[38;5;208m│\x1b[0m\r\n\x1b[38;5;208m╰─────────────────────────────────────╯\x1b[0m\r\n\r\n\x1b[7m F1 \x1b[0m Help  \x1b[7m F10 \x1b[0m Quit   \x1b[30;43m warning \x1b[0m \x1b[97;41m failed \x1b[0m \x1b[4munderlined\x1b[0m \x1b[9mgone\x1b[0m \x1b[2mquiet\x1b[0m\r\n";
+
+/// What `ssh` would want to know. The answer goes nowhere.
+fn ssh_asks(app: &mut App, ctx: &Context, text: &str) {
+    let question = Question::new("one".into(), "", text.into(), std::sync::mpsc::channel().0);
+    app.server_happened(ctx, crate::server::Happened::Asked(question));
+}
