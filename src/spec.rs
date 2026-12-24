@@ -73,9 +73,14 @@ pub fn written(text: &str) -> Option<String> {
 
 /// The questions on the page that nobody has answered.
 fn unanswered(text: &str) -> Vec<&'static str> {
+    unanswered_of(text, &QUESTIONS)
+}
+
+/// Which of these headings are on a page and have nothing below them.
+pub fn unanswered_of(text: &str, headings: &[&'static str]) -> Vec<&'static str> {
     let all = sections(text);
     let answered = say_something(&all);
-    QUESTIONS.into_iter().filter(|q| all.iter().zip(&answered).any(|(s, answered)| !answered && s.heading == *q)).collect()
+    headings.iter().copied().filter(|q| all.iter().zip(&answered).any(|(s, answered)| !answered && s.heading == *q)).collect()
 }
 
 /// The first thing it says, for a look from far away.

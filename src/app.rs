@@ -14,6 +14,7 @@ use crate::board::{Board, Kind};
 use crate::checks::{self, Checks};
 use crate::connect::{Client, Link};
 use crate::git::Outgoing;
+use crate::guide::{self, Guide, Picturing};
 use crate::help::{self, Help, Renaming};
 use crate::history::{self, Past};
 use crate::lsp::Question;
@@ -78,6 +79,8 @@ pub struct App {
     pub outside: Outside,
     pub checks: Checks,
     pub errands: Errands,
+    /// The README and the user guide of the open project.
+    pub guide: Guide,
     pub planning: Planning,
     pub overview: Overview,
     pub services: Services,
@@ -213,6 +216,8 @@ pub enum Dialog {
     Meeting(Box<Meeting>),
     /// What such an agent gets for a task.
     Packing(Box<Packing>),
+    /// A picture for the user guide.
+    Picture(Box<Picturing>),
     /// A repository is on its way.
     Copying,
     /// What a push would send, because some of it needs a yes.
@@ -254,6 +259,10 @@ pub enum Pick {
     File,
     Folder,
     SaveAs(u64),
+    /// Where the user guide goes as a web page.
+    WebPage,
+    /// A picture for the user guide.
+    Picture,
     Program(Language),
     /// A folder for notes.
     Notes,
@@ -328,6 +337,7 @@ pub enum Event {
     Server(server::Happened),
     Git(Happened),
     Search(search::Happened),
+    Guide(guide::Happened),
     Help(help::Happened),
     /// The files of a project that was opened again.
     Again { desk: Desk, files: Vec<Again> },
@@ -443,6 +453,7 @@ commands! {
     AskAgent "Ask an Agent…" key(CTRL, Key::L);
     ReviewChanges "Review Changes" key(CTRL, Key::R);
     ToggleAgents "Show or Hide Agents" key(CTRL, Key::J);
+    ShowGuide "Show or Hide Guide" key(CTRL_SHIFT, Key::U);
     ShowBoard "Show or Hide Board" key(CTRL, Key::K);
     NewTask "New Task…" key(CTRL, Key::T);
     BringProjects "Add Projects from Azure DevOps, TeamDynamix or Wrike…" None;
@@ -488,6 +499,7 @@ impl App {
             dial: None,
             agents: Agents::default(),
             errands: Errands::default(),
+            guide: Guide::default(),
             outside: Outside::default(),
             checks: Checks::default(),
             planning: Planning::default(),
@@ -654,6 +666,7 @@ impl App {
             Event::Services(what) => self.service_answered(ctx, what),
             Event::Keys(what) => self.keys_happened(ctx, what),
             Event::Errand(what) => self.errand_happened(ctx, what),
+            Event::Guide(what) => self.guide_happened(ctx, what),
             Event::Server(what) => self.server_happened(ctx, what),
             Event::BoardSaved(result) => self.finish_saving_board(ctx, result),
             Event::Links(links) => {
@@ -697,6 +710,8 @@ impl App {
                 self.quitting = false;
                 self.closing.remove(&id);
             }
+            (Pick::WebPage, Some(path)) => self.export_guide(ctx, path, replace),
+            (Pick::Picture, path) => self.use_picture(ctx, path),
             (Pick::Notes, Some(path)) => self.notes_folder = path,
             (Pick::Projects, Some(path)) => self.add_projects(ctx, &path),
             (Pick::Home, Some(path)) => {
@@ -770,6 +785,7 @@ impl App {
         self.look_for_apps(ctx, false);
         self.look_at_board(ctx);
         self.look_at_git(ctx);
+        self.keep_files_listed(ctx);
         if std::mem::take(&mut self.planning.next) {
             self.show_board(ctx);
         } else {
@@ -817,7 +833,13 @@ impl App {
         self.active.and_then(|id| self.doc(id))
     }
 
+    /// The lowest number that no other page without a name has.
+    pub fn free_number(&self) -> usize {
+        (1..).find(|n| !self.docs.iter().any(|d| d.path.is_none() && d.number == *n)).unwrap_or(1)
+    }
+
     fn add(&mut self, mut doc: Document) {
+        doc.number = self.free_number();
         doc.jump = Some(0..0);
         doc.focus = true;
         self.leave_mirror();
@@ -890,7 +912,7 @@ impl App {
 
     /// Whether documents are on show, and not something in place of them.
     pub fn page_shown(&self) -> bool {
-        self.review.is_none() && !self.memory.shown && !self.exploring && !self.planning.shown && !self.overview.shown && !self.repo.shown && !self.integrations.shown && !self.search.shown && !self.past.shown && self.table.is_none()
+        self.review.is_none() && !self.memory.shown && !self.exploring && !self.planning.shown && !self.guide.shown && !self.overview.shown && !self.repo.shown && !self.integrations.shown && !self.search.shown && !self.past.shown && self.table.is_none()
     }
 
     /// Close what lies over the documents, and go on typing.
@@ -907,6 +929,7 @@ impl App {
         self.memory.shown = false;
         self.exploring = false;
         self.planning.shown = false;
+        self.guide.shown = false;
         self.hide_overview();
         self.repo.shown = false;
         self.integrations.shown = false;
@@ -1000,6 +1023,8 @@ impl App {
             self.look_again(ctx, Which::Page);
         }
         self.look_at_git(ctx);
+        self.keep_files_listed(ctx);
+        self.look_at_guide(ctx);
         self.look_for_projects(ctx);
         self.look_for_apps(ctx, false);
         self.learn_if_stale(ctx);
@@ -1399,6 +1424,8 @@ impl App {
             Command::ConnectPlan => self.connect_plan(ctx),
             Command::UpdatePlans => self.update_plans(ctx, true),
             Command::SendChanges => self.offer_changes(ctx, None),
+            Command::ShowGuide if self.guide.shown => self.back(),
+            Command::ShowGuide => self.show_guide(ctx),
             Command::ShowBoard if self.planning.shown => self.back(),
             Command::ShowBoard => self.show_board(ctx),
             Command::ShowGit if self.repo.shown => self.back(),

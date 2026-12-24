@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Copies the pictures of Chevron's own user guide from the screenshots in uat/. Take those first: see "Tests" in the README.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p docs/images
+while read -r scene name; do
+    cp "uat/$scene.png" "docs/images/$name.png"
+done <<'LIST'
+R1-new-project new-project
+I1b-plot results
+I4-sorted-and-picked table
+L1-paused paused
+H4-copilot-works agent-works
+M2-tests-pass review
+B2-board board
+E2-integrations integrations
+93-deploy-files deploy
+62-clusters memory-alpha
+Q0a-guide guide
+LIST
+echo "Look at each picture in docs/images before you commit it."

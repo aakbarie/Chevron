@@ -786,7 +786,7 @@ const SCENES: &[(&str, Step, f64)] = &[
         app.help.home = Some(std::path::PathBuf::from("C:\\Users\\areyes\\AppData\\Roaming\\Chevron\\Helpers"));
         let folder = app.workspace.as_ref().unwrap().root.clone();
         // Only its files matter here, and it is never started.
-        let python = PathBuf::from(in_demo("Python314"));
+        let python = PathBuf::from(in_demo("Large/Python314"));
         std::fs::create_dir_all(python.join("include")).expect("the demo can be written");
         std::fs::write(python.join("include").join("patchlevel.h"), "#define PY_VERSION \"3.14.11\"\n").expect("the demo can be written");
         app.settings.use_program(Language::Python, &folder, &python.join("python.exe").to_string_lossy());
@@ -856,7 +856,10 @@ const SCENES: &[(&str, Step, f64)] = &[
         app.docs.clear();
         app.sessions.clear();
         app.open_folder(ctx, in_demo("Apps/Flu Watch"));
-        app.open(ctx, join(&folder(), recording::FILE));
+        // A copy inside the project, so that the page shows no folder of this computer.
+        let copy = in_demo("Apps/Flu Watch/R/analysis.R");
+        std::fs::copy(join(&folder(), recording::FILE), &copy).expect("the demo can be written");
+        app.open(ctx, copy);
     }, 1.2),
     ("I1-variables", |app, ctx| {
         let again = ctx.clone();
@@ -868,6 +871,13 @@ const SCENES: &[(&str, Step, f64)] = &[
             doc.cursor = doc.jump.clone().unwrap();
         }
     }, 1.4),
+    ("I1a-plot-chosen", |app, _| {
+        let doc = app.active_doc().unwrap();
+        let find = |what: &str| doc.text[..doc.text.find(what).unwrap()].chars().count();
+        doc.jump = Some(find("plot(")..find("\n\nmean"));
+        doc.focus = true;
+    }, 0.4),
+    ("I1b-plot", |app, ctx| app.run(ctx, Command::RunStatement), 1.2),
     ("I2-table-of-r", |app, _| {
         app.open_variable(Language::R, "cars");
         app.table().unwrap().picked = Some((2, 1));
@@ -1039,7 +1049,7 @@ const SCENES: &[(&str, Step, f64)] = &[
         app.open_folder(ctx, project);
         app.agents.tasks.clear();
         app.agents.current = None;
-        app.checks.folder = Some(PathBuf::from(in_demo("Copies")));
+        app.checks.folder = Some(PathBuf::from(in_demo("Large/Copies")));
         app.checks.runner = Some(pretend_tests(&[]));
         app.receive(ctx, made_up_letters());
     }, 2.6),
@@ -1178,7 +1188,127 @@ const SCENES: &[(&str, Step, f64)] = &[
         app.offer_errand(ctx, "FR-9", made_up_agent());
         ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(620.0, 700.0)));
     }, 1.0),
+    // The user guide and the README
+    ("Q0-project", |app, ctx| {
+        demo_board();
+        demo_guide();
+        app.dialog = None;
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1280.0, 1000.0)));
+        app.run(ctx, Command::LightAppearance);
+        app.settings.show_files = true;
+        app.settings.show_agents = false;
+        app.agents.connected = vec![Agent::Claude];
+        app.open_folder(ctx, in_demo("Apps/Flu Report"));
+    }, 2.0),
+    ("Q0a-guide", |app, ctx| app.show_guide(ctx), 1.0),
+    ("Q1-guide-dark", |app, ctx| app.run(ctx, Command::DarkAppearance), 0.7),
+    ("Q2-readme-dark", |app, _| app.guide.which = crate::guide::Which::Readme, 0.7),
+    ("Q3-readme", |app, ctx| app.run(ctx, Command::LightAppearance), 0.7),
+    ("Q4-add-a-picture", |app, _| {
+        app.guide.which = crate::guide::Which::Guide;
+        app.offer_picture("docs/images/one-clinic.png".into(), "The page with one clinic: its name on top, and only its line in colour".into(), Arc::new(drawn(1)));
+    }, 0.8),
+    ("Q5-add-a-picture-dark", |app, ctx| app.run(ctx, Command::DarkAppearance), 0.7),
+    ("Q6-code-is-newer", |app, ctx| {
+        app.dialog = None;
+        app.run(ctx, Command::LightAppearance);
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(90_000);
+        _ = std::fs::File::options().write(true).open(in_demo("Apps/Flu Report/docs/user-guide.md")).and_then(|f| f.set_modified(old));
+        _ = std::fs::write(in_demo("Apps/Flu Report/docs/images/one-clinic.png"), crate::guide::encode(&drawn(1)).expect("a picture"));
+        app.show_guide(ctx);
+    }, 1.2),
+    ("Q7-another-project", |app, ctx| {
+        let root = PathBuf::from(in_demo("Apps/Weekly Visits"));
+        _ = std::fs::remove_dir_all(root.join("docs"));
+        _ = std::fs::remove_file(root.join("AGENTS.md"));
+        app.open_folder(ctx, in_demo("Apps/Weekly Visits"));
+    }, 1.5),
+    ("Q7a-no-guide", |app, ctx| app.show_guide(ctx), 1.0),
+    ("Q8-not-written", |app, ctx| {
+        app.start_guide(ctx);
+    }, 1.5),
+    ("Q9-proposal", |app, ctx| {
+        _ = std::fs::create_dir_all(in_demo("Apps/Flu Watch/docs"));
+        _ = std::fs::write(in_demo("Apps/Flu Watch/README.md"), "# Flu Watch\n");
+        _ = std::fs::write(in_demo("Apps/Flu Watch/docs/user-guide.md"), "# How to Use Flu Watch\n");
+        app.settings.show_agents = true;
+        app.agents.tasks.clear();
+        app.agents.current = None;
+        app.checks.runner = Some(pretend_tests(&[]));
+        app.open_folder(ctx, in_demo("Apps/Flu Watch"));
+        app.receive(ctx, made_up_letters());
+    }, 1.8),
+    ("Q9a-review-remark", |app, ctx| app.run(ctx, Command::ReviewChanges), 1.0),
+    ("QA-guide-narrow", |app, ctx| {
+        app.settings.show_files = false;
+        app.settings.show_agents = false;
+        app.open_folder(ctx, in_demo("Apps/Flu Report"));
+        _ = std::fs::remove_file(in_demo("Apps/Flu Report/docs/images/one-clinic.png"));
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(520.0, 900.0)));
+    }, 1.8),
+    ("QB-guide-narrow", |app, ctx| app.show_guide(ctx), 1.0),
+    // Only for Chevron's own user guide, where no folder of this computer should be seen.
+    ("R0-project-again", |app, ctx| {
+        app.dialog = None;
+        app.docs.clear();
+        app.active = None;
+        app.settings.show_files = true;
+        app.settings.recent.clear();
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1100.0, 720.0)));
+        app.open_folder(ctx, in_demo("Apps/Weekly Visits"));
+    }, 1.5),
+    ("R1-new-project", |app, _| {
+        app.settings.home = Some("C:\\Projects".into());
+        app.dialog = Some(Dialog::Project(flu_season(Kind::R)));
+    }, 0.9),
 ];
+
+/// A guide as it should be, with one picture that is there and one that is missing.
+fn demo_guide() {
+    let guide = "# How to Use Flu Report\n\nFlu Report shows the visits of three clinics, week by week, and last winter behind them. It is for everybody who plans the coming week.\n\n## First steps\n\n1. Open **Flu Report** in the browser. The page starts with the last full week.\n\n   ![The start page with one line for each clinic, and last winter in grey](images/start.png)\n\n2. Read the sentence on top. It says what has changed since the week before.\n\n## How to look at one clinic\n\n1. Under **Clinic**, select a name. Only its line keeps its colour.\n\n   ![The page with one clinic: its name on top, and only its line in colour](images/one-clinic.png)\n\n2. To see all of them again, select **All Clinics**.\n\n## If something goes wrong\n\n| What you see | What to do |\n|---|---|\n| A line ends early | The clinic has not sent its visits yet. Look again after Monday noon. |\n| The page stays empty | Load it again. If that doesn't help, write to the data team. |\n\n## What the words mean\n\n- **Week**: Monday to Sunday\n- **Visit**: somebody came because of the flu, counted once a day\n";
+    let readme = "# Flu Report\n\nThree clinics, one page, every Monday morning.\n\nThe [user guide](docs/user-guide.md) shows how to use it.\n\n## How to work on it\n\n1. Open the folder in Chevron.\n2. Run `scripts/01-load.R`. It reads the visits and writes `data/weeks.csv`.\n\n";
+    let root = PathBuf::from(in_demo("Apps/Flu Report"));
+    let write = |name: &str, bytes: &[u8]| {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().expect("a folder")).and_then(|()| std::fs::write(path, bytes)).expect("the demo can be written");
+    };
+    _ = std::fs::remove_file(root.join("docs/images/one-clinic.png"));
+    write("scripts/01-load.R", b"# Read the visits of the three clinics and count them for every week.\nvisits <- read.csv(\"data/visits.csv\")\n");
+    write("R/plot_weeks.R", b"# Draw one line for each clinic, and last winter in grey behind them.\nplot_weeks <- function(visits) {\n}\n");
+    write("README.md", format!("{readme}{}\n{}\n", crate::guide::BEGIN, crate::guide::END).as_bytes());
+    write("docs/images/start.png", &crate::guide::encode(&drawn(3)).expect("a picture"));
+    write("docs/user-guide.md", guide.as_bytes());
+    _ = crate::guide::keep_list(&root.to_string_lossy());
+}
+
+/// Something that looks like the page of the made-up app: lines on white, with as many of them in colour as asked for.
+fn drawn(coloured: usize) -> eframe::egui::ColorImage {
+    use eframe::egui::{Color32, ColorImage};
+    let (width, height) = (1280, 640);
+    let mut image = ColorImage::filled([width, height], Color32::WHITE);
+    let mut line = |colour: Color32, thick: f32, at: &dyn Fn(f32) -> f32| {
+        for x in 90..width - 50 {
+            let (y, next) = (at(x as f32), at(x as f32 + 1.0));
+            let half = thick / 2.0 * (1.0 + (next - y).powi(2)).sqrt();
+            for row in (y - half - 1.0).max(0.0) as usize..((y + half + 2.0) as usize).min(height) {
+                let cover = (half + 0.5 - (row as f32 - y).abs()).clamp(0.0, 1.0);
+                let pixel = &mut image.pixels_mut()[row * width + x];
+                *pixel = pixel.lerp_to_gamma(colour, cover);
+            }
+        }
+    };
+    for i in 0..5 {
+        line(Color32::from_gray(232), 2.0, &move |_| 90.0 + 110.0 * i as f32);
+    }
+    let wave = |top: f32, middle: f32, wide: f32| move |x: f32| 528.0 - top * (-((x - middle) / wide).powi(2)).exp() - 9.0 * (x / 37.0).sin() - 14.0;
+    line(Color32::from_gray(200), 5.0, &wave(300.0, 560.0, 230.0));
+    let colours = [Color32::from_rgb(0, 99, 200), Color32::from_rgb(196, 98, 28), Color32::from_rgb(40, 130, 90)];
+    let waves = [wave(400.0, 700.0, 210.0), wave(270.0, 790.0, 260.0), wave(150.0, 640.0, 330.0)];
+    for i in (0..3).rev() {
+        line(if i < coloured { colours[i] } else { Color32::from_gray(215) }, 5.0, &waves[i]);
+    }
+    image
+}
 
 /// Nobody is asked for this card: it stands here.
 fn made_up_agent() -> crate::a2a::Contact {

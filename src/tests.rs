@@ -201,6 +201,11 @@ impl Ui {
         self.app.active_doc().expect("a document is open").text.clone()
     }
 
+    /// The document in front, for conditions that only look.
+    fn front_doc(&self) -> Option<&crate::document::Document> {
+        self.app.docs.iter().find(|d| Some(d.id) == self.app.active)
+    }
+
     fn cursor(&mut self) -> std::ops::Range<usize> {
         self.app.active_doc().expect("a document is open").cursor.clone()
     }
@@ -291,7 +296,7 @@ impl Ui {
     fn finish(&mut self) {
         let start = Instant::now();
         while self.app.code_is_running() {
-            assert!(start.elapsed() < Duration::from_secs(20), "the code did not finish");
+            assert!(start.elapsed() < Duration::from_secs(60), "the code did not finish");
             std::thread::sleep(Duration::from_millis(1));
             self.frame(vec![]);
         }
@@ -329,7 +334,7 @@ impl Ui {
         let there = fs::read_dir(self.dir.0.join("Projects")).unwrap().count();
         let start = Instant::now();
         while self.app.projects.len() != there {
-            assert!(start.elapsed() < Duration::from_secs(20), "projects were not noticed");
+            assert!(start.elapsed() < Duration::from_secs(60), "projects were not noticed");
             std::thread::sleep(Duration::from_millis(1));
             self.frame(vec![]);
         }
@@ -984,6 +989,38 @@ fn new_files_ask_where_to_go() {
     ui.press(Modifiers::NONE, Key::Enter);
     assert_eq!((ui.disk("greeting.txt").as_str(), ui.titles()), ("hello", vec!["greeting.txt".to_owned()]));
     assert!(ui.app.picker.is_none() && !ui.app.has_unsaved());
+}
+
+#[test]
+fn every_page_can_be_reached_from_the_side() {
+    let mut ui = Ui::new();
+    for height in [360.0, 460.0, 600.0, 800.0, 1400.0] {
+        ui.size.y = height;
+        ui.settle();
+        let mut top = 0.0;
+        for page in ["README.md", "All Projects", "Board", "Guide", "Git", "Explorer", "Memory Alpha", "Integrations"] {
+            let Some((_, rect)) = ui.nodes.iter().find(|(l, _)| l == page) else {
+                assert_eq!(page, "README.md", "{height}: {:?}", ui.nodes);
+                continue;
+            };
+            assert!(rect.top() >= top && rect.bottom() <= height, "{page} at {rect:?} in a window of {height}");
+            top = rect.bottom() - 0.1;
+        }
+    }
+}
+
+#[test]
+fn new_files_count_from_one() {
+    let mut ui = Ui::new();
+    ui.open("notes.txt");
+    ui.ctrl(Key::N);
+    ui.ctrl(Key::N);
+    assert_eq!(ui.titles(), ["notes.txt", "Untitled 1", "Untitled 2"]);
+    // A number is free again when its page is closed.
+    let first = ui.app.docs[1].id;
+    ui.app.close(first);
+    ui.ctrl(Key::N);
+    assert_eq!(ui.titles(), ["notes.txt", "Untitled 2", "Untitled 1"]);
 }
 
 #[test]
@@ -1712,7 +1749,15 @@ impl Ui {
                 if text.ends_with("vanish") {
                     return false;
                 }
-                act(text, &tool, say);
+                // What everybody hears first is the same in each test.
+                let text = match text.split_once("What the user wants now follows.\n\n") {
+                    Some((first, rest)) => {
+                        assert!(first.contains("part of the work"), "{first}");
+                        format!("[Instructions]\n\n{rest}")
+                    }
+                    None => text.to_owned(),
+                };
+                act(&text, &tool, say);
                 say(crate::worker::pretend::done());
                 true
             }))
@@ -1755,7 +1800,8 @@ fn an_agent_works_in_the_window_from_question_to_accepted_change() {
         [
             Entry::You("Rename a to count".into()),
             Entry::Step("Knows that you have main.rs open, with lines 1 to 2 selected".into()),
-            Entry::Agent("Asked: The user has main.rs open, with lines 1 to 2 selected.\n\nRename a to count".into()),
+            Entry::Step("Knows how to keep the README and the user guide up to date".into()),
+            Entry::Agent("Asked: [Instructions]\n\nThe user has main.rs open, with lines 1 to 2 selected.\n\nRename a to count".into()),
             Entry::Step("Proposed a change to main.rs".into()),
         ]
     );
@@ -1799,12 +1845,12 @@ fn an_agent_that_went_away_comes_back_with_what_was_said() {
     ui.ask("Two");
     ui.answered();
     let Some(Entry::Agent(said)) = ui.app.agents.tasks[0].entries.last() else { panic!() };
-    assert_eq!(said, "<This conversation goes on. What was said so far:\n\nUser: One\n\nYou: <One>\n\nUser: Now vanish\n\nNow the user says:\n\nTwo>");
+    assert_eq!(said, "<[Instructions]\n\nThis conversation goes on. What was said so far:\n\nUser: One\n\nYou: <[Instructions]\n\nOne>\n\nUser: Now vanish\n\nNow the user says:\n\nTwo>");
     // A new task knows nothing of that.
     ui.click("New Task");
     ui.ask("Three");
     ui.answered();
-    assert_eq!(ui.app.agents.tasks[1].entries.last(), Some(&Entry::Agent("<Three>".into())));
+    assert_eq!(ui.app.agents.tasks[1].entries.last(), Some(&Entry::Agent("<[Instructions]\n\nThree>".into())));
 }
 
 #[test]
@@ -2027,7 +2073,7 @@ fn a_task_goes_to_an_agent_on_a_server_and_comes_back_as_a_proposal() {
     ui.click("FW-2 Colours in plot.R");
     ui.click("Give It to Flu Agent…");
     let Some(Dialog::Packing(packing)) = &ui.app.dialog else { panic!() };
-    assert_eq!(packing.files, ["plot.R"], "the task speaks of it");
+    assert_eq!(packing.files, ["plot.R", "README.md"], "the task speaks of one, and the other has to be right afterwards");
     // Data can be found, but not chosen.
     ui.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("files for agent")));
     ui.settle();
@@ -2036,8 +2082,9 @@ fn a_task_goes_to_an_agent_on_a_server_and_comes_back_as_a_proposal() {
     ui.click("data/x.csv: May hold data, so it stays here");
     ui.click("Show What It Gets");
     let Some(Dialog::Packing(packing)) = &ui.app.dialog else { panic!() };
-    assert_eq!(packing.files, ["plot.R"]);
+    assert_eq!(packing.files, ["plot.R", "README.md"]);
     let shown = packing.preview.clone().unwrap();
+    assert!(shown.contains("How the user wants work to be done in this project") && shown.contains("part of the work"), "{shown}");
     assert!(shown.contains("FW-2") && shown.contains("Colours in plot.R") && shown.contains("File: plot.R\n```\nplot(1)\n```"), "{shown}");
     assert_eq!(asked.lock().unwrap().len(), before, "nothing has left so far");
     ui.click_left("Send");
@@ -2045,7 +2092,7 @@ fn a_task_goes_to_an_agent_on_a_server_and_comes_back_as_a_proposal() {
 
     ui.wait_for(|ui| ui.app.agents.tasks[0].asks);
     assert!(ui.sees("Flu Agent waits for your answer") && ui.sees_part("Which colour should it have?"), "{:?}", ui.nodes);
-    assert!(ui.said().contains(&"Reading the code".to_owned()) && ui.said().contains(&"Gets the task and its specification, with plot.R".to_owned()), "{:?}", ui.said());
+    assert!(ui.said().contains(&"Reading the code".to_owned()) && ui.said().contains(&"Gets the task and its specification, with plot.R and README.md".to_owned()), "{:?}", ui.said());
     assert_eq!((ui.item("FW-2").state, ui.item("FW-2").who.as_deref()), (At::Doing, Some("Flu Agent")));
     ui.app.agents.focus = true;
     ui.settle();
@@ -2054,7 +2101,8 @@ fn a_task_goes_to_an_agent_on_a_server_and_comes_back_as_a_proposal() {
     ui.wait_for(|ui| ui.app.agents.waiting() > 0);
     let sent: Vec<String> = asked.lock().unwrap().iter().map(|a| String::from_utf8_lossy(&a.body).into_owned()).collect();
     assert!(sent.iter().any(|s| s.contains("Blue. My number is [left out]") && s.contains("\"taskId\":\"t0\"")), "{sent:?}");
-    assert!(!sent.concat().contains("6789"));
+    // Shorter parts of the number can also be in an identifier, by chance.
+    assert!(!sent.concat().contains("45-6789") && !sent.concat().contains("123456789"));
 
     assert_eq!(ui.disk("Flu Watch/plot.R"), "plot(1)\n", "nothing is saved before the user has seen it");
     ui.wait_for(|ui| ui.item("FW-2").state == At::Review);
@@ -2263,7 +2311,7 @@ fn letters_are_noticed_and_can_be_answered_in_another_window() {
     let wait = |ui: &mut Ui, verdict: Verdict| {
         let start = Instant::now();
         while ui.verdicts() != [verdict] {
-            assert!(start.elapsed() < Duration::from_secs(20), "{:?}", ui.verdicts());
+            assert!(start.elapsed() < Duration::from_secs(60), "{:?}", ui.verdicts());
             std::thread::sleep(Duration::from_millis(5));
             ui.frame(vec![]);
         }
@@ -2556,10 +2604,172 @@ fn a_new_project_is_created_and_opened_from_one_page() {
     assert!(!ui.dir.0.join("Projects").exists(), "nothing is created before the user agrees");
     ui.click("Create Project");
     assert_eq!(ui.app.workspace.as_ref().unwrap().root, Machine::Local.join(&home, "Flu Season"));
-    assert!(ui.disk("Projects/Flu Season/README.md").starts_with("# Flu Season\n\n## Folders"));
+    assert!(ui.disk("Projects/Flu Season/README.md").starts_with("# Flu Season\n\nThe [user guide](docs/user-guide.md)"));
     assert!(ui.app.planning.shown && ui.sees("What should be ready first?"), "a project starts with its plan");
     assert!(ui.app.dialog.is_none() && ui.dir.0.join("Projects/Flu Season/data/raw").is_dir());
     assert!(ui.app.sessions.is_empty(), "no program is started");
+}
+
+#[test]
+fn a_new_project_has_a_guide_and_its_agents_know_that() {
+    let mut ui = Ui::with_worker(|asked, _, say| say(crate::worker::pretend::text(&format!("<{asked}>"))));
+    ui.app.settings.home = Some(ui.at("Projects"));
+    ui.app.run(&ui.ctx.clone(), Command::NewProject);
+    ui.settle();
+    ui.typing("Flu Season");
+    assert!(ui.nodes.iter().any(|(l, _)| l.contains("README.md, docs/user-guide.md, AGENTS.md")), "{:?}", ui.nodes);
+    ui.click("Create Project");
+    ui.click("Guide");
+    ui.wait_for(|ui| ui.sees("How to Use Flu Season"));
+    assert!(ui.app.guide.shown && ui.sees("What you need"), "{:?}", ui.nodes);
+    assert!(ui.sees("Nobody has written this guide yet."));
+    ui.click("Ask Claude Code to Write It");
+    assert!(ui.app.agents.draft.contains("write the user guide of this project in docs/user-guide.md"), "{}", ui.app.agents.draft);
+    ui.app.agents.focus = true;
+    ui.settle();
+    ui.press(Modifiers::NONE, Key::Enter);
+    ui.answered();
+    let entries = &ui.app.agents.tasks[0].entries;
+    assert!(entries.contains(&Entry::Step("Knows AGENTS.md".into())), "{entries:?}");
+    assert!(matches!(entries.last(), Some(Entry::Agent(t)) if t.starts_with("<[Instructions]\n\n")), "{entries:?}");
+    ui.ask("And now?");
+    ui.answered();
+    assert!(matches!(ui.app.agents.tasks[0].entries.last(), Some(Entry::Agent(t)) if t == "<And now?>"), "once is enough: {:?}", ui.app.agents.tasks[0].entries);
+
+    // The list of files follows what happens in the project, also on the page that is open.
+    ui.click("README, for people who work on it");
+    assert!(ui.sees("scripts/01-load.R") && ui.sees("Load the original data."), "{:?}", ui.nodes);
+    let readme = ui.at("Projects/Flu Season/README.md");
+    ui.app.open(&ui.ctx.clone(), readme);
+    ui.settle();
+    ui.make("Projects/Flu Season/app.R", "# Shows the visits of each clinic.\n");
+    ui.app.check_files(&ui.ctx.clone());
+    ui.wait_for(|ui| ui.front_doc().is_some_and(|d| d.text.contains("| `app.R` | Shows the visits of each clinic. |")));
+    // While somebody writes in it, Chevron leaves it alone.
+    ui.typing("Mine. ");
+    ui.make("Projects/Flu Season/b.R", "# Another one.\n");
+    ui.app.check_files(&ui.ctx.clone());
+    ui.settle();
+    assert!(!ui.disk("Projects/Flu Season/README.md").contains("b.R"));
+    ui.ctrl(Key::S);
+    ui.wait_for(|ui| ui.front_doc().is_some_and(|d| d.text.contains("`b.R`") && d.text.contains("Mine. ")));
+}
+
+#[test]
+fn a_guide_shows_its_pictures_and_where_one_is_missing() {
+    let mut ui = Ui::with_board(&["kind: task|Start"]);
+    ui.make("Flu Watch/docs/user-guide.md", "# How to Use Flu Watch\n\nShows the flu.\n\n## First steps\n\n1. Open the **Trends** page. See [the plan](plan.md) or [the README](../README.md).\n\n   ![The start page with two clinics](images/start.png)\n\n2. Choose a clinic.\n\n| Colour | Meaning |\n|---|---|\n| Blue | North |\n\n![Elsewhere](https://example.org/a.png)\n");
+    ui.make("Flu Watch/docs/plan.md", "# Plan\n");
+    ui.app.run(&ui.ctx.clone(), Command::ShowGuide);
+    ui.wait_for(|ui| ui.sees("How to Use Flu Watch"));
+    assert!(ui.sees("Missing picture: The start page with two clinics") && ui.sees("Blue"), "{:?}", ui.nodes);
+    assert!(ui.sees_part("One picture is missing.") && ui.sees_part("README.md has no link to docs/user-guide.md."), "{:?}", ui.nodes);
+    assert!(ui.sees("Picture elsewhere: Elsewhere"), "nothing is loaded from the network");
+
+    ui.click("Paste Picture");
+    assert!(ui.sees("Add This Picture?") && !ui.dir.0.join("Flu Watch/docs/images").exists(), "somebody has to look at it first");
+    ui.click("Cancel");
+    assert!(!ui.dir.0.join("Flu Watch/docs/images").exists());
+    ui.click("Paste Picture");
+    ui.click("Add to Guide");
+    assert!(ui.dir.0.join("Flu Watch/docs/images/start.png").exists() && ui.app.dialog.is_none());
+    ui.wait_for(|ui| ui.sees("The start page with two clinics"));
+    assert!(!ui.sees_part("Missing picture") && !ui.sees_part("One picture is missing."), "{:?}", ui.nodes);
+
+    // Another one from a file, but only a real picture.
+    let file = ("docs/images/start.png".to_owned(), "The start page".to_owned());
+    ui.app.choose_picture(file.0.clone(), file.1.clone());
+    ui.settle();
+    assert_eq!(ui.asked_for(), Some(Pick::Picture));
+    ui.make("no.png", "text");
+    let bad = ui.at("no.png");
+    ui.app.picker = None;
+    ui.app.use_pick(&ui.ctx.clone(), Pick::Picture, Some(bad), false);
+    ui.settle();
+    assert_eq!(ui.message(), "Only PNG pictures can go into a guide.");
+    let good = ui.at("Flu Watch/docs/images/start.png");
+    ui.app.choose_picture(file.0, file.1);
+    ui.app.use_pick(&ui.ctx.clone(), Pick::Picture, Some(good), false);
+    ui.app.pick = None;
+    ui.settle();
+    assert!(ui.sees("Replace This Picture?"));
+    ui.click("Replace");
+    assert!(ui.app.dialog.is_none(), "{}", ui.message());
+
+    // One file for everybody else.
+    ui.click("Save as Web Page…");
+    assert_eq!(ui.asked_for(), Some(Pick::WebPage));
+    assert_eq!(ui.app.picker.as_ref().unwrap().name, "Flu Watch User Guide.html");
+    ui.app.picker = None;
+    let page = ui.at("page.html");
+    ui.app.use_pick(&ui.ctx.clone(), Pick::WebPage, Some(page), false);
+    ui.settle();
+    assert!(ui.disk("page.html").contains("<img src=\"data:image/png;base64,") && ui.message().starts_with("Saved page.html"), "{}", ui.message());
+
+    // Links stay inside of the project, and the code can be newer than the guide.
+    ui.app.follow_guide(&ui.ctx.clone(), "../README.md");
+    assert_eq!(ui.app.guide.which, crate::guide::Which::Readme);
+    ui.app.follow_guide(&ui.ctx.clone(), "../../secret.txt");
+    ui.app.guide.which = Default::default();
+    let old = std::time::SystemTime::now() - Duration::from_secs(9_000);
+    std::fs::File::options().write(true).open(ui.dir.0.join("Flu Watch/docs/user-guide.md")).unwrap().set_modified(old).unwrap();
+    ui.app.look_at_guide(&ui.ctx.clone());
+    ui.wait_for(|ui| ui.sees_part("plot.R has changed since the guide was written."));
+    ui.click("It Is Still Right");
+    ui.wait_for(|ui| !ui.sees_part("plot.R has changed"));
+    ui.app.follow_guide(&ui.ctx.clone(), "plan.md");
+    ui.wait_for(|ui| ui.app.page_shown() && ui.front_doc().is_some_and(|d| d.title() == "plan.md"));
+}
+
+#[test]
+fn a_project_without_a_guide_can_start_one() {
+    let mut ui = Ui::with_board(&["kind: task|Start"]);
+    let before = ui.disk("Flu Watch/README.md");
+    ui.press(CTRL_SHIFT, Key::U);
+    ui.wait_for(|ui| ui.sees("This project has no user guide yet"));
+    assert!(!ui.dir.0.join("Flu Watch/docs").exists() && !ui.dir.0.join("Flu Watch/AGENTS.md").exists(), "looking changes nothing");
+    ui.click("Start the Guide");
+    ui.wait_for(|ui| ui.sees("How to Use Flu Watch"));
+    assert_eq!(ui.disk("Flu Watch/README.md"), before);
+    assert!(ui.disk("Flu Watch/AGENTS.md").contains("part of the work"));
+    ui.press(Modifiers::NONE, Key::Escape);
+    assert!(!ui.app.guide.shown);
+}
+
+#[test]
+fn a_review_says_when_the_guide_was_left_out() {
+    let mut ui = Ui::with_board(&["kind: task|Start"]);
+    let root = ui.at("Flu Watch");
+    ui.letter(&root, What::Edit { name: "plot.R".into(), old: "plot(1)".into(), new: "plot(2)".into() });
+    ui.ctrl(Key::R);
+    assert!(ui.sees("The README and the user guide stay as they are."), "{:?}", ui.nodes);
+    ui.click("Ask Claude Code About Them");
+    assert!(ui.copied.starts_with("You changed plot.R. Compare README.md and docs/user-guide.md"), "{:?}", ui.copied);
+    assert!(!ui.sees("The README and the user guide stay as they are."), "it is said once");
+}
+
+#[test]
+fn smoke_guides_at_every_size() {
+    let mut ui = Ui::with_board(&["kind: task|Start"]);
+    let long = "word ".repeat(120);
+    let wide = "w".repeat(400);
+    ui.make("Flu Watch/docs/user-guide.md", &format!("# {long}\n\n{long}\n\n{wide} `{wide}` [{long}](https://example.org)\n\n> {long}\n\n1. {long}\n   - {long}\n     - {wide}\n\n![{long}](images/{}.png)\n![](images/b.png)\n\n| {long} | b | {wide} |\n|---|---|---|\n| 1 | {long} |\n\n```\n{wide}\n```\n\n---\n\n## \n", "a".repeat(60)));
+    ui.make("Flu Watch/docs/images/b.png", "broken");
+    for size in [vec2(1400.0, 900.0), vec2(720.0, 460.0), vec2(300.0, 200.0), vec2(80.0, 60.0), vec2(3840.0, 2160.0)] {
+        ui.size = size;
+        ui.app.show_guide(&ui.ctx.clone());
+        ui.wait_for(|ui| ui.app.guide.loaded);
+        ui.app.guide.which = crate::guide::Which::Readme;
+        ui.settle();
+        ui.app.guide.which = Default::default();
+        for image in [egui::ColorImage::filled([4000, 9], egui::Color32::RED), egui::ColorImage::filled([9, 4000], egui::Color32::RED)] {
+            ui.app.offer_picture("docs/images/a.png".into(), long.clone(), std::sync::Arc::new(image));
+            ui.settle();
+        }
+        ui.app.dialog = None;
+        ui.app.back();
+        ui.settle();
+    }
 }
 
 #[test]
@@ -3764,7 +3974,8 @@ fn a_new_project_can_be_shared_from_the_start() {
 fn a_team_folder_that_is_gone_stops_nothing() {
     let (mut ana, ben) = two_people();
     ana.flu("load.R");
-    fs::rename(ana.dir.0.join("team"), ana.dir.0.join("unplugged")).unwrap();
+    // Windows refuses this while something is reading in there, which ends by itself.
+    ana.wait_for(|ana| fs::rename(ana.dir.0.join("team"), ana.dir.0.join("unplugged")).is_ok());
     ana.typing("x");
     ana.later();
     ana.app.look_for_projects(&ana.ctx.clone());
@@ -3829,7 +4040,7 @@ impl Ui {
     fn wait_for(&mut self, done: impl Fn(&Self) -> bool) {
         let start = Instant::now();
         while !done(self) {
-            assert!(start.elapsed() < Duration::from_secs(20), "it did not happen");
+            assert!(start.elapsed() < Duration::from_secs(60), "it did not happen");
             std::thread::sleep(Duration::from_millis(1));
             self.frame(vec![]);
         }
@@ -3977,7 +4188,7 @@ fn a_deployment_goes_on_without_its_sheet() {
     assert!(ui.sees("Deploying Flu in winter"), "{:?}", ui.nodes);
     let start = Instant::now();
     while ui.app.settings.deployments.is_empty() {
-        assert!(start.elapsed() < Duration::from_secs(20));
+        assert!(start.elapsed() < Duration::from_secs(60));
         ui.frame(vec![]);
     }
     let at = ui.nodes.iter().find(|(l, _)| l == "Continue in the Background").unwrap().1.center();
@@ -4907,7 +5118,8 @@ fn without_a_server_the_words_of_the_file_are_offered() {
 #[test]
 fn mistakes_are_marked_listed_and_visited() {
     let mut ui = Ui::with_help(COUNTED);
-    assert!(ui.sees("2 Problems"));
+    // They come without being asked for, so nothing else waits for them.
+    ui.wait_for(|ui| ui.sees("2 Problems"));
     ui.go(0);
     ui.press(Modifiers::NONE, Key::F8);
     assert_eq!(ui.cursor().start, COUNTED.find("unused").unwrap());

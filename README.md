@@ -2,6 +2,10 @@
 
 A code editor written in Rust, designed for working with AI agents. Files are on the left, the page is in the middle, and agents are on the right.
 
+![A change that an agent proposes, with its reason, the tests that pass with it, and buttons to accept or reject it](docs/images/review.png)
+
+The [user guide](docs/user-guide.md) shows how to use it, step by step and with pictures. This page has the details.
+
 Type does most of the work: Garamond for titles and prose, Inter for the interface, Geist Mono for code. Keywords are set in a heavier weight instead of a colour, and Markdown is set like a page. Light and dark follow the system.
 
 Three details come from television. A ring dials when you open a folder, a red light glides along the top edge while something is working, and an amber dot means an agent is waiting for you.
@@ -48,6 +52,7 @@ cargo run --release -- path/to/folder
 | Ctrl+R | Review the changes or the plan an agent proposes |
 | Ctrl+Shift+K | Show or hide all projects |
 | Ctrl+K, Ctrl+T | Show or hide the board, add a task |
+| Ctrl+Shift+U | Show or hide the user guide |
 | Ctrl+Shift+G | Show or hide Git |
 | Ctrl+E | Show or hide the explorer |
 | Ctrl+Shift+B | Show or hide Memory Alpha |
@@ -219,6 +224,7 @@ This has been tried with a pretend agent only, not with one on a real server.
 | `read_board`, `propose_plan` | See the project's board, and propose milestones, epics and tasks |
 | `take_task`, `update_task` | Work on a task from the board, and say how it is going |
 | `propose_edit`, `propose_file`, `propose_note` | Propose a change or a note |
+| `check_guide` | See what the README and the user guide still need, and how to write them |
 | `check_proposals` | See what you decided, and wait for it |
 
 These tools don't write to your files, with one exception: an agent keeps its own task on the board up to date. `App::decide` in `src/agent.rs` is the only way a proposed change can be saved, and only you can start it:
@@ -376,7 +382,9 @@ It can't recognise people's names in a text. [dataflow/README.md](dataflow/READM
 | `data/clean` | Data made by the scripts. |
 | `scripts` | Numbered in the order they run. |
 | `output` | Tables and plots. The scripts can make them again. |
-| `README.md` | Your sentence. Memory Alpha and agents use it as the project's description. |
+| `README.md` | Your sentence, and a list of the files that keeps itself up to date. Memory Alpha and agents use it as the project's description. |
+| `docs/user-guide.md` | The [guide](#readme-and-user-guide) for people who use the result |
+| `AGENTS.md` | What every agent has to know before it starts |
 | `board` | The first milestone, if you named one. |
 | `.gitignore` | Keeps `/data/` out of git and out of Memory Alpha. |
 
@@ -385,6 +393,30 @@ A Python project also gets a `requirements.txt`.
 Projects go into `Projects` in Chevron's own folder. That is the folder the program is in, or this folder while you build it from source. If Chevron is installed where programs usually go, such as `Program Files` or `/usr`, it uses `Chevron` in your home folder instead. **Change…** in the New Project window picks another folder.
 
 The project's name at the top of the files opens a list of all projects.
+
+## README and user guide
+
+Every project has both. The README is for people who work on it, and the user guide is for people who use the result and never see the code. **Guide** (Ctrl+Shift+U) shows them as pages.
+
+**Agents write them, you decide.** `AGENTS.md` tells every agent that a change is finished only when both texts are right again, and how to write them: in numbered steps, with the names as they are on the screen, and with pictures. Agents in the window get this with your first question. Codex and Copilot read the file by themselves, and so does Claude Code from version 2.1.277. Change the file as you like. If a project has a `CLAUDE.md` or `.github/copilot-instructions.md` instead, Chevron uses that.
+
+**What Chevron does by itself**
+
+- It keeps the list of files in the README up to date. The description of each file is the first sentence of the comment at its top. Delete the line above the list to write it yourself.
+- It says what is missing: a picture, a file that a link points to, or a guide that is older than the code.
+- When you review a change to the code, it says whether the README and the guide stay as they are. One click asks the agent about them.
+
+**Pictures.** The guide shows a place for each picture that is missing, with a description of what it should show.
+
+1. Press Windows+Shift+S and select the part of the screen that matters.
+2. In the guide, press **Paste Picture**. You can also choose a PNG file, or take the last plot from R or Python.
+3. Check that the picture shows made-up data only, and press **Add to Guide**.
+
+**For people without Chevron**, **Save as Web Page…** makes one file with all pictures in it. It opens in every browser and loads nothing from the network.
+
+**For a project that you have already**, press **Start the Guide**. Files that exist stay as they are.
+
+**What it can't do:** Chevron doesn't take pictures of your app by itself, and it can't tell whether a sentence in the guide is still true. It only sees that the code is newer. The guide works for projects on this computer.
 
 ## GitHub
 
@@ -542,4 +574,4 @@ Only for Posit Connect, GitHub, Azure DevOps, TeamDynamix, Wrike, your servers a
 
 ## Fonts
 
-EB Garamond, Inter and Geist Mono are included under the SIL Open Font License. The licences are in `assets/fonts`.
+EB Garamond, Inter and Geist Mono are included under the SIL Open Font License. The licences are in `assets/fonts`. Letters and symbols that they don't have, such as Chinese or Arabic ones, come from the fonts of your computer.

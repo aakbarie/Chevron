@@ -319,6 +319,8 @@ pub fn survey(root: &str, found: &Found, programs: &Programs, flow: &Flow) -> Re
         let wanted = reach(&found.file, &files, &texts);
         files.iter_mut().filter(|f| f.sort == Sort::Plain).for_each(|f| f.goes = wanted.contains(&f.name));
     }
+    // Texts for people and agents are not a part of the app. If its code does use one, the window says so.
+    files.iter_mut().filter(|f| f.sort == Sort::Plain && crate::guide::is_part(&f.name)).for_each(|f| f.goes = false);
     files.iter_mut().for_each(|f| f.usual = f.goes);
     let going: Vec<(String, &String)> = files.iter().filter(|f| f.goes).filter_map(|f| Some((f.name.clone(), texts.get(&f.name)?))).collect();
     for file in files.iter_mut().filter(|f| !f.goes).take(1000) {

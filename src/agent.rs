@@ -135,6 +135,14 @@ pub struct Task {
     equipped: bool,
     /// What the checks say about its changes.
     pub checks: Report,
+    /// The user has asked it whether the README and the guide are still right.
+    pub asked_about_guide: bool,
+}
+
+impl Task {
+    pub fn machine_is_local(&self) -> bool {
+        self.machine.is_local()
+    }
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -212,7 +220,7 @@ impl Agents {
     pub fn begin(&mut self, who: Who, machine: Machine, root: String, title: String) -> u64 {
         self.last_id += 1;
         let token = crate::ssh::random_hex();
-        self.tasks.push(Task { id: self.last_id, machine, root, who, token, card: None, title, entries: Vec::new(), changes: Vec::new(), working: false, asks: false, stops: 0, looking: None, equipped: false, checks: Report::default() });
+        self.tasks.push(Task { id: self.last_id, machine, root, who, token, card: None, title, entries: Vec::new(), changes: Vec::new(), working: false, asks: false, stops: 0, looking: None, equipped: false, checks: Report::default(), asked_about_guide: false });
         self.last_id
     }
 
@@ -386,7 +394,18 @@ impl App {
             return Err(format!("You do not let agents use {}. You can change that in Memory Alpha.", name_of(&root)));
         }
         let known = self.agents.workers.contains_key(&id);
+        // Whoever starts to work here first learns how.
+        let mut primer = None;
         if !known {
+            let (from, text) = self.primer(&root);
+            let text = self.flow.text(&agent.place(), name_of(&root), vec![from.clone()], &text).map_err(|r| r.why)?;
+            primer = Some(text);
+            if let Some(task) = self.agents.task(id) {
+                let first = !task.entries.iter().any(|e| matches!(e, Entry::Step(s) if s.starts_with("Knows ") && s.ends_with(&from)));
+                if first {
+                    task.entries.push(Entry::Step(format!("Knows {from}")));
+                }
+            }
             let start = self.agents.start.take().ok_or("Agents are switched off.")?;
             let worker = start(self, ctx, agent, &root, &token);
             self.agents.start = Some(start);
@@ -394,7 +413,7 @@ impl App {
             self.agents.workers.insert(id, worker?);
         }
         let mut parts = Vec::new();
-        for part in [earlier.filter(|_| !known), context, looking, text].into_iter().flatten() {
+        for part in [primer, earlier.filter(|_| !known), context, looking, text].into_iter().flatten() {
             parts.push(part.deliver(&agent.place()).map_err(|r| r.why)?);
         }
         if let Some(worker) = self.agents.workers.get_mut(&id) {

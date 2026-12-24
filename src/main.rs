@@ -18,6 +18,8 @@ mod deploy;
 mod deploy_view;
 mod desk;
 mod lsp;
+mod guide;
+mod guide_view;
 mod machine;
 mod markdown;
 mod mail;

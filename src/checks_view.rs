@@ -31,7 +31,7 @@ pub fn section(app: &App, ui: &mut Ui, look: &Look, task: &Task, actions: &mut V
     let report = &task.checks;
     let tests = report.fits(&task.stands());
     if report.wrong.is_empty() && tests.is_none() && report.has_tests != Some(true) {
-        return;
+        return about_guide(ui, look, task, actions);
     }
     if !report.wrong.is_empty() {
         let (first, n) = (&report.wrong[0], report.wrong.len());
@@ -64,6 +64,26 @@ pub fn section(app: &App, ui: &mut Ui, look: &Look, task: &Task, actions: &mut V
         }
     }
     ui.add_space(26.0);
+    about_guide(ui, look, task, actions);
+}
+
+/// Code has changed, and the texts about it have not. That can be right, so it is only a remark.
+fn about_guide(ui: &mut Ui, look: &Look, task: &Task, actions: &mut Vec<Action>) {
+    if task.working || task.asked_about_guide || !task.machine_is_local() || !crate::guide::forgets_guide(task) {
+        return;
+    }
+    let id = task.id;
+    let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+    let mut place = row(ui, line.translate(vec2(7.0, 0.0)), Layout::right_to_left(Align::Center));
+    if quiet(&mut place, look, &format!("Ask {} About Them", task.who.name())).on_hover_text("It compares both with its changes, and proposes what has to change.").clicked() {
+        actions.push(Box::new(move |app, ctx| app.ask_about_guide(ctx, id)));
+    }
+    let room = place.min_rect().left() - line.left() - 10.0;
+    let text = "The README and the user guide stay as they are.";
+    theme::write(ui.painter(), line.left_center(), text, theme::body(13.0), look.soft, room);
+    let spot = ui.interact(line.with_max_x(line.left() + room.max(0.0)), ui.scope_id().with("about guide"), Sense::hover());
+    spot.widget_info(|| eframe::egui::WidgetInfo::labeled(eframe::egui::Role::Label, true, text));
+    ui.add_space(20.0);
 }
 
 /// Something to say, and what can be done about it on the right.

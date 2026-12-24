@@ -237,8 +237,9 @@ impl App {
     }
 
     /// Add a document without showing it, unless there is none yet.
-    fn put_back(&mut self, doc: Document) {
+    fn put_back(&mut self, mut doc: Document) {
         let id = doc.id;
+        doc.number = self.free_number();
         self.docs.push(doc);
         if self.active.is_none() {
             self.activate(id);

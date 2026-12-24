@@ -908,6 +908,11 @@ impl App {
     /// Put that into the box for writing to the agent, or hand it over for one that works elsewhere.
     pub fn ask_to_correct(&mut self, ctx: &Context, id: u64) {
         let Some(text) = self.complaint(id) else { return };
+        self.say_to_task(ctx, id, text);
+    }
+
+    /// Something to tell the agent that has a task. The user reads it and sends it.
+    pub fn say_to_task(&mut self, ctx: &Context, id: u64, text: String) {
         match self.agents.task(id).map(|t| t.who.clone()) {
             Some(Who::Inside(_) | Who::Elsewhere(_)) => {
                 self.agents.current = Some(id);

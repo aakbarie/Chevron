@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use crate::agent::inside;
 use crate::board::{self, Board, Idea, Item, State};
 use crate::explorer::name_of;
+use crate::guide;
 use crate::machine::Machine;
 use crate::history::History;
 use crate::mail::{Answer, Letter, Mailbox, What};
@@ -225,14 +226,16 @@ impl Server {
         }
         format!(
             "Chevron is the user's editor. These tools work in the project “{}”.\n\
-             - Files are read with read_file and found with list_files and search_files. Data files and results are never available, by design: ask the user about their structure instead.\n\
-             - {LEFT_OUT} stands for a password, a key or a number that points at a person. Lines with it have to stay exactly as they are.\n\
              - Change files only with propose_edit and propose_file. Nothing is saved until the user accepts it in Chevron. check_proposals says what they decided.\n\
-             - read_board shows the plan of the project: milestones, epics and tasks. Before you work on a task, take it with take_task, so that nobody else starts it too. Only the user adds to the board, through propose_plan, and only the user says that something is done.\n\
-             - A task comes with what was proposed for it before. Do not propose again what the user rejected, unless they ask for it.\n\
-             - The specification of an epic comes with each of its tasks. Build what it says, and nothing it leaves out. Ask the user about what is still open, and propose a change to the page if something in it turns out wrong.\n\
-             - search_memory finds what the user's other projects and notes know about a question. Look there before solving something from scratch.",
-            self.name()
+             - {} Start with check_guide: it has the user's instructions for this project.\n\
+             - Data files and results are never available, by design. Ask the user about their structure instead.\n\
+             - {LEFT_OUT} stands for a password, a key or a number that points at a person. Lines with it stay exactly as they are.\n\
+             - read_board shows the plan. Take a task with take_task before you work on it, so that nobody else starts it too. Only the user adds to the board, through propose_plan, and says that something is done.\n\
+             - A task comes with earlier proposals for it. Do not propose again what the user rejected, unless they ask.\n\
+             - The specification of an epic comes with its tasks. Build what it says, and nothing it leaves out. Ask the user about what is still open, and propose a change to the page if it turns out wrong.\n\
+             - search_memory finds what the user's other projects and notes know. Look there before solving something from scratch.",
+            self.name(),
+            guide::IN_SHORT,
         )
     }
 
@@ -259,6 +262,7 @@ impl Server {
             "take_task" => &|| self.take_task(&to, given),
             "update_task" => &|| self.update_task(&to, given),
             "check_proposals" => &|| self.check_proposals(&to, given),
+            "check_guide" => &|| self.check_guide(&to),
             _ => return None,
         };
         if let Some(why) = &self.trouble {
@@ -518,7 +522,7 @@ impl Server {
     fn take_task(&self, to: &To, given: &Value) -> Said {
         let item = board::take(&self.root, text(given, "task")?, &to.name, &(self.settings)().mine())?;
         let mut out = self.brief(to, &item)?;
-        out.push(format!("{} is yours now. Name it in `task` when you propose changes. Say how it goes with update_task, and set the status to review when everything under “Done when” is true.", item.key));
+        out.push(format!("{} is yours now. Name it in `task` when you propose changes. Say how it goes with update_task, and set the status to review when everything under “Done when” is true. README.md and docs/user-guide.md have to be right by then, too: check_guide helps with that.", item.key));
         Ok(out)
     }
 
@@ -557,6 +561,19 @@ impl Server {
         let letter = Letter { id: Mailbox::new_id(), agent: to.name.clone(), by: self.by.clone(), root: self.root.clone(), why, task, what, answer: Answer::Waiting, checks: None };
         self.mailbox.post(&letter).map_err(|e| format!("Chevron could not keep the proposal: {e}"))?;
         Ok(vec!["The user will see this in Chevron. Nothing is saved until they accept it. check_proposals tells what they decided.".into()])
+    }
+
+    /// What is wrong with the README and the guide, as this agent wants them to be, and how both should be.
+    fn check_guide(&self, to: &To) -> Said {
+        let lines = guide::check(&self.root, |name| self.whole(to, name)).lines();
+        let found = if lines.is_empty() {
+            "Nothing is missing or broken in README.md and docs/user-guide.md. Whether they still say what is true, only a comparison with the code can tell.".to_owned()
+        } else {
+            format!("What Chevron found, with your own proposals in place:\n\n{}", lines.iter().map(|l| format!("- {l}\n")).collect::<String>())
+        };
+        let (from, rules) = guide::instructions(&self.root);
+        let rules = format!("{}\n\n{rules}", from.map_or("How to do it:".to_owned(), |f| format!("How to do it, from {f}:")));
+        Ok(vec![self.send(to, vec!["Remarks about the README and the guide".into()], &found)?, self.send(to, vec![from.unwrap_or("How to write a guide").into()], &rules)?])
     }
 
     fn check_proposals(&self, to: &To, given: &Value) -> Said {
@@ -736,6 +753,7 @@ fn tools() -> Value {
             }), &["task", "note"]),
         tool("check_proposals", "Check Proposals", "See what the user decided about your proposals in this project, and whether the code can be read and passes the tests, as far as Chevron has checked that. Messages of tests can hold data, so only their names are here: ask the user for more.", true,
             json!({ "wait_seconds": count("Wait up to this long for a decision, at most 45", 0) }), &[]),
+        tool("check_guide", "Check README and Guide", "See what is missing or broken in README.md and docs/user-guide.md, which code is newer than the guide, and how to write both. Your own waiting proposals count as if they were accepted. Use it before you say that a change is finished.", true, json!({}), &[]),
     ])
 }
 
@@ -853,7 +871,10 @@ mod tests {
         assert_eq!(answers.len(), 6, "a notification gets no answer: {answers:?}");
         assert_eq!((&answers[0]["id"], &answers[0]["result"]["protocolVersion"]), (&json!("a"), &json!("2025-06-18")));
         assert_eq!(answers[0]["result"]["serverInfo"]["name"], "chevron");
-        assert!(answers[0]["result"]["instructions"].as_str().unwrap().contains("“Flu”"));
+        let instructions = answers[0]["result"]["instructions"].as_str().unwrap();
+        assert!(instructions.contains("“Flu”") && instructions.contains("docs/user-guide.md are part of the work"));
+        // Claude Code used to cut everything after this.
+        assert!(instructions.chars().count() < 2_048 - 40, "{}", instructions.chars().count());
         assert_eq!(answers[1]["result"], json!({}));
         let tools = answers[2]["result"]["tools"].as_array().unwrap();
         for tool in tools {
@@ -864,7 +885,7 @@ mod tests {
             // Everything that is on offer is there, and says what is missing.
             assert!(desk.server.call("Test", tool["name"].as_str().unwrap(), &json!({})).is_some());
         }
-        assert_eq!(tools.len(), 13);
+        assert_eq!(tools.len(), 14);
         assert_eq!([&answers[3], &answers[4], &answers[5]].map(|a| a["error"]["code"].as_i64().unwrap()), [-32601, -32700, -32600]);
         assert_eq!(*desk.server.client.lock().unwrap(), "Claude Code");
         assert_eq!(desk.one(hello("1999-01-01"))["result"]["protocolVersion"], "2025-11-25");
@@ -876,7 +897,7 @@ mod tests {
         let answer = desk.one(modern(1, "server/discover", MODERN, json!({})));
         assert_eq!(answer["result"]["resultType"], "complete");
         assert_eq!(answer["result"]["supportedVersions"][0], MODERN);
-        assert_eq!(desk.one(modern(1, "tools/list", MODERN, json!({})))["result"]["tools"].as_array().unwrap().len(), 13);
+        assert_eq!(desk.one(modern(1, "tools/list", MODERN, json!({})))["result"]["tools"].as_array().unwrap().len(), 14);
         let answer = desk.one(modern(1, "tools/list", "2030-01-01", json!({})));
         assert_eq!((&answer["error"]["code"], &answer["error"]["data"]["requested"]), (&json!(-32022), &json!("2030-01-01")));
         let mut incomplete = modern(1, "tools/list", MODERN, json!({}));
@@ -964,6 +985,23 @@ mod tests {
         desk.server.mailbox.answer(&desk.letters()[1].id, Answer::Failed("Too late.".into())).unwrap();
         let said = desk.tool("check_proposals", json!({ "wait_seconds": 40 })).unwrap().concat();
         assert_eq!(said, "scripts/load.R: accepted and saved\nscripts/load.R: not possible: Too late.\nR/new.R: waiting for the user\nCounting visits: waiting for the user\n");
+    }
+
+    #[test]
+    fn an_agent_sees_what_the_guide_still_needs() {
+        let desk = Desk::new();
+        let check = || desk.tool("check_guide", json!({})).unwrap().concat();
+        let said = check();
+        assert!(said.contains("There is no docs/user-guide.md") && said.contains("How to do it:") && said.contains("made-up data"), "{said}");
+        // Its own proposals count, and those of others do not.
+        let file = |path: &str, text: &str| desk.tool("propose_file", json!({ "path": path, "text": text, "why": "Test" })).unwrap();
+        file("docs/user-guide.md", "# How to Use Flu\n\n## First steps\n\n1. Open it.\n\n![The first page](images/first.png)\n");
+        let said = check();
+        assert!(!said.contains("There is no docs/user-guide.md") && said.contains("docs/images/first.png") && said.contains("README.md has no link to docs/user-guide.md."), "{said}");
+        // The project's own rules come before those of Chevron.
+        fs::write(desk.dir.0.join("Flu/AGENTS.md"), "# Rules\n\nWrite docs/user-guide.md in Dutch.\n").unwrap();
+        let said = check();
+        assert!(said.contains("How to do it, from AGENTS.md:") && said.contains("in Dutch") && !said.contains("made-up data"), "{said}");
     }
 
     #[test]

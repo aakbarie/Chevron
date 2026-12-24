@@ -15,9 +15,9 @@ use std::sync::Arc;
 
 use eframe::egui::text::{LayoutJob, TextWrapping};
 use eframe::egui::{pos2, 
-    self, Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, FontTweak, Galley, Id, Painter, Pos2,
-    Rect, Response, Role, Sense, Shadow, Stroke, StrokeKind, SystemTheme, TextFormat, TextStyle, Theme, ThemePreference, Ui,
-    Vec2, ViewportCommand, WidgetInfo, vec2,
+    self, Color32, ColorImage, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, FontTweak, Galley, Id, Painter, Pos2,
+    Rect, Response, Role, Sense, Shadow, Stroke, StrokeKind, SystemTheme, TextFormat, TextStyle, TextureFilter, TextureHandle, TextureOptions,
+    Theme, ThemePreference, Ui, Vec2, ViewportCommand, WidgetInfo, vec2,
 };
 use serde::{Deserialize, Serialize};
 
@@ -184,8 +184,8 @@ fn fonts() -> FontDefinitions {
     const INTER: &[u8] = include_bytes!("../assets/fonts/Inter.ttf");
     const MONO: &[u8] = include_bytes!("../assets/fonts/GeistMono.ttf");
     let mut fonts = FontDefinitions::default();
-    // egui's own fonts fill in for symbols that these three do not have.
-    let fallback = fonts.families[&FontFamily::Proportional].clone();
+    // egui's own fonts fill in for symbols that these three do not have. For code, the first of them has letters of equal width too.
+    let [fallback, for_code] = [FontFamily::Proportional, FontFamily::Monospace].map(|f| fonts.families[&f].clone());
     for (name, bytes, weight, target) in [
         ("title", GARAMOND, 500.0, family("title")),
         ("prose", GARAMOND, 420.0, family("prose")),
@@ -199,7 +199,7 @@ fn fonts() -> FontDefinitions {
         tweak.coords.push(b"wght", weight);
         fonts.font_data.insert(name.into(), Arc::new(FontData::from_static(bytes).tweak(tweak)));
         let mut chain = vec![name.to_owned()];
-        chain.extend(fallback.iter().cloned());
+        chain.extend(if name.starts_with("code") { &for_code } else { &fallback }.iter().cloned());
         fonts.families.insert(target, chain);
     }
     fonts
@@ -316,6 +316,33 @@ pub enum Kind {
 }
 
 /// Tell screen readers, and the tests, what this is.
+/// A picture that is ready to be shown. Smaller copies made in advance keep thin lines smooth.
+/// Graphics cards have a limit, so a picture that is larger loses detail instead of ending the program.
+pub fn texture(ctx: &Context, name: &str, image: Arc<ColorImage>) -> TextureHandle {
+    let options = TextureOptions { mipmap_mode: Some(TextureFilter::Linear), ..TextureOptions::LINEAR };
+    let [width, height] = image.resolution();
+    let step = width.max(height).div_ceil(ctx.input(|i| i.max_texture_side).max(1));
+    if step < 2 {
+        return ctx.load_texture(name, image, options);
+    }
+    let size = [width.div_ceil(step), height.div_ceil(step)];
+    let from = image.pixels();
+    let pixels = (0..size[0] * size[1]).map(|i| {
+        let (left, top) = (i % size[0] * step, i / size[0] * step);
+        let mut sum = [0; 4];
+        let mut count = 0;
+        for y in top..height.min(top + step) {
+            for pixel in &from[y * width + left..y * width + width.min(left + step)] {
+                pixel.to_array().iter().zip(&mut sum).for_each(|(part, all)| *all += usize::from(*part));
+                count += 1;
+            }
+        }
+        let [r, g, b, a] = sum.map(|all| (all / count) as u8);
+        Color32::from_rgba_premultiplied(r, g, b, a)
+    });
+    ctx.load_texture(name, ColorImage::new(size, pixels.collect()), options)
+}
+
 pub fn describe(response: &Response, selected: bool, label: &str) {
     response.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, label));
 }
@@ -384,6 +411,8 @@ pub enum Icon {
     Deploy,
     /// Three columns of cards.
     Board,
+    /// An open book.
+    Guide,
     /// Four projects.
     Projects,
     /// A line that leaves another one.
@@ -467,6 +496,15 @@ pub fn draw_icon(p: &Painter, c: Pos2, icon: Icon, colour: Color32) {
                 p.rect_stroke(Rect::from_min_size(c + vec2(x - 1.9, -5.5), vec2(3.8, tall)), 1.2, Stroke::new(1.3, colour), StrokeKind::Middle);
             }
         }
+        Icon::Guide => {
+            // Two pages that meet in the middle, a little lower there.
+            let pen = Stroke::new(1.3, colour);
+            for side in [-1.0, 1.0] {
+                let page = [vec2(0.0, -4.0), vec2(side * 3.4, -5.4), vec2(side * 7.0, -4.6), vec2(side * 7.0, 4.6), vec2(side * 3.4, 3.8), vec2(0.0, 5.2)];
+                p.line(page.iter().map(|at| c + *at).collect(), pen);
+            }
+            p.line_segment([c + vec2(0.0, -4.0), c + vec2(0.0, 5.2)], pen);
+        }
         Icon::Projects => {
             for at in [vec2(-3.7, -3.7), vec2(3.7, -3.7), vec2(-3.7, 3.7), vec2(3.7, 3.7)] {
                 p.rect_stroke(Rect::from_center_size(c + at, Vec2::splat(5.0)), 1.4, Stroke::new(1.3, colour), StrokeKind::Middle);
@@ -530,6 +568,19 @@ mod tests {
         };
         let (a, b) = (brightness(a), brightness(b));
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn symbols_that_programs_print_can_be_shown() {
+        let ctx = Context::default();
+        ctx.set_fonts(fonts());
+        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+        // Programs that draw their own windows need these. Others, such as the thin tick of pytest, come from the fonts of the system.
+        let symbols = "✔✖ℹ⚠★●○◉•…→←↑↓❯›»─━│┃┌┐└┘├┤┬┴┼╭╮╰╯═║█▉▊▋▌▍▎▏░▒▓▁▂▃▄▅▆▇■□▪▲▶▼◀";
+        for font in [code(13.0), code_strong(13.0)] {
+            let missing: String = symbols.chars().filter(|c| !ctx.fonts_mut(|f| f.has_glyph(&font, *c))).collect();
+            assert_eq!(missing, "");
+        }
     }
 
     #[test]

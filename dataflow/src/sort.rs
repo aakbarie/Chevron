@@ -73,12 +73,15 @@ fn is_code(file: &str, ending: &str) -> bool {
 fn is_part(lower: &str, file: &str, ending: &str) -> bool {
     let folder = lower.strip_suffix(file).unwrap_or("");
     let for_web = folder.split('/').any(|f| matches!(f, "www" | "assets" | "static" | "public" | "templates"));
+    // The pictures of a user guide, which somebody has looked at before they went in.
+    let for_guide = format!("/{folder}").contains("/docs/images/");
     matches!(
         file,
         ".gitignore" | ".gitattributes" | ".editorconfig" | ".lintr" | ".rprofile" | ".python-version" | "namespace" | "license"
             | "license.txt" | "runtime.txt" | "uv.lock"
     ) || matches!(ending, "bib" | "csl" | "rd" | "ico" | "woff" | "woff2")
         || for_web && matches!(ending, "html" | "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "ttf")
+        || for_guide && matches!(ending, "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp")
 }
 
 pub(crate) fn is_notebook(name: &str) -> bool {
@@ -120,9 +123,9 @@ mod tests {
     fn a_name_tells_what_a_file_is() {
         for (sorted, names) in [
             (Sort::Code, "a.R b/c.py README Dockerfile notes/x.md token.R id_lookup.R design-tokens.css _quarto.yml requirements.txt A\\B.SQL"),
-            (Sort::Part, "LICENSE .gitignore refs.bib www/logo.png app/static/index.html .Rprofile"),
+            (Sort::Part, "LICENSE .gitignore refs.bib www/logo.png app/static/index.html .Rprofile docs/images/start.png x/Docs/Images/a.PNG"),
             (Sort::Notebook, "a.ipynb x/B.IPYNB"),
-            (Sort::Data, "patients.csv a.json a.xlsx a.rds a.parquet report.html a.log dump.txt logo.png noext db_credentials.py passwords.ipynb id_map.csv www/a.csv data"),
+            (Sort::Data, "patients.csv a.json a.xlsx a.rds a.parquet report.html a.log dump.txt logo.png noext db_credentials.py passwords.ipynb id_map.csv www/a.csv data docs/images/a.csv docs/a.png olddocs/images/a.png"),
             (Sort::Secret, ".env .env.local .Renviron id_rsa key.pem secrets.yaml tokens.json passwords.txt x/credentials.toml a.kdbx passwords"),
         ] {
             for name in names.split(' ') {

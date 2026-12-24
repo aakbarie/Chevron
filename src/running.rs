@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::machine::Machine;
 
-use eframe::egui::{ColorImage, Context, TextureFilter, TextureHandle, TextureOptions};
+use eframe::egui::{ColorImage, Context, TextureHandle};
 
 use crate::app::{App, Dialog, Event, Pick};
 use crate::chunks::{self, Chunk};
@@ -293,9 +293,8 @@ impl App {
 
     /// Show a picture over the whole window.
     pub fn enlarge(&mut self, ctx: &Context, image: ColorImage) {
-        let options = TextureOptions { mipmap_mode: Some(TextureFilter::Linear), ..TextureOptions::LINEAR };
         let image = Arc::new(image);
-        self.results.enlarged = Some((image.clone(), ctx.load_texture("picture", image, options)));
+        self.results.enlarged = Some((image.clone(), crate::theme::texture(ctx, "picture", image)));
     }
 
     // ---- Choosing a program

@@ -8,6 +8,8 @@ use crate::notebook::{Notebook, is_notebook};
 
 pub struct Document {
     pub id: u64,
+    /// What it is called while it has no name.
+    pub number: usize,
     pub machine: Machine,
     pub path: Option<String>,
     /// Always uses `\n` internally. The file's own line endings are restored on save.
@@ -40,6 +42,7 @@ impl Document {
         let crlf = cfg!(windows) && machine.is_local();
         Self {
             id,
+            number: 1,
             crlf,
             saved_crlf: crlf,
             machine,
@@ -179,7 +182,7 @@ impl Document {
     pub fn title(&self) -> String {
         match &self.path {
             Some(p) => file_name(p).to_owned(),
-            None => format!("Untitled {}", self.id),
+            None => format!("Untitled {}", self.number),
         }
     }
 

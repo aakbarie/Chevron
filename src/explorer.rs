@@ -16,8 +16,9 @@ use eframe::egui::{ColorImage, Context, TextureHandle};
 
 use crate::app::{App, Dialog, Event, Pick};
 use crate::memory::same_path;
+use crate::guide;
 use crate::places::{self, BIN, Place};
-use crate::project::usable;
+use crate::project::{safe_name, usable};
 
 /// How much of a file its preview shows.
 const PREVIEW: u64 = 64 * 1024;
@@ -98,7 +99,7 @@ pub struct Explorer {
 
 pub enum Preview {
     Text(String),
-    Picture(ColorImage, Option<TextureHandle>),
+    Picture(std::sync::Arc<ColorImage>, Option<TextureHandle>),
     Folder(Vec<String>, usize),
     Nothing(String),
 }
@@ -398,7 +399,7 @@ fn look_inside(path: &str) -> Preview {
     }
     if path.to_lowercase().ends_with(".png") && meta.len() <= PICTURE {
         return match fs::read(path).ok().and_then(|bytes| crate::session::decode(&bytes).ok()) {
-            Some(picture) => Preview::Picture(picture, None),
+            Some(picture) => Preview::Picture(picture.into(), None),
             None => nothing("This picture cannot be shown"),
         };
     }
@@ -807,7 +808,9 @@ impl App {
         let open = self.workspace.as_ref().filter(|w| w.machine.is_local()).map(|w| w.root.clone());
         let home = places::home().to_string_lossy().into_owned();
         let start = match pick {
-            Pick::File | Pick::SaveAs(_) => open,
+            Pick::File | Pick::SaveAs(_) | Pick::WebPage => open,
+            // Windows saves what Windows+Shift+S takes in here.
+            Pick::Picture => Some(places::home().join("Pictures").to_string_lossy().into_owned()),
             Pick::Folder | Pick::Projects | Pick::Home => Some(self.projects_folder()),
             Pick::Notes => parent(&self.notes_folder),
             Pick::Team => self.settings.team.clone(),
@@ -818,6 +821,7 @@ impl App {
                 let title = self.doc(id).map(|d| d.title()).unwrap_or_default();
                 if title.contains('.') { title } else { format!("{title}.txt") }
             }
+            Pick::WebPage => format!("{}.html", safe_name(&format!("{} {}", self.local_root().as_deref().map_or("", name_of), if self.guide.which == guide::Which::Guide { "User Guide" } else { "README" }))),
             _ => String::new(),
         };
         // The folder may not exist yet, but one above it does.
@@ -831,7 +835,7 @@ impl App {
         let picker = self.picker.as_ref()?;
         let e = &picker.explorer;
         match picker.pick {
-            Pick::SaveAs(_) => {
+            pick if pick.names_a_file() => {
                 let name = picker.name.trim();
                 let taken = e.items.iter().any(|i| i.folder && same_path(&i.name, name));
                 (usable(name) && !taken).then(|| e.path(name))
@@ -843,7 +847,7 @@ impl App {
 
     /// Whether saving would replace a file. The user has to say so.
     pub fn would_replace(&self) -> bool {
-        let Some(picker) = self.picker.as_ref().filter(|p| matches!(p.pick, Pick::SaveAs(_))) else { return false };
+        let Some(picker) = self.picker.as_ref().filter(|p| p.pick.names_a_file()) else { return false };
         picker.explorer.items.iter().any(|i| same_path(&i.name, picker.name.trim()))
     }
 
@@ -867,6 +871,11 @@ impl App {
 }
 
 impl Pick {
+    /// The user types the name of a file that may not exist yet.
+    pub fn names_a_file(self) -> bool {
+        matches!(self, Self::SaveAs(_) | Self::WebPage)
+    }
+
     pub fn wants_folder(self) -> bool {
         matches!(self, Self::Folder | Self::Notes | Self::Projects | Self::Home | Self::Team)
     }
@@ -876,6 +885,8 @@ impl Pick {
             Self::File => "Open File".into(),
             Self::Folder => "Open Folder".into(),
             Self::SaveAs(_) => "Save As".into(),
+            Self::WebPage => "Save as Web Page".into(),
+            Self::Picture => "Choose a PNG Picture".into(),
             Self::Program(language) => format!("Choose {}", language.name()),
             Self::Notes => "Choose a Folder for Your Notes".into(),
             Self::Projects => "Choose a Project, or a Folder Full of Them".into(),

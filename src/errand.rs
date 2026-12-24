@@ -203,7 +203,9 @@ fn pack(flow: &Flow, contact: &Contact, root: &str, key: &str, files: &[String],
     if !words.trim().is_empty() {
         text += &format!("\nThe user adds:\n\n{}\n", words.trim());
     }
-    clear(flow, contact, root, format!("{key} on the board"), text + &manners(files), files)
+    // It can't look things up, so it gets everything that an agent has to know here.
+    let rules = format!("\nHow the user wants work to be done in this project:\n\n{}\n", crate::guide::instructions(root).1);
+    clear(flow, contact, root, format!("{key} on the board"), text + &rules + &manners(files), files)
 }
 
 fn clear(flow: &Flow, contact: &Contact, root: &str, what: String, text: String, files: &[String]) -> Result<Parcel, String> {
@@ -528,7 +530,12 @@ impl App {
         self.job(ctx, move || {
             let all: Vec<String> = Machine::Local.walk(&root).unwrap_or_default().into_iter().map(|f| f.replace('\\', "/")).collect();
             // Those that the task speaks of are chosen already, for the user to see.
-            let named = named_in(&text, &all).into_iter().filter(|f| flow.answer(Kind::Agent, f) == dataflow::Answer::Yes).take(20).cloned().collect();
+            // Both texts about the project go along, because they have to be right again afterwards.
+            let texts = all.iter().filter(|f| [crate::guide::README, crate::guide::GUIDE].contains(&f.as_str()));
+            let mut chosen = named_in(&text, &all);
+            chosen.extend(texts);
+            let mut seen = HashSet::new();
+            let named = chosen.into_iter().filter(|f| seen.insert(*f)).filter(|f| flow.answer(Kind::Agent, f) == dataflow::Answer::Yes).take(20).cloned().collect();
             Event::Errand(Happened::Listed { ticket, all, named })
         });
     }

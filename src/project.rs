@@ -8,6 +8,7 @@ use eframe::egui::Context;
 use crate::app::{App, Dialog, Event};
 use crate::board::{self, Item};
 use crate::git::Repository;
+use crate::guide;
 use crate::memory::same_path;
 use crate::machine::Machine;
 use crate::repo::GITHUB;
@@ -55,7 +56,7 @@ impl Kind {
         match self {
             Self::R => "Scripts, data and output",
             Self::Python => "Scripts and packages",
-            Self::Empty => "Only a README",
+            Self::Empty => "Only a README and a guide",
             Self::Repository => "A copy with its history",
         }
     }
@@ -109,7 +110,10 @@ impl Draft {
         if self.kind != Kind::Empty {
             out.push(folder("output/"));
         }
-        out.push(("README.md".into(), self.readme()));
+        let readme = self.readme(&out);
+        out.push((guide::README.into(), readme));
+        out.push((guide::GUIDE.into(), guide::blank_guide(self.name.trim(), &self.sentence())));
+        out.push((guide::RULES.into(), guide::rules(self.name.trim(), &self.sentence())));
         if !self.goal.trim().is_empty() {
             let item = Item { key: format!("{}-1", board::letters_for(&self.folder_name())), kind: board::Kind::Milestone, title: self.goal.trim().into(), order: 1.0, ..Default::default() };
             out.push((format!("{}/{}.md", board::FOLDER, item.key), item.print()));
@@ -122,14 +126,18 @@ impl Draft {
         out
     }
 
-    fn readme(&self) -> String {
-        let about = match self.about.trim() {
+    /// What it is for, with a full stop.
+    fn sentence(&self) -> String {
+        match self.about.trim() {
             "" => String::new(),
-            about if about.ends_with(['.', '!', '?']) => format!("{about}\n\n"),
-            about => format!("{about}.\n\n"),
-        };
-        let folders = if self.kind == Kind::Empty { "" } else { FOLDERS };
-        format!("{}\n", format!("# {}\n\n{about}{folders}", self.name.trim()).trim_end())
+            about if about.ends_with(['.', '!', '?']) => about.to_owned(),
+            about => format!("{about}."),
+        }
+    }
+
+    fn readme(&self, files: &[(String, String)]) -> String {
+        let (steps, folders) = if self.kind == Kind::Empty { ("", "") } else { (STEPS, FOLDERS) };
+        guide::readme(self.name.trim(), &self.sentence(), steps, folders, files)
     }
 }
 
@@ -144,6 +152,15 @@ const LOAD_PYTHON: &str = "\
 
 # import pandas as pd
 # visits = pd.read_csv(\"data/raw/visits.csv\")
+";
+
+const STEPS: &str = "\
+## How to run it
+
+1. Copy the original data into `data/raw`.
+2. Run the files in `scripts` in the order of their numbers.
+3. Look for tables and plots in `output`.
+
 ";
 
 const FOLDERS: &str = "\
@@ -161,7 +178,7 @@ Git and Memory Alpha leave out everything in `data`.
 
 /// Whether Chevron wrote this line into a new project.
 pub fn is_template(line: &str) -> bool {
-    !line.trim().is_empty() && [FOLDERS, LOAD_R, LOAD_PYTHON].iter().any(|t| t.lines().any(|l| l == line))
+    !line.trim().is_empty() && ([STEPS, FOLDERS, LOAD_R, LOAD_PYTHON].iter().any(|t| t.lines().any(|l| l == line)) || guide::is_template(line))
 }
 
 /// Create a project. Nothing that exists already is touched.
@@ -339,7 +356,12 @@ mod tests {
             assert!(root.join(path).exists(), "{path}");
         }
         let readme = fs::read_to_string(root.join("README.md")).unwrap();
-        assert!(readme.starts_with("# Rain: 2026\n\nPredicts rain.\n\n## Folders\n"), "{readme}");
+        assert!(readme.starts_with("# Rain: 2026\n\nPredicts rain.\n\nThe [user guide](docs/user-guide.md) shows how to use it.\n\n## How to run it\n\n1. Copy"), "{readme}");
+        assert!(readme.contains("| `scripts/01-load.R` | Load the original data. |") && readme.contains("\n\n## Folders\n"), "{readme}");
+        assert!(!guide::keep_list(&root.to_string_lossy()).unwrap(), "the list is right from the start");
+        let guide = fs::read_to_string(root.join("docs/user-guide.md")).unwrap();
+        assert!(guide.starts_with("# How to Use Rain: 2026\n\nPredicts rain.\n\n## What you need\n"), "{guide}");
+        assert!(fs::read_to_string(root.join("AGENTS.md")).unwrap().contains("part of the work"));
         let first = Item::parse("R2-1", &fs::read_to_string(root.join("board/R2-1.md")).unwrap()).unwrap();
         assert_eq!((first.kind, first.title.as_str()), (board::Kind::Milestone, "A first forecast"));
         fs::write(root.join("README.md"), "mine").unwrap();
@@ -348,8 +370,9 @@ mod tests {
 
         let empty = Draft { name: "b".into(), kind: Kind::Empty, ..Default::default() };
         let root = PathBuf::from(create(&home, &empty).unwrap());
-        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
-        assert_eq!(fs::read_to_string(root.join("README.md")).unwrap(), "# b\n");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 3);
+        assert!(fs::read_to_string(root.join("README.md")).unwrap().starts_with("# b\n\nThe [user guide]"));
+        assert!(!guide::keep_list(&root.to_string_lossy()).unwrap());
         assert_eq!(projects_in_home(&home).len(), 2);
         assert!(projects_in_home(&dir.0.join("nowhere").to_string_lossy()).is_empty());
     }

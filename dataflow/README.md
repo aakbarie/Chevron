@@ -13,9 +13,9 @@ Everything that Chevron sends out of a computer goes through this library. It de
 
 Services with plans are Azure DevOps, TeamDynamix and Wrike. They get no files at all. If cleaning finds something in a change, the change is refused instead of being sent with a hole in it.
 
-What a file is depends on its name. Any kind of file that the library doesn't know counts as data.
+What a file is depends on its name. Any kind of file that the library doesn't know counts as data. Pictures count as results, except those in `docs/images`. They belong to the user guide, and somebody looked at each one before it went there.
 
-SSH isn't connected to the window yet. Its column is what will apply.
+Folders on a server open in the window, but Chevron copies no files to one. The last column is what will apply when it does.
 
 ## What cleaning takes out
 

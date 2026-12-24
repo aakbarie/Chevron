@@ -576,8 +576,8 @@ impl Drop for Worker {
 }
 
 /// The tools of Chevron, longest name first where one is part of another.
-const TOOLS: [&str; 13] = [
-    "check_proposals", "propose_edit", "propose_file", "propose_note", "propose_plan", "search_memory", "search_files", "read_memory", "read_board", "read_file", "list_files", "update_task", "take_task",
+const TOOLS: [&str; 14] = [
+    "check_proposals", "check_guide", "propose_edit", "propose_file", "propose_note", "propose_plan", "search_memory", "search_files", "read_memory", "read_board", "read_file", "list_files", "update_task", "take_task",
 ];
 
 /// Agents write the name of a tool in their own way, together with the server's.
@@ -607,6 +607,7 @@ fn deed(title: &str, input: &Value) -> String {
         Some("take_task") => with("task", &|t| format!("Took {t} from the board"), "Took a task from the board"),
         Some("update_task") => with("task", &|t| format!("Said how {t} is going"), "Said how the task is going"),
         Some("check_proposals") => "Looked at what you decided".into(),
+        Some("check_guide") => "Checked the README and the user guide".into(),
         _ if title.trim().is_empty() => "Used a tool".into(),
         _ => title.chars().filter(|c| !c.is_control()).take(120).collect(),
     }

@@ -2,7 +2,7 @@
 
 use eframe::egui::{
     self, Align, Align2, Context, CornerRadius, Frame, Id, Key, Label, Layout, Modal, Modifiers, Panel, Pos2, Rect, RichText,
-    ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextWrapMode, TextureOptions, Ui, UiBuilder, pos2, vec2,
+    ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextWrapMode, Ui, UiBuilder, pos2, vec2,
 };
 
 use crate::app::{App, Command};
@@ -369,9 +369,7 @@ fn show_run(ui: &mut Ui, look: &Look, run: &mut Run, waits: bool, view: egui::Ve
 
 fn plot(ui: &mut Ui, look: &Look, picture: &mut Picture, view: egui::Vec2) -> Option<Large> {
     let image = &picture.image;
-    // Smaller copies made in advance keep thin lines smooth.
-    let options = TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..TextureOptions::LINEAR };
-    let texture = picture.texture.get_or_insert_with(|| ui.ctx().load_texture("plot", image.clone(), options));
+    let texture = picture.texture.get_or_insert_with(|| theme::texture(ui.ctx(), "plot", image.clone()));
     let whole = vec2(image.width() as f32, image.height() as f32);
     let room = vec2((view.x - PAD * 2.0 - INDENT).min(whole.x / 2.0), (view.y - 40.0).clamp(180.0, whole.y.max(360.0) / 2.0));
     let scale = (room.x / whole.x).min(room.y / whole.y);

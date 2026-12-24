@@ -1,0 +1,139 @@
+# How to Use Chevron
+
+Chevron is an editor for R and Python. You write and run code in it, and coding agents can work beside you. Nothing that an agent writes is saved before you have accepted it.
+
+## What you need
+
+- Windows 10 or 11, or Linux
+- R or Python, if you want to run code
+- Git, if you want to work with GitHub
+- Claude Code or GitHub Copilot with an account of your own, if you want to work with an agent
+
+[Run it](../README.md#run-it) in the README says how to install Chevron.
+
+## First steps
+
+1. Start Chevron and select **New Project…**.
+2. Type a name, and one sentence about what the project is for. In the third field, type what should be ready first, or leave it empty.
+3. Select a kind, such as **R Analysis**. The list beside it shows every file that Chevron will create.
+
+   ![The window for a new project, with a name, a sentence, four kinds of projects and a list of files](images/new-project.png)
+
+4. Select **Create Project**. The project opens, with its files on the left.
+
+If you have a folder with code already, select **Open Folder…** instead. Chevron changes nothing in it.
+
+## How to run code
+
+1. In the list of files, select a script.
+2. Put the cursor into a line and press Ctrl+Enter. In a new folder, Chevron asks before it starts a program for the first time. Select **Start R** or **Start Python**.
+3. Look at the result below the page. The cursor is at the next statement already, so you can press Ctrl+Enter again.
+
+   ![An R script with three selected lines, and the plot they drew below it](images/results.png)
+
+4. To run the whole file, press Ctrl+Shift+Enter.
+
+To stop code that takes too long, press Ctrl+. (the full stop). Python keeps your variables. R loses them.
+
+## How to look at a table
+
+1. In the list beside the results, select the name of a table. For a table in a file, select the `.csv` file in the list of files.
+2. To sort the table, select the name of a column. Select it again for the opposite order.
+3. To see only some rows, type a word into **Rows that contain…**.
+
+   ![A table sorted by waiting time that shows only the rows with the word harbour](images/table.png)
+
+Looking at a table never changes it.
+
+## How to find a mistake step by step
+
+Use this when code runs but does something you don't expect.
+
+1. Click beside the number of a line. A red dot shows that the code will pause there.
+2. Press F5. The code runs until it reaches that line.
+3. Look at the variables on the right. To try something, type code into the field at the bottom. It sees the same variables.
+
+   ![Code that is paused at line 6, with the values of its variables below](images/paused.png)
+
+4. To go one line further, select **Step Over**. To run on, select **Continue**.
+
+## How to let an agent change your code
+
+1. In the agents' column on the right, select **Connect Agents…**. Switch on Claude Code or GitHub Copilot, and close the window.
+2. Write what you want into the field at the bottom of the column, and press Enter. The column shows what the agent reads and says.
+
+   ![The agents' column, with a question and what the agent has done so far](images/agent-works.png)
+
+3. When the agent proposes changes, press Ctrl+R. The page shows each file: what goes is red, and what comes is green.
+4. If the page says that the change is not tested yet, select **Run Tests**. This runs what the agent wrote, so read it first.
+
+   ![Two changed files, and above them the sentence: All 42 tests pass with this change](images/review.png)
+
+5. Select **Accept** or **Reject** for each file. Accepted changes are saved at once.
+
+## How to plan the work
+
+1. On the left, select **Board**.
+2. Type a task into **Add a task…** and press Enter.
+3. Drag the task to another column when its state changes.
+
+   ![A board with four columns, from To Do to Done, and two milestones above them](images/board.png)
+
+Agents can take tasks from the board. They put finished work into **Review**, and only you can move it to **Done**.
+
+## How to keep keys out of your code
+
+1. On the left, select **Integrations**.
+2. Select **Add Integration…**, then the kind of key.
+3. Type the key, and choose the projects that may use it. The window shows the line of code that reads it.
+
+   ![A list of integrations, each with the names of its variables and a switch](images/integrations.png)
+
+Your scripts find the key in their environment. Agents see neither the key nor its name.
+
+## How to find something in all projects
+
+1. On the left, select **Memory Alpha**.
+2. Type what you are looking for into **Search all projects and notes**.
+
+Without a search, the page shows which of your projects belong together.
+
+![Projects in four groups, with lines between those that have something in common](images/memory-alpha.png)
+
+## How to publish an app or a report
+
+1. Open the project and select **Deploy** at the top.
+2. The first time, type the address of your Posit Connect server and your key.
+3. Check the list of files. Data goes only if you tick it, and files with passwords never go.
+
+   ![The window before publishing, with every file that goes to the server](images/deploy.png)
+
+4. Select **Deploy**. At first, only you can open the result.
+
+## How to write a guide like this one
+
+1. On the left, select **Guide**.
+2. If the project has no guide yet, select **Start the Guide**.
+3. Select the request to your agent above the page, and send it. The agent proposes a text, and you review it like any other change.
+4. Where a picture is missing, press Windows+Shift+S and select the part of the screen that matters. Then select **Paste Picture**.
+
+   ![A user guide with numbered steps and a picture](images/guide.png)
+
+## If something goes wrong
+
+| What you see | What to do |
+|---|---|
+| “R was not found on this computer”, or the same for Python | Install it. If you have it already, select **Choose Program…** and show Chevron where it is. |
+| A window says that a file “changed on disk” | Another program saved the file after you opened it. Select **Keep My Version** or **Use the One on Disk**. |
+| “Claude Code ended without saying why” | Ask again. Chevron starts it anew and tells it what was said before. |
+| Copilot answers, but it doesn't see your project | Ask the administrators of your organisation to turn on the policies “Copilot CLI” and “MCP servers in Copilot”. |
+| Chevron or the computer stopped before you saved | Start Chevron again. It brings your text back. |
+| The wrong version of R or Python runs your code | Press Ctrl+Shift+P and select **Choose R or Python Version…**. |
+
+## What the words mean
+
+- **Agent**: a program that reads your code, answers questions and proposes changes
+- **Epic**: a part of a project that takes several tasks
+- **Milestone**: a result that people can use, often with a date
+- **Memory Alpha**: the search across all your projects and notes
+- **Proposal**: a change that an agent has written and you have not decided about

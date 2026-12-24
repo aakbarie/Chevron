@@ -335,7 +335,7 @@ fn now() -> u64 {
 
 /// The text without what Chevron itself writes into new projects. That says nothing about them.
 fn own_text(text: &str) -> String {
-    text.lines().filter(|l| !is_template(l)).flat_map(|l| [l, "\n"]).collect()
+    crate::guide::without_list(text).lines().filter(|l| !is_template(l)).flat_map(|l| [l, "\n"]).collect()
 }
 
 fn read_page(name: String, text: &str, changed: u64, size: u64, notes: bool) -> Page {

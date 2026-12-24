@@ -103,8 +103,8 @@ pub fn sheet(app: &mut App, ctx: &Context) {
         right.spacing_mut().item_spacing.x = 10.0;
         let replace = app.would_replace();
         let (label, kind) = match pick {
-            Pick::SaveAs(_) if replace => ("Replace", Kind::Danger),
-            Pick::SaveAs(_) => ("Save", Kind::Main),
+            _ if pick.names_a_file() && replace => ("Replace", Kind::Danger),
+            _ if pick.names_a_file() => ("Save", Kind::Main),
             Pick::File | Pick::Folder => ("Open", Kind::Main),
             _ => ("Choose", Kind::Main),
         };
@@ -113,7 +113,7 @@ pub fn sheet(app: &mut App, ctx: &Context) {
             actions.push(Box::new(|app, ctx| app.finish_picking(ctx)));
         }
         cancel = button(&mut right, "Cancel", Kind::Plain).clicked();
-        if matches!(pick, Pick::SaveAs(_)) || pick.wants_folder() {
+        if pick.names_a_file() || pick.wants_folder() {
             let new = button(&mut right, "New Folder", Kind::Plain);
             if new.clicked() {
                 actions.push(Box::new(|app, ctx| new_folder(app, ctx, Which::Sheet)));
@@ -121,7 +121,7 @@ pub fn sheet(app: &mut App, ctx: &Context) {
         }
         let left = Rect::from_min_max(foot.min, pos2(right.min_rect().left() - 14.0, foot.bottom()));
         let Some(picker) = app.picker.as_mut() else { return };
-        if let Pick::SaveAs(_) = pick {
+        if pick.names_a_file() {
             let shape = Rect::from_center_size(left.center(), vec2(left.width().max(0.0), 34.0));
             ui.painter().rect_filled(shape, 9.0, look.fill);
             let mut field = row(ui, shape.shrink2(vec2(12.0, 0.0)), Layout::left_to_right(Align::Center));
@@ -395,7 +395,7 @@ fn browser(app: &mut App, ui: &mut Ui, look: &Look, which: Which, area: Rect, ac
     if whole.has_focus() {
         ui.memory_mut(|m| m.set_focus_lock_filter(id, EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() }));
     }
-    let named = matches!(app.picker.as_ref().map(|p| p.pick), Some(Pick::SaveAs(_)));
+    let named = app.picker.as_ref().is_some_and(|p| p.pick.names_a_file());
     let Some(e) = app.explorer(which) else { return };
     if free && e.renaming.is_none() && !(which == Which::Sheet && named) && ui.memory(|m| m.focused().is_none()) {
         whole.request_focus();
@@ -780,7 +780,7 @@ fn preview(app: &mut App, ui: &mut Ui, look: &Look, area: Rect) {
     match preview {
         Preview::Nothing(text) => _ = theme::write(ui.painter(), area.left_top() + vec2(0.0, 10.0), text, theme::body(13.0), look.soft, area.width()),
         Preview::Picture(image, texture) => {
-            let texture = texture.get_or_insert_with(|| ctx.load_texture("preview", image.clone(), Default::default()));
+            let texture = texture.get_or_insert_with(|| theme::texture(&ctx, "preview", image.clone()));
             let size = texture.resolution_vec2();
             let scale = (area.width() / size.x).min(area.height() / size.y).min(1.0).max(0.0);
             let place = Rect::from_min_size(area.min, size * scale);

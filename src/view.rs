@@ -21,6 +21,7 @@ use crate::connect_view;
 use crate::flow_view;
 use crate::git::Repository;
 use crate::git_view;
+use crate::guide_view;
 use crate::help_view;
 use crate::history_view;
 use crate::document::{Document, file_name};
@@ -105,6 +106,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     CentralPanel::no_frame().show(ui, |ui| match () {
         () if app.review.is_some() => agent_view::review(app, ui),
         () if app.planning.shown => board_view::page(app, ui),
+        () if app.guide.shown => guide_view::page(app, ui),
         () if app.overview.shown => overview_view::page(app, ui),
         () if app.integrations.shown => integrations_view::page(app, ui),
         () if app.repo.shown => git_view::page(app, ui),
@@ -334,6 +336,10 @@ fn tabs(app: &mut App, ui: &mut Ui) {
             }
             if app.planning.shown {
                 let (tab, close) = tab(ui, look, "Board", true, false);
+                done = close.clicked() || tab.middle_clicked();
+            }
+            if app.guide.shown {
+                let (tab, close) = tab(ui, look, "Guide", true, false);
                 done = close.clicked() || tab.middle_clicked();
             }
             if app.repo.shown {
@@ -635,7 +641,18 @@ fn files(app: &mut App, ui: &mut Ui) {
         let mut show: Vec<Action> = Vec::new();
         ui.spacing_mut().item_spacing.y = 0.0;
         let area = ui.available_rect_before_wrap();
-        let (area, footer) = area.split_top_bottom_at_y((area.bottom() - 230.0).max(area.top()));
+        let pages = [
+            ("All Projects", Icon::Projects, Command::ShowOverview, app.overview.shown),
+            ("Board", Icon::Board, Command::ShowBoard, app.planning.shown),
+            ("Guide", Icon::Guide, Command::ShowGuide, app.guide.shown),
+            ("Git", Icon::Git, Command::ShowGit, app.repo.shown),
+            ("Explorer", Icon::Folder, Command::ShowExplorer, app.exploring),
+            ("Memory Alpha", Icon::Memory, Command::ShowMemory, app.memory.shown),
+            ("Integrations", Icon::Key, Command::ShowIntegrations, app.integrations.shown),
+        ];
+        // In a low window they move together, so that there is room for files.
+        let tall = (area.height() * 0.6 / pages.len() as f32).clamp(24.0, 37.0);
+        let (area, footer) = area.split_top_bottom_at_y((area.bottom() - 8.0 - tall * pages.len() as f32).max(area.top()));
         let mut list = ui.new_child(UiBuilder::new().max_rect(area));
         ScrollArea::vertical().auto_shrink(false).show_rows(&mut list, HEIGHT, rows.len(), |ui, range| {
             for row in &rows[range] {
@@ -694,16 +711,8 @@ fn files(app: &mut App, ui: &mut Ui) {
         }
         ui.allocate_rect(footer, Sense::hover());
         let footer = footer.with_min_y(footer.top() + 3.0);
-        let pages = [
-            ("All Projects", Icon::Projects, Command::ShowOverview, app.overview.shown),
-            ("Board", Icon::Board, Command::ShowBoard, app.planning.shown),
-            ("Git", Icon::Git, Command::ShowGit, app.repo.shown),
-            ("Explorer", Icon::Folder, Command::ShowExplorer, app.exploring),
-            ("Memory Alpha", Icon::Memory, Command::ShowMemory, app.memory.shown),
-            ("Integrations", Icon::Key, Command::ShowIntegrations, app.integrations.shown),
-        ];
         for (i, (label, icon, command, shown)) in pages.into_iter().enumerate() {
-            let line = Rect::from_min_size(footer.min + vec2(0.0, i as f32 * 37.0), vec2(footer.width(), 37.0));
+            let line = Rect::from_min_size(footer.min + vec2(0.0, i as f32 * tall), vec2(footer.width(), tall));
             let response = ui.interact(line, Id::unique(("page", label)), Sense::click());
             describe(&response, shown, label);
             let p = ui.painter();
@@ -1065,7 +1074,7 @@ fn dialog(app: &mut App, ctx: &Context) {
     let frame = Frame::NONE.fill(look.card).stroke(Stroke::new(1.0, look.line)).corner_radius(16.0).inner_margin(24.0).shadow(shadow);
     let dimmed = Color32::from_black_alpha(if ctx.theme() == egui::Theme::Dark { 130 } else { 60 });
     let response = Modal::new(Id::unique("dialog")).frame(frame).backdrop_color(dimmed).show(ctx, |ui| {
-        let width = if matches!(dialog, Dialog::Project(_) | Dialog::Share(_) | Dialog::Deploy | Dialog::Left(_) | Dialog::Agents | Dialog::Card(_) | Dialog::Push(_) | Dialog::Adding(_) | Dialog::Sending(_) | Dialog::Integration(_) | Dialog::Packing(_) | Dialog::CodeHelp { .. }) { 560.0f32 } else { 440.0 };
+        let width = if matches!(dialog, Dialog::Project(_) | Dialog::Share(_) | Dialog::Deploy | Dialog::Left(_) | Dialog::Agents | Dialog::Card(_) | Dialog::Push(_) | Dialog::Adding(_) | Dialog::Sending(_) | Dialog::Integration(_) | Dialog::Packing(_) | Dialog::Picture(_) | Dialog::CodeHelp { .. }) { 560.0f32 } else { 440.0 };
         ui.set_width(width.min(ctx.content_rect().width() - 80.0).max(0.0));
         let heading = |ui: &mut Ui, title: &str, text: &str| {
             ui.label(RichText::new(title).font(theme::strong(17.0)));
@@ -1301,6 +1310,11 @@ fn dialog(app: &mut App, ctx: &Context) {
                 Reaction::Do(act) => action = Some(act),
             },
             Dialog::Packing(packing) => match errand_view::packing(app, ui, look, packing) {
+                Reaction::Nothing => {}
+                Reaction::Close => cancel = true,
+                Reaction::Do(act) => action = Some(act),
+            },
+            Dialog::Picture(picture) => match guide_view::sheet(ui, look, picture) {
                 Reaction::Nothing => {}
                 Reaction::Close => cancel = true,
                 Reaction::Do(act) => action = Some(act),
