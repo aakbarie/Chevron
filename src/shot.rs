@@ -719,8 +719,16 @@ const SCENES: &[(&str, Step, f64)] = &[
         app.run(ctx, Command::SearchProject);
         app.search.query.text = "clinic".into();
     }, 1.0),
-    ("F4-replace-everywhere", |app, _| {
-        app.search.replacing = true;
+    ("F3a-search-all-projects", |app, _| {
+        app.settings.recent.extend(["Apps/Flu Report", "Apps/Flu Watch", "Team/Vaccine Uptake", "Air Quality"].map(in_demo));
+        app.search_in(true);
+        app.search.query.text = "plot".into();
+    }, 1.0),
+    ("F3b-dark-search-all-projects", |app, ctx| app.run(ctx, Command::DarkAppearance), 0.6),
+    ("F4-replace-everywhere", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        app.run(ctx, Command::ReplaceProject);
+        app.search.query.text = "clinic".into();
         app.search.with = "site".into();
         app.search.spared.insert("README.md".into());
     }, 0.6),

@@ -32,7 +32,7 @@ cargo run --release -- path/to/folder
 | Ctrl+G | Go to a line |
 | Ctrl+F, F3 | Find, find next |
 | Ctrl+H | Replace in the file |
-| Ctrl+Shift+F, Ctrl+Shift+H | Search, or replace, in the whole project |
+| Ctrl+Shift+F, Ctrl+Shift+H | Search in the project or in all projects, replace in the project |
 | Ctrl+\, Ctrl+Shift+\ | Show one or two pages, go to the other page |
 | Ctrl+Space, F1 | Offer names, explain the name at the cursor |
 | F12, Shift+F12, Alt+Left | Go to the definition, find all uses, go back |
@@ -64,6 +64,8 @@ cargo run --release -- path/to/folder
 ## Editing
 
 - **Search and replace** work in one file or in the whole project, with whole words, exact case or a regular expression. Before replacing in the project, you see every place and can leave files out. Undo brings all files back, as long as nobody has changed them since.
+- **All Projects** at the top of the search page looks through every project on this computer and in your team's folder. The open project comes first, and projects on a network drive come last. Nothing can be replaced there, so that one click never changes several projects.
+- **Searching again is faster.** Chevron remembers which groups of three letters occur in each file, and doesn't open a file that cannot have what you are looking for. It always reads a file again if its size or date has changed. This stays in memory and ends with the program, because on disk it could tell others which words a file has. Agents that search a project get the same help.
 - **Two pages** can be beside each other: two files, or two places in the same one.
 - **A project opens the way you left it.** To turn that off, use "Reopen Files with Their Project: On or Off" in the list of commands.
 - **Work that you haven't saved survives a crash.** Chevron keeps a copy of it in its own folder (`%APPDATA%\Chevron\Unsaved` on Windows, `~/.config/chevron/Unsaved` on Linux) until you save the file or close it without saving. The next start brings it back.

@@ -183,16 +183,7 @@ impl Machine {
             let found = self.run(root, &["sh", "-c", FIND_TEXT, "sh", &wanted], b"")?;
             return Ok(String::from_utf8_lossy(&found).lines().map(|l| l.trim_start_matches("./").to_owned()).collect());
         };
-        let walk = ignore::WalkBuilder::new(root)
-            .hidden(false)
-            .require_git(false)
-            .parents(false)
-            .git_global(false)
-            .max_filesize(Some(MAX_BYTES))
-            .filter_entry(|e| !(e.depth() > 0 && e.file_type().is_some_and(|t| t.is_dir()) && SKIPPED.contains(&&*e.file_name().to_string_lossy())))
-            .build();
-        let files = walk.flatten().filter(|e| e.file_type().is_some_and(|t| t.is_file()));
-        Ok(files.filter_map(|e| Some(e.path().strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/"))).take(MAX_FILES).collect())
+        Ok(listed(root).map(|(name, _)| name).collect())
     }
 
     pub fn read(&self, path: &str) -> Result<(Vec<u8>, Stamp), String> {
@@ -327,6 +318,20 @@ pub fn hidden(command: &mut Command) -> &mut Command {
         command.creation_flags(CREATE_NO_WINDOW);
     }
     command
+}
+
+/// What a search on this computer has to look at, with what its folder says about each file.
+pub fn listed(root: &str) -> impl Iterator<Item = (String, ignore::DirEntry)> {
+    let walk = ignore::WalkBuilder::new(root)
+        .hidden(false)
+        .require_git(false)
+        .parents(false)
+        .git_global(false)
+        .max_filesize(Some(MAX_BYTES))
+        .filter_entry(|e| !(e.depth() > 0 && e.file_type().is_some_and(|t| t.is_dir()) && SKIPPED.contains(&&*e.file_name().to_string_lossy())))
+        .build();
+    let files = walk.flatten().filter(|e| e.file_type().is_some_and(|t| t.is_file()));
+    files.filter_map(move |e| Some((e.path().strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/"), e))).take(MAX_FILES)
 }
 
 /// Open a file for writing so that no one else can write between our look at it and our change.

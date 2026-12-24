@@ -69,6 +69,7 @@ mod services;
 mod services_view;
 mod session;
 mod settings;
+mod skip;
 mod source;
 mod spec;
 mod ssh;

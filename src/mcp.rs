@@ -28,6 +28,7 @@ use crate::mail::{Answer, Letter, Mailbox, What};
 use crate::memory::{self, Index, same_path};
 use crate::recall::open_places;
 use crate::settings::Settings;
+use crate::skip::{Known, Seen, Skips, Version, Wanted};
 
 const MODERN: &str = "2026-07-28";
 /// Versions with the handshake, the newest first.
@@ -58,6 +59,8 @@ pub struct Server {
     /// Read again for every call, as the user may change their mind while an agent works.
     settings: Box<dyn Fn() -> Settings + Send + Sync>,
     index: Mutex<Option<(Instant, Arc<Index>)>>,
+    /// Which files earlier searches need not have opened.
+    skips: Skips,
     /// Who introduced themselves, in the old way.
     client: Mutex<String>,
     /// The agent has hung up.
@@ -114,7 +117,7 @@ impl Server {
             Ok((root, mailbox)) => (root, mailbox, None),
             Err(why) => (String::new(), Mailbox { folder: PathBuf::new() }, Some(why)),
         };
-        Self { root, by: None, trouble, flow, mailbox, history: None, settings: Box::new(settings), index: Mutex::new(None), client: Mutex::new("An agent".into()), closed: AtomicBool::new(false) }
+        Self { root, by: None, trouble, flow, mailbox, history: None, settings: Box::new(settings), index: Mutex::new(None), skips: Skips::default(), client: Mutex::new("An agent".into()), closed: AtomicBool::new(false) }
     }
 
     /// Work for a task in the window. What the agent proposes belongs to it.
@@ -377,14 +380,26 @@ impl Server {
             return Err("Say what to look for in `text`.".into());
         }
         let (mut out, mut found, mut names) = (String::new(), 0, BTreeSet::new());
-        for name in self.files() {
-            let path = Path::new(&self.root).join(&name);
-            let readable = matches!(dataflow::sort(&name), Sort::Code | Sort::Notebook) && path.metadata().is_ok_and(|m| m.len() <= MAX_TEXT);
-            let Some(whole) = readable.then(|| self.whole(to, &name)).flatten() else { continue };
-            // This is only faster. What counts is what the agent may see.
-            if !whole.to_lowercase().contains(&wanted) {
+        let (all, known, letters) = (self.files(), self.skips.of(&self.root), Wanted::text(&wanted));
+        // What an agent has proposed is not in the file yet.
+        let waiting = self.mailbox.of(&to.name, self.by.as_deref(), &self.root);
+        let proposed: Vec<&str> = waiting.iter().filter(|l| l.answer == Answer::Waiting).filter_map(|l| l.what.file()).collect();
+        let (mut learned, mut seen) = (Vec::new(), Seen::default());
+        for name in &all {
+            let path = Path::new(&self.root).join(name);
+            let Some(meta) = path.metadata().ok().filter(|m| m.len() <= MAX_TEXT && matches!(dataflow::sort(name), Sort::Code | Sort::Notebook)) else { continue };
+            let version = Version::of(&meta).filter(|_| !proposed.contains(&name.as_str()));
+            let before = version.and_then(|v| known.get(name).filter(|k| k.is(v)));
+            if before.zip(version).is_some_and(|(k, v)| k.rules_out(v, &letters)) {
                 continue;
             }
+            let whole = self.whole(to, name);
+            let small = whole.as_ref().map(|w| w.to_lowercase());
+            if before.is_none() {
+                learned.extend(version.and_then(|v| Known::new(v, small.as_deref(), &mut seen)).map(|k| (name.clone(), k)));
+            }
+            // This is only faster. What counts is what the agent may see.
+            let Some(whole) = whole.filter(|_| small.is_some_and(|s| s.contains(&wanted))) else { continue };
             for (i, line) in self.flow.clean(&whole).text.lines().enumerate().filter(|(_, l)| l.to_lowercase().contains(&wanted)) {
                 found += 1;
                 if found <= MAX_MATCHES {
@@ -393,6 +408,7 @@ impl Server {
                 }
             }
         }
+        self.skips.learn(&self.root, &all, learned);
         if found == 0 {
             return Ok(vec!["Nothing was found. Data files are not searched.".into()]);
         }
@@ -934,6 +950,25 @@ mod tests {
         for private in ["hunter2", "1950", "abcdefgh", "secretsecret"] {
             assert!(desk.tool("search_files", json!({ "text": private })).unwrap().concat().contains("Nothing was found"), "{private}");
         }
+    }
+
+    #[test]
+    fn searching_again_sees_what_changed_and_what_was_proposed() {
+        let desk = Desk::new();
+        let path = desk.dir.0.join("Flu/scripts/load.R");
+        let hour = Duration::from_secs(3600);
+        let age = |hours: u32| fs::File::options().write(true).open(&path).unwrap().set_modified(std::time::SystemTime::now() - hour * hours).unwrap();
+        age(3);
+        let find = |text: &str| desk.tool("search_files", json!({ "text": text })).unwrap().concat();
+        assert!(find("harbour").contains("Nothing was found"));
+        assert!(desk.server.skips.of(&desk.server.root).contains_key("scripts/load.R"), "it remembers this file");
+        assert_eq!(find("plot(1)"), "scripts/load.R:3: plot(1)\n");
+        // Its own proposal counts, although the file is still the same.
+        desk.tool("propose_edit", json!({ "path": "scripts/load.R", "old_text": "plot(1)", "new_text": "plot(harbour)", "why": "Test" })).unwrap();
+        assert_eq!(find("harbour"), "scripts/load.R:3: plot(harbour)\n");
+        fs::write(&path, "library(DBI)\nplot(lighthouse)\n").unwrap();
+        age(2);
+        assert_eq!(find("Lighthouse"), "scripts/load.R:2: plot(lighthouse)\n");
     }
 
     #[test]

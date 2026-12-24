@@ -16,6 +16,7 @@ B2-board board
 E2-integrations integrations
 93-deploy-files deploy
 62-clusters memory-alpha
+F3a-search-all-projects search
 Q0a-guide guide
 LIST
 echo "Look at each picture in docs/images before you commit it."

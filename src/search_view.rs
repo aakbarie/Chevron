@@ -1,16 +1,17 @@
 //! The page that searches every file, and the switches that a search has.
 
 use eframe::egui::text::{LayoutJob, TextFormat};
-use eframe::egui::{Align, Align2, Color32, Frame, Id, Key, Layout, Modifiers, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, pos2, vec2};
+use eframe::egui::{Align, Align2, Color32, Frame, Id, Key, Layout, Modifiers, Rect, RichText, Role, ScrollArea, Sense, Stroke, TextEdit, Ui, WidgetInfo, pos2, vec2};
 
 use crate::app::App;
-use crate::board_view::tick;
+use crate::board_view::{segments, tick};
 use crate::document::file_name;
 use crate::memory_view::plural;
-use crate::search::{InFile, Line, Query};
+use crate::search::{Home, InFile, Line, Query};
 use crate::theme::{self, Icon, Kind, Look, button, describe};
 use crate::view::{Action, quiet, row};
 
+const PROJECT: f32 = 52.0;
 const FILE: f32 = 40.0;
 const LINE: f32 = 26.0;
 
@@ -35,6 +36,8 @@ pub fn switches(ui: &mut Ui, look: &Look, query: &mut Query) -> bool {
 
 /// One thing in the list, so that only what is visible has to be drawn.
 enum Entry<'a> {
+    /// A project, and whether another one has the same name.
+    Project(&'a Home, bool),
     File(&'a InFile),
     Line(&'a InFile, &'a Line),
 }
@@ -62,8 +65,19 @@ pub fn page(app: &mut App, ui: &mut Ui) {
 
 fn top(app: &mut App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 76.0), Sense::hover());
-    theme::write(ui.painter(), pos2(rect.left(), rect.top() + 40.0), "Search", theme::title(36.0), look.text, rect.width());
+    let mut end = rect.right();
+    if app.workspace.is_some() && app.can_search_everywhere() && rect.width() > 380.0 {
+        let place = Rect::from_min_size(pos2(rect.right() - 230.0, rect.top() + 24.0), vec2(230.0, 32.0));
+        let names = [("This Project", "Search this project".to_owned()), ("All Projects", "Search all projects".to_owned())];
+        if let Some(i) = segments(ui, look, place, &names, usize::from(app.search.everywhere)) {
+            app.search_in(i == 1);
+            app.search.focus = true;
+        }
+        end = place.left() - 12.0;
+    }
+    theme::write(ui.painter(), pos2(rect.left(), rect.top() + 40.0), "Search", theme::title(36.0), look.text, end - rect.left());
 
+    let projects = if app.search.everywhere { app.searched_projects().len() } else { 0 };
     let search = &mut app.search;
     let id = Id::unique("search box");
     let field = |ui: &mut Ui, id: Id, text: &mut String, hint: &str, switches: &mut dyn FnMut(&mut Ui)| {
@@ -80,7 +94,8 @@ fn top(app: &mut App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) {
     };
     let query = &mut search.query;
     let mut text = std::mem::take(&mut query.text);
-    let (place, response) = field(ui, id, &mut text, "Find in all files of this project", &mut |ui| _ = switches(ui, look, query));
+    let hint = if search.everywhere { "Find in the files of all projects" } else { "Find in all files of this project" };
+    let (place, response) = field(ui, id, &mut text, hint, &mut |ui| _ = switches(ui, look, query));
     query.text = text;
     theme::draw_icon(ui.painter(), place.left_center() + vec2(18.0, 0.0), Icon::Search, look.soft);
     if std::mem::take(&mut search.focus) {
@@ -105,22 +120,28 @@ fn top(app: &mut App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) {
         if right.add_enabled_ui(ready, |ui| button(ui, &label, Kind::Main)).inner.clicked() {
             actions.push(Box::new(|app, ctx| app.replace_everywhere(ctx)));
         }
-    } else if !app.search.found.is_empty() && button(&mut right, "Replace…", Kind::Plain).clicked() {
+    } else if !app.search.everywhere && !app.search.found.is_empty() && button(&mut right, "Replace…", Kind::Plain).clicked() {
         actions.push(Box::new(|app, _| app.search.replacing = true));
     }
-    if !app.search.before.is_empty() && button(&mut right, "Undo", Kind::Plain).on_hover_text("Bring back the files as they were before").clicked() {
+    if !app.search.everywhere && !app.search.before.is_empty() && button(&mut right, "Undo", Kind::Plain).on_hover_text("Bring back the files as they were before").clicked() {
         actions.push(Box::new(|app, ctx| app.take_back_replacement(ctx)));
     }
     let search = &app.search;
     let all: usize = search.found.iter().map(|f| f.count).sum();
     let (text, colour) = match &search.trouble {
         Some(trouble) => (trouble.clone(), look.danger),
+        None if search.everywhere && projects == 0 => ("There are no projects yet.".into(), look.soft),
+        None if search.query.text.is_empty() && search.everywhere => (format!("Looks in {}. Leaves out what .gitignore lists, and files over 5 MB.", plural(projects, "project")), look.soft),
         None if search.query.text.is_empty() => ("Leaves out what .gitignore lists, and files over 5 MB.".into(), look.soft),
         None if search.answered.as_ref() != Some(&search.query) => ("Searching…".into(), look.soft),
         None if all == 0 => ("Nothing found.".into(), look.soft),
         None if search.limited => ("More than 5,000 places. Look for something longer.".into(), look.soft),
         None if search.uses => (format!("{} of this name in {}", plural(all, "use"), plural(search.found.len(), "file")), look.soft),
         None if search.replacing && files < search.found.len() => (format!("{} in {} of {}", plural(places, "place"), files, plural(search.found.len(), "file")), look.soft),
+        None if search.everywhere => {
+            let with = search.found.chunk_by(|a, b| a.home == b.home).count();
+            (format!("{} in {} of {}", plural(all, "place"), plural(search.found.len(), "file"), plural(with, "project")), look.soft)
+        }
         None => (format!("{} in {}", plural(all, "place"), plural(search.found.len(), "file")), look.soft),
     };
     let limit = right.min_rect().left() - line.left() - 12.0;
@@ -132,10 +153,18 @@ fn list(app: &App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) {
     let search = &app.search;
     let mut entries: Vec<(f32, Entry<'_>)> = Vec::new();
     let mut y = 0.0;
+    let homes: Vec<&Home> = search.found.chunk_by(|a, b| a.home == b.home).filter_map(|files| files[0].home.as_deref()).collect();
+    let mut last = None;
     for file in &search.found {
+        if let Some(home) = file.home.as_deref().filter(|h| last != Some(*h)) {
+            let twin = homes.iter().any(|h| h.name == home.name && *h != home);
+            entries.push((y, Entry::Project(home, twin)));
+            y += PROJECT;
+            last = Some(home);
+        }
         entries.push((y, Entry::File(file)));
         y += FILE;
-        if !search.closed.contains(&file.name) {
+        if !search.closed.contains(&file.key()) {
             for line in &file.lines {
                 entries.push((y, Entry::Line(file, line)));
                 y += LINE;
@@ -146,10 +175,11 @@ fn list(app: &App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) {
         ui.set_height(y + 24.0);
         let origin = ui.max_rect().min;
         let width = ui.available_width();
-        let from = entries.partition_point(|(top, _)| *top + FILE < view.top());
+        let from = entries.partition_point(|(top, _)| *top + PROJECT < view.top());
         for (top, entry) in entries[from..].iter().take_while(|(top, _)| *top < view.bottom()) {
             let at = |height| Rect::from_min_size(origin + vec2(0.0, *top), vec2(width, height));
             match entry {
+                Entry::Project(home, twin) => project_row(ui, look, at(PROJECT), home, *twin),
                 Entry::File(file) => file_row(app, ui, look, at(FILE), file, actions),
                 Entry::Line(file, line) => line_row(app, ui, look, at(LINE), file, line, actions),
             }
@@ -157,9 +187,22 @@ fn list(app: &App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) {
     });
 }
 
+/// The name of a project over what it has. Where it is only matters if there are two with this name.
+fn project_row(ui: &mut Ui, look: &Look, rect: Rect, home: &Home, twin: bool) {
+    let place = pos2(rect.left(), rect.bottom() - 17.0);
+    let response = ui.interact(rect, Id::unique(("search project", &home.root)), Sense::hover());
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, format!("Project {}", home.name)));
+    let end = theme::write(ui.painter(), place, &home.name, theme::strong(17.0), look.text, rect.width());
+    if twin {
+        theme::write(ui.painter(), pos2(end + 10.0, place.y + 1.0), &home.root, theme::body(12.5), look.soft, (rect.right() - end - 10.0).max(0.0));
+    }
+    response.on_hover_text(&home.root);
+}
+
 fn file_row(app: &App, ui: &mut Ui, look: &Look, rect: Rect, file: &InFile, actions: &mut Vec<Action>) {
-    let open = !app.search.closed.contains(&file.name);
-    let response = ui.interact(rect, Id::unique(("search file", &file.name)), Sense::click());
+    let key = file.key();
+    let open = !app.search.closed.contains(&key);
+    let response = ui.interact(rect, Id::unique(("search file", &key)), Sense::click());
     describe(&response, open, &format!("{}, {}", file.name, plural(file.count, "place")));
     let p = ui.painter().clone();
     if response.hovered() || response.has_focus() {
@@ -192,17 +235,16 @@ fn file_row(app: &App, ui: &mut Ui, look: &Look, rect: Rect, file: &InFile, acti
     let folder = file.name[..file.name.len() - name.len()].trim_end_matches('/').replace('/', " › ");
     theme::write(&p, pos2(end + 10.0, rect.center().y), &folder, theme::body(12.5), look.soft, (right - end - 22.0).max(0.0));
     if response.clicked() {
-        let name = file.name.clone();
         actions.push(Box::new(move |app, _| {
-            if !app.search.closed.remove(&name) {
-                app.search.closed.insert(name);
+            if !app.search.closed.remove(&key) {
+                app.search.closed.insert(key);
             }
         }));
     }
 }
 
 fn line_row(app: &App, ui: &mut Ui, look: &Look, rect: Rect, file: &InFile, line: &Line, actions: &mut Vec<Action>) {
-    let response = ui.interact(rect, Id::unique(("search line", &file.name, line.line)), Sense::click());
+    let response = ui.interact(rect, Id::unique(("search line", file.key(), line.line)), Sense::click());
     describe(&response, false, &format!("Line {}: {}", line.line + 1, line.text));
     let p = ui.painter();
     if response.hovered() || response.has_focus() {
@@ -232,9 +274,10 @@ fn line_row(app: &App, ui: &mut Ui, look: &Look, rect: Rect, file: &InFile, line
     let galley = p.layout_job(job);
     p.galley(pos2(rect.left() + 66.0, rect.center().y - galley.size().y / 2.0), galley, look.soft);
     if response.clicked() {
-        let (name, line, cols) = (file.name.clone(), line.line, line.cols.clone());
+        let (elsewhere, key, line, cols) = (file.home.is_some(), file.key(), line.line, line.cols.clone());
         actions.push(Box::new(move |app, ctx| {
-            if let Some(path) = app.workspace.as_ref().map(|w| w.machine.join(&w.root, &name)) {
+            let path = if elsewhere { Some(key) } else { app.workspace.as_ref().map(|w| w.machine.join(&w.root, &key)) };
+            if let Some(path) = path {
                 app.open_to(ctx, path, line, cols);
             }
         }));

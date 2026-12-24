@@ -405,6 +405,7 @@ commands! {
     FindPrevious "Find Previous" key(Modifiers::SHIFT, Key::F3);
     FindNext "Find Next" key(Modifiers::NONE, Key::F3);
     SearchProject "Search in Project…" key(CTRL_SHIFT, Key::F);
+    SearchEverywhere "Search in All Projects…" None;
     ReplaceProject "Replace in Project…" key(CTRL_SHIFT, Key::H);
     Replace "Replace in File…" key(CTRL, Key::H);
     Find "Find in File…" key(CTRL, Key::F);
@@ -776,6 +777,7 @@ impl App {
             root: root.clone(),
         });
         self.front();
+        self.search_in(false);
         self.search.found.clear();
         self.search.before.clear();
         if self.workspace.as_ref().is_some_and(|w| w.machine.is_local()) {
@@ -1372,8 +1374,12 @@ impl App {
                     find.with.get_or_insert_default();
                 }
             }
-            Command::SearchProject | Command::ReplaceProject if self.workspace.is_none() => self.tell(ctx, "Open a folder first"),
+            Command::ReplaceProject if self.workspace.is_none() => self.tell(ctx, "Open a folder first"),
             Command::SearchProject | Command::ReplaceProject => self.show_search(command == Command::ReplaceProject),
+            Command::SearchEverywhere => {
+                self.show_search(false);
+                self.search_in(self.can_search_everywhere());
+            }
             Command::Beside => self.toggle_beside(),
             Command::OtherPage => {
                 self.swap();

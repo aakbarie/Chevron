@@ -100,6 +100,14 @@ Without a search, the page shows which of your projects belong together.
 
 ![Projects in four groups, with lines between those that have something in common](images/memory-alpha.png)
 
+Memory Alpha is best for a question, such as how you handled something before. For an exact word or name:
+
+1. Press Ctrl+Shift+F and type the word.
+2. At the top right, select **All Projects**.
+3. Select a line to open its file there.
+
+![Places with the same word in the files of several projects](images/search.png)
+
 ## How to publish an app or a report
 
 1. Open the project and select **Deploy** at the top.

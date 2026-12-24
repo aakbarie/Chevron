@@ -636,6 +636,70 @@ fn the_whole_project_can_be_searched_and_changed() {
     assert_eq!(ui.disk("sub/windows.txt"), "one\r\nALPHA two alpha\r\n");
 }
 
+#[test]
+fn all_projects_can_be_searched_together() {
+    let mut ui = Ui::new();
+    ui.make("Projects/Flu Watch/R/load.R", "x <- 1\nalpha <- 2\n");
+    ui.make("Projects/Clinic Map/notes.md", "alpha and Alpha\n");
+    ui.make("Projects/Clinic Map/data.txt", "beta\n");
+    ui.look();
+    ui.app.run(&ui.ctx.clone(), Command::ReplaceProject);
+    ui.settle();
+    ui.typing("alpha");
+    wait(&mut ui);
+    assert!(ui.sees("5 places in 3 files"), "{:?}", found(&ui));
+    assert!(ui.sees_part("Replace 5 Places"));
+    ui.click("Search all projects");
+    wait(&mut ui);
+    let home = |ui: &Ui| ui.app.search.found.iter().map(|f| format!("{}/{}", f.home.as_ref().map_or("", |h| &h.name), f.name)).collect::<Vec<_>>();
+    let mut seen = home(&ui);
+    assert!(seen[0].ends_with("/notes.txt") && !seen[0].contains("Projects/"), "the open project comes first: {seen:?}");
+    seen.remove(0);
+    seen.sort();
+    assert_eq!(seen, ["Clinic Map/notes.md", "Flu Watch/R/load.R"], "each file once");
+    assert!(ui.sees("5 places in 3 files of 3 projects") && ui.sees("Project Flu Watch"));
+    assert!(!ui.sees_part("Replace 5"), "nothing is replaced in several projects at once");
+    // Lines of one file fold, and a line of another project opens there.
+    ui.click("notes.md, 2 places");
+    assert!(!ui.sees("Line 1: alpha and Alpha"));
+    ui.click("Line 2: alpha <- 2");
+    assert_eq!((ui.titles(), ui.cursor()), (vec!["load.R".to_owned()], 7..12));
+    assert!(ui.app.workspace.as_ref().is_some_and(|w| same_path(&w.root, &ui.dir.0.to_string_lossy())), "the project stays open");
+
+    // A page that is not saved yet counts there as well.
+    ui.typing("omega");
+    ui.app.run(&ui.ctx.clone(), Command::SearchProject);
+    assert!(ui.app.search.everywhere, "it is still about all projects");
+    ui.app.search.query.text = "omega".into();
+    wait(&mut ui);
+    assert_eq!(home(&ui), ["Flu Watch/R/load.R"]);
+    ui.app.run(&ui.ctx.clone(), Command::ReplaceProject);
+    wait(&mut ui);
+    assert!(!ui.app.search.everywhere && ui.app.search.replacing);
+    for size in [vec2(720.0, 460.0), vec2(300.0, 200.0), vec2(40.0, 40.0)] {
+        ui.app.run(&ui.ctx.clone(), Command::SearchEverywhere);
+        ui.size = size;
+        ui.settle();
+    }
+}
+
+#[test]
+fn projects_can_be_searched_before_one_is_open() {
+    let mut ui = Ui::empty();
+    ui.make("Projects/Flu Watch/load.R", "alpha <- 2\n");
+    ui.look();
+    ui.press(CTRL_SHIFT, Key::F);
+    assert!(ui.sees_part("Looks in 1 project."));
+    ui.typing("alpha");
+    wait(&mut ui);
+    assert!(ui.sees("1 place in 1 file of 1 project") && !ui.sees("Search this project"));
+    ui.click("Line 1: alpha <- 2");
+    assert_eq!(ui.text(), "alpha <- 2\n");
+    ui.app.run(&ui.ctx.clone(), Command::ReplaceProject);
+    ui.settle();
+    assert!(ui.sees_part("Open a folder first"));
+}
+
 /// A search waits until nobody types any more.
 fn wait(ui: &mut Ui) {
     std::thread::sleep(Duration::from_millis(260));

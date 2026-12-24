@@ -64,6 +64,16 @@ pub fn bin_for_tests(paths: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether a folder is on a network drive, where opening a file takes much longer than on this computer.
+pub fn is_far(path: &str) -> bool {
+    let mut letters = path.chars();
+    match (letters.next(), letters.next()) {
+        (Some('\\' | '/'), Some('\\' | '/')) => letters.next() != Some('?'),
+        (Some(letter), Some(':')) => system::is_network(letter),
+        _ => false,
+    }
+}
+
 #[cfg(windows)]
 mod system {
     use std::path::{Path, PathBuf};
@@ -108,6 +118,10 @@ mod system {
         let root: Vec<u16> = format!("{letter}:\\\0").encode_utf16().collect();
         // SAFETY: the text ends with a zero and lives until the call returns.
         unsafe { GetDriveTypeW(root.as_ptr()) }
+    }
+
+    pub fn is_network(letter: char) -> bool {
+        letter.is_ascii_alphabetic() && kind_of(letter) == NETWORK
     }
 
     /// Only asks which letters are in use. Looking inside could take long on a network drive.
@@ -211,6 +225,10 @@ mod system {
     use std::path::{Path, PathBuf};
 
     use super::{Place, home};
+
+    pub fn is_network(_: char) -> bool {
+        false
+    }
 
     pub fn drives() -> Vec<Place> {
         vec![Place::new("Computer", Path::new("/"))]

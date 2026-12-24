@@ -2,7 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -13,8 +14,10 @@ use crate::app::{App, Event};
 use crate::document::Document;
 use crate::editing::Hit;
 use crate::editor;
+use crate::explorer::{name_of, within};
 use crate::lsp::Spot;
 use crate::machine::{Expect, Machine, Stamp};
+use crate::skip::{Known, Seen, Skips, Version, Wanted};
 
 /// A search that finds more than this says so and stops.
 const MOST: usize = 5_000;
@@ -128,6 +131,8 @@ pub struct Search {
     pub query: Query,
     pub with: String,
     pub replacing: bool,
+    /// Look in all projects on this computer. Nothing can be replaced there.
+    pub everywhere: bool,
     pub found: Vec<InFile>,
     /// Files whose lines are folded away.
     pub closed: HashSet<String>,
@@ -144,18 +149,37 @@ pub struct Search {
     waiting: Option<(Query, Instant)>,
     asked: Option<Query>,
     latest: Arc<AtomicU64>,
+    /// The search that `found` is from, as long as only some projects have answered.
+    partly: Option<u64>,
+    skips: Skips,
     /// What the last change replaced, so that it can be taken back.
     pub before: Vec<Before>,
     pub working: bool,
 }
 
+/// A project that was searched.
+#[derive(Debug, PartialEq)]
+pub struct Home {
+    pub root: String,
+    pub name: String,
+}
+
 /// What one file has.
 #[derive(Clone, Debug, PartialEq)]
 pub struct InFile {
+    /// Only if all projects were searched.
+    pub home: Option<Arc<Home>>,
     /// The path below the project, with forward slashes.
     pub name: String,
     pub lines: Vec<Line>,
     pub count: usize,
+}
+
+impl InFile {
+    /// Tells it apart from files of other projects.
+    pub fn key(&self) -> String {
+        self.home.as_ref().map_or_else(|| self.name.clone(), |h| Machine::Local.join(&h.root, &self.name))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -178,6 +202,8 @@ pub struct Before {
 }
 
 pub enum Happened {
+    /// One of several projects is done.
+    Partly { ticket: u64, found: Vec<InFile> },
     Found { ticket: u64, query: Query, found: Vec<InFile>, limited: bool },
     Replaced { before: Vec<Before>, places: usize, trouble: Vec<String> },
     Restored { files: usize, trouble: Vec<String> },
@@ -191,11 +217,45 @@ impl App {
         self.search.shown = true;
         self.search.focus = true;
         self.search.replacing |= replacing;
+        if replacing {
+            self.search_in(false);
+        } else if self.workspace.is_none() {
+            self.search_in(true);
+        }
         if let Some(picked) = picked.filter(|p| !p.contains('\n')) {
             self.search.query.text = picked;
         }
         // Files may have changed since the last time.
         self.search.asked = None;
+    }
+
+    /// Search this project, or all of them.
+    pub fn search_in(&mut self, everywhere: bool) {
+        if self.search.everywhere == everywhere {
+            return;
+        }
+        let search = &mut self.search;
+        // An answer that is still on its way is about something else.
+        search.latest.fetch_add(1, Ordering::Relaxed);
+        (search.everywhere, search.asked, search.answered, search.uses, search.limited) = (everywhere, None, None, false, false);
+        search.replacing &= !everywhere;
+        search.found.clear();
+        search.closed.clear();
+    }
+
+    /// Whether there are other projects to look in. A server cannot be searched together with this computer.
+    pub fn can_search_everywhere(&self) -> bool {
+        self.workspace.as_ref().is_none_or(|w| w.machine.is_local())
+    }
+
+    /// The projects to search, the open one first and those on a network drive last.
+    pub fn searched_projects(&self) -> Vec<String> {
+        let open = self.workspace.as_ref().filter(|w| w.machine.is_local()).map(|w| w.root.clone());
+        let mut out: Vec<String> = open.iter().cloned().collect();
+        let mut others: Vec<String> = self.known_projects().into_iter().filter(|p| !open.as_ref().is_some_and(|o| crate::memory::same_path(o, p))).collect();
+        others.sort_by_cached_key(|p| crate::places::is_far(p));
+        out.append(&mut others);
+        out
     }
 
     /// Show the uses of a name, which somebody else has found.
@@ -204,7 +264,7 @@ impl App {
         let query = Query { text: name, case: true, words: true, pattern: false };
         self.search.latest.fetch_add(1, Ordering::Relaxed);
         let search = &mut self.search;
-        (search.shown, search.focus, search.replacing, search.uses, search.limited) = (true, true, false, true, false);
+        (search.shown, search.focus, search.replacing, search.uses, search.limited, search.everywhere) = (true, true, false, true, false, false);
         (search.query, search.asked, search.answered, search.found, search.trouble) = (query.clone(), Some(query.clone()), Some(query), found, None);
         self.search.closed.clear();
     }
@@ -250,6 +310,17 @@ impl App {
                 None
             }
         };
+        let (latest, skips) = (self.search.latest.clone(), self.search.skips.clone());
+        let stale = move || latest.load(Ordering::Relaxed) != ticket;
+        if self.search.everywhere && let Some(finder) = &finder {
+            let unsaved = self.docs.iter().filter(|d| d.dirty && d.machine.is_local());
+            let open: Vec<(String, String)> = unsaved.filter_map(|d| Some((d.path.clone()?, d.text.clone()))).collect();
+            let (projects, post, finder) = (self.searched_projects(), self.posting(ctx), finder.clone());
+            return self.job(ctx, move || {
+                let (found, limited) = look_everywhere(&skips, projects, &finder, &query, &open, &stale, |found| _ = post(Event::Search(Happened::Partly { ticket, found })));
+                Event::Search(Happened::Found { ticket, query, found, limited })
+            });
+        }
         let place = self.workspace.as_ref().map(|w| (w.machine.clone(), w.root.clone()));
         let (Some(finder), Some((machine, root))) = (finder, place) else {
             self.search.found.clear();
@@ -258,15 +329,23 @@ impl App {
         };
         // What is on the page counts, also if it is not saved yet.
         let open: HashMap<String, String> = self.docs.iter().filter(|d| d.dirty && d.machine.same(&machine)).filter_map(|d| Some((machine.relative(&root, d.path.as_ref()?)?, d.text.clone()))).collect();
-        let latest = self.search.latest.clone();
         self.job(ctx, move || {
-            let (found, limited) = look_through(&machine, &root, &finder, &query, &open, &|| latest.load(Ordering::Relaxed) != ticket);
+            let place = Place { machine: &machine, root: &root, without: &[] };
+            let (found, limited) = look_through(&skips, &place, &finder, &query, &open, MOST, &stale);
             Event::Search(Happened::Found { ticket, query, found, limited })
         });
     }
 
     pub fn search_happened(&mut self, ctx: &Context, what: Happened) {
         match what {
+            Happened::Partly { ticket, mut found } => {
+                if self.search.latest.load(Ordering::Relaxed) == ticket {
+                    if self.search.partly.replace(ticket) != Some(ticket) {
+                        self.search.found.clear();
+                    }
+                    self.search.found.append(&mut found);
+                }
+            }
             Happened::Found { ticket, query, found, limited } => {
                 if self.search.latest.load(Ordering::Relaxed) == ticket {
                     (self.search.found, self.search.limited, self.search.answered) = (found, limited, Some(query));
@@ -313,7 +392,7 @@ impl App {
     pub fn replace_everywhere(&mut self, ctx: &Context) {
         let Some((machine, root)) = self.workspace.as_ref().map(|w| (w.machine.clone(), w.root.clone())) else { return };
         // Never something other than what is on show.
-        if self.search_is_busy() || self.search.limited {
+        if self.search_is_busy() || self.search.limited || self.search.everywhere {
             return;
         }
         let Ok(Some(finder)) = self.search.query.finder() else { return };
@@ -401,42 +480,102 @@ pub fn change_file(machine: &Machine, path: &str, change: impl FnOnce(&str) -> S
     Ok(Before { path: path.to_owned(), bytes, stamp })
 }
 
-/// Search all files with several threads. `stale` says when nobody wants the answer any more.
-fn look_through(machine: &Machine, root: &str, finder: &Finder, query: &Query, open: &HashMap<String, String>, stale: &(dyn Fn() -> bool + Sync)) -> (Vec<InFile>, bool) {
-    let names = machine.searchable(root, &query.text, query.pattern).unwrap_or_default();
+/// Search one project after the other. `open` has pages that are not saved yet, by their full paths.
+/// `partly` gets what each project has as soon as it is known, so that nobody has to wait for a slow drive.
+fn look_everywhere(skips: &Skips, projects: Vec<String>, finder: &Finder, query: &Query, open: &[(String, String)], stale: &(dyn Fn() -> bool + Sync), mut partly: impl FnMut(Vec<InFile>)) -> (Vec<InFile>, bool) {
+    let mut all: Vec<InFile> = Vec::new();
+    for root in &projects {
+        let room = MOST - all.iter().map(|f| f.lines.len()).sum::<usize>();
+        if stale() || !Path::new(root).is_dir() {
+            continue;
+        }
+        // A project inside another one is searched by itself.
+        let inner: Vec<String> = projects.iter().filter(|p| *p != root && within(root, p)).filter_map(|p| Some(Machine::Local.relative(root, p)? + "/")).filter(|p| p != "/").collect();
+        let open = open.iter().filter_map(|(path, text)| Some((Machine::Local.relative(root, path)?, text.clone()))).collect();
+        let (mut found, limited) = look_through(skips, &Place { machine: &Machine::Local, root, without: &inner }, finder, query, &open, room, stale);
+        let home = Arc::new(Home { root: root.clone(), name: name_of(root).to_owned() });
+        found.iter_mut().for_each(|f| f.home = Some(home.clone()));
+        if !found.is_empty() {
+            partly(found.clone());
+        }
+        all.append(&mut found);
+        if limited {
+            return (all, true);
+        }
+    }
+    (all, false)
+}
+
+/// Where to look.
+struct Place<'a> {
+    machine: &'a Machine,
+    root: &'a str,
+    /// Folders in it that do not count, each with a slash at the end.
+    without: &'a [String],
+}
+
+/// Search all files of a folder with several threads, up to `most` places. `stale` says when nobody wants the answer any more.
+fn look_through(skips: &Skips, place: &Place<'_>, finder: &Finder, query: &Query, open: &HashMap<String, String>, most: usize, stale: &(dyn Fn() -> bool + Sync)) -> (Vec<InFile>, bool) {
+    let Place { machine, root, without } = *place;
+    // On a network drive a folder tells about all of its files at once, and asking for each one takes long.
+    let far = machine.is_local() && crate::places::is_far(root);
+    let (names, versions): (Vec<String>, Vec<Option<Version>>) = if machine.is_local() {
+        let here = crate::machine::listed(root).filter(|(name, _)| !without.iter().any(|w| name.starts_with(w)));
+        here.map(|(name, e)| (name, if far { e.metadata().ok().and_then(|m| Version::of(&m)) } else { None })).unzip()
+    } else {
+        machine.searchable(root, &query.text, query.pattern).unwrap_or_default().into_iter().map(|name| (name, None)).unzip()
+    };
+    let known = skips.of(root);
+    let wanted = if query.pattern { Wanted::unknown() } else { Wanted::text(&query.text) };
+    let learned = Mutex::new(Vec::new());
     let (next, total) = (AtomicUsize::new(0), AtomicUsize::new(0));
     // A server answers one question at a time.
     let threads = if machine.is_local() { std::thread::available_parallelism().map_or(2, |n| n.get().div_ceil(2)).min(8) } else { 1 };
     let mut found: Vec<InFile> = std::thread::scope(|scope| {
         let work = || {
-            let mut out = Vec::new();
-            while let Some(name) = names.get(next.fetch_add(1, Ordering::Relaxed)) {
-                if stale() || total.load(Ordering::Relaxed) > MOST {
+            let (mut out, mut new, mut seen) = (Vec::new(), Vec::new(), Seen::default());
+            loop {
+                let at = next.fetch_add(1, Ordering::Relaxed);
+                let Some(name) = names.get(at) else { break };
+                if stale() || total.load(Ordering::Relaxed) > most {
                     break;
                 }
                 let text = match open.get(name) {
                     Some(text) => text.clone(),
-                    None => match machine.read(&machine.join(root, name)).ok().and_then(|(bytes, _)| String::from_utf8(bytes).ok()).filter(|t| !t.contains('\0')) {
-                        Some(text) => crate::notebook::as_page(name, text.replace("\r\n", "\n")),
-                        None => continue,
-                    },
+                    None => {
+                        let path = machine.join(root, name);
+                        let version = versions[at].or_else(|| std::fs::metadata(&path).ok().filter(|_| machine.is_local()).and_then(|m| Version::of(&m)));
+                        let before = version.and_then(|v| known.get(name).filter(|k| k.is(v)));
+                        if before.zip(version).is_some_and(|(k, v)| k.rules_out(v, &wanted)) {
+                            continue;
+                        }
+                        let Ok((bytes, _)) = machine.read(&path) else { continue };
+                        let text = String::from_utf8(bytes).ok().filter(|t| !t.contains('\0')).map(|t| crate::notebook::as_page(name, t.replace("\r\n", "\n")));
+                        if before.is_none() {
+                            new.extend(version.and_then(|v| Known::new(v, text.as_deref(), &mut seen)).map(|k| (name.clone(), k)));
+                        }
+                        let Some(text) = text else { continue };
+                        text
+                    }
                 };
                 let lines = lines_with(&text, finder);
                 if !lines.is_empty() {
                     let count = lines.iter().map(|l| l.1).sum();
                     total.fetch_add(count, Ordering::Relaxed);
-                    out.push(InFile { name: name.clone(), lines: lines.into_iter().map(|l| l.0).collect(), count });
+                    out.push(InFile { home: None, name: name.clone(), lines: lines.into_iter().map(|l| l.0).collect(), count });
                 }
             }
+            learned.lock().unwrap().append(&mut new);
             out
         };
         let workers: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
         workers.into_iter().flat_map(|w| w.join().unwrap_or_default()).collect()
     });
+    skips.learn(root, &names, learned.into_inner().unwrap_or_default());
     // Files beside each other in a folder stay together, and code at the top comes first.
     found.sort_by_cached_key(|f| (f.name.rsplit_once('/').map(|(folder, _)| folder.to_lowercase()), f.name.to_lowercase()));
-    let limited = total.load(Ordering::Relaxed) > MOST;
-    let mut left = MOST;
+    let limited = total.load(Ordering::Relaxed) > most;
+    let mut left = most;
     found.retain_mut(|f| {
         f.lines.truncate(left);
         left -= f.lines.len();
@@ -467,6 +606,8 @@ fn excerpt(line: usize, content: &str, hits: &[Range<usize>]) -> Line {
     let mut from = indent.min(first.start);
     if first.start - from > EXCERPT / 2 {
         from = content.floor_char_boundary(first.start - EXCERPT / 4);
+        // Rather begin with a whole word, unless words are very long here.
+        from += content[from..first.start].find(' ').filter(|space| *space < EXCERPT / 8).map_or(0, |space| space + 1);
     }
     let to = content.floor_char_boundary((from + EXCERPT * 2).min(content.len()));
     let marks = hits.iter().filter(|h| h.start >= from && h.end <= to).map(|h| h.start - from..h.end - from).collect();
@@ -486,7 +627,7 @@ pub fn lines_at(name: String, text: &str, places: &[(usize, Range<usize>)]) -> I
             lines.push(excerpt(line, content, &hits));
         }
     }
-    InFile { name, count: places.len(), lines }
+    InFile { home: None, name, count: places.len(), lines }
 }
 
 #[cfg(test)]
@@ -534,6 +675,64 @@ mod tests {
     }
 
     #[test]
+    fn a_second_search_finds_the_same_as_the_first() {
+        // The program's own code is as good as any.
+        let root = env!("CARGO_MANIFEST_DIR").to_owned() + "/src";
+        let place = Place { machine: &Machine::Local, root: &root, without: &[] };
+        let search = |skips: &Skips, query: &Query| look_through(skips, &place, &query.finder().unwrap().unwrap(), query, &HashMap::new(), MOST, &|| false);
+        let used = Skips::default();
+        for (text, case, words, pattern) in [("zyzz", false, false, false), ("fn ", false, false, false), ("KELVIN", false, false, false), ("Machine", true, true, false), ("é", false, false, false), ("a", true, true, false), (r"Skips?::\w+\(", false, false, true)] {
+            let query = Query { text: text.into(), case, words, pattern };
+            assert_eq!(search(&used, &query), search(&Skips::default(), &query), "{text}");
+        }
+        assert!(used.of(&root).len() > 50);
+    }
+
+    #[test]
+    fn all_projects_are_searched_one_by_one() {
+        let dir = crate::machine::tests::TempDir::new();
+        let at = |name: &str| dir.0.join(name).to_string_lossy().into_owned();
+        for (name, text) in [("Outer/a.R", "needle"), ("Outer/Inner/b.R", "needle\nneedle"), ("Outer/Innermost/c.R", "needle"), ("Other/d.R", "nothing")] {
+            std::fs::create_dir_all(dir.0.join(name).parent().unwrap()).unwrap();
+            std::fs::write(dir.0.join(name), text).unwrap();
+        }
+        let query = Query { text: "needle".into(), ..Default::default() };
+        let mut steps = Vec::new();
+        let open = [(at("Other/d.R"), "a needle, not saved yet".to_owned())];
+        let projects = vec![at("Outer"), at("Gone"), at("Other"), at("Outer/Inner")];
+        let (found, limited) = look_everywhere(&Skips::default(), projects, &query.finder().unwrap().unwrap(), &query, &open, &|| false, |part| steps.push(part.len()));
+        let names: Vec<_> = found.iter().map(|f| (f.home.as_ref().unwrap().name.as_str(), f.name.as_str(), f.count)).collect();
+        assert_eq!(names, [("Outer", "a.R", 1), ("Outer", "Innermost/c.R", 1), ("Other", "d.R", 1), ("Inner", "b.R", 2)], "each file once");
+        assert_eq!((steps, limited), (vec![2, 1, 1], false));
+        assert_eq!(found[3].key(), Machine::Local.join(&at("Outer/Inner"), "b.R"));
+    }
+
+    /// How long searches take in the sources of all packages that cargo has downloaded.
+    #[test]
+    #[ignore = "reads thousands of files, and only prints"]
+    fn how_long_searches_take() {
+        let home = std::env::var("CARGO_HOME").or(std::env::var("USERPROFILE").map(|h| h + "/.cargo")).unwrap();
+        let root = std::fs::read_dir(home + "/registry/src").unwrap().flatten().next().unwrap().path().to_string_lossy().into_owned();
+        let time = |what: &str, n: usize, start: Instant| println!("{what}: {n} in {:?}", start.elapsed());
+        let skips = Skips::default();
+        for round in 1..=2 {
+            let start = Instant::now();
+            let names = Machine::Local.searchable(&root, "", false).unwrap();
+            time(&format!("round {round}, names of files"), names.len(), start);
+            let start = Instant::now();
+            let size: u64 = names.iter().filter_map(|n| std::fs::metadata(Machine::Local.join(&root, n)).ok()).map(|m| m.len()).sum();
+            time("  size and date", size as usize, start);
+            for text in ["zyzzyva", "fontconfig", "unsafe impl"] {
+                let query = Query { text: text.into(), ..Default::default() };
+                let start = Instant::now();
+                let place = Place { machine: &Machine::Local, root: &root, without: &[] };
+                let (found, _) = look_through(&skips, &place, &query.finder().unwrap().unwrap(), &query, &HashMap::new(), MOST, &|| false);
+                time(&format!("  search for {text}, files"), found.len(), start);
+            }
+        }
+    }
+
+    #[test]
     fn long_lines_are_cut_around_the_hit() {
         let text = format!("    short needle\n{}needle{}", "é".repeat(3_000), "x".repeat(3_000));
         let lines = lines_with(&text, &finder("needle", |_| {}));
@@ -541,5 +740,8 @@ mod tests {
         let long = &lines[1].0;
         assert_eq!((&long.text[long.marks[0].clone()], long.cols.clone()), ("needle", 3_000..3_006));
         assert!(long.text.len() <= EXCERPT * 2);
+        let words = lines_with(&("several words ".repeat(20) + "needle"), &finder("needle", |_| {}));
+        assert!(words[0].0.text.starts_with("several ") || words[0].0.text.starts_with("words "), "{}", words[0].0.text);
+        assert_eq!(&words[0].0.text[words[0].0.marks[0].clone()], "needle");
     }
 }
