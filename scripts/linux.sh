@@ -19,7 +19,8 @@ for step in "$@"; do
     uat)
         cargo build --features shot
         mkdir -p uat
-        run=(env CHEVRON_SHOTS="$PWD/uat" timeout 300 target/debug/chevron)
+        # Without a graphics card, a picture takes more than a second, and there are hundreds.
+        run=(env CHEVRON_SHOTS="$PWD/uat" timeout 900 target/debug/chevron)
         if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
             run=(xvfb-run -a -s "-screen 0 1280x800x24" "${run[@]}")
         fi
