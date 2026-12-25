@@ -191,7 +191,12 @@ fn carry_out(mut order: Order, tell: &dyn Fn(&mut dyn FnMut(&mut Progress))) -> 
         answer["installations"].as_array().into_iter().flatten().filter_map(|i| i["version"].as_str().map(str::to_owned)).collect()
     };
     if let Some(mine) = needs.python.clone() {
-        let best = closest(&mine, &versions("python")).unwrap_or_else(|| if mine.is_empty() { "3.12.0".into() } else { mine.clone() });
+        let best = closest(&mine, &versions("python")).unwrap_or_else(|| match mine.split('.').count() {
+            // Without its headers, only the first two parts are known.
+            2 => format!("{mine}.0"),
+            _ if mine.is_empty() => "3.12.0".into(),
+            _ => mine.clone(),
+        });
         if !mine.is_empty() && mine != best {
             log(&[format!("This computer has Python {mine}. The server will use {best}.")]);
         }

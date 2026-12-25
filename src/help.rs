@@ -1141,7 +1141,7 @@ fn has_server(language: Language, folder: &Path) -> bool {
 /// Where the server is. `Some(None)` means among the program's own packages.
 fn find(language: Language, program: &str, folder: &str, home: Option<&Path>) -> Option<Option<PathBuf>> {
     let own = match language {
-        Language::Python => python_home(program).is_some_and(|(_, packages)| has_server(language, &packages)),
+        Language::Python => python_home(program).is_some_and(|(_, packages)| packages.iter().any(|p| has_server(language, p))),
         Language::R => r_home(program).is_some_and(|home| {
             let version = r_version(&home).unwrap_or_default();
             r_libraries(&home, &version, Path::new(folder), Path::new(folder)).iter().any(|l| has_server(language, l))

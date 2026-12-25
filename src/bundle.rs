@@ -946,8 +946,13 @@ const STANDARD: &str = " __future__ abc argparse array ast asyncio atexit base64
     syslog tabnanny tarfile tempfile textwrap threading time timeit tkinter token tokenize tomllib trace traceback tracemalloc tty turtle types typing \
     unicodedata unittest urllib uuid venv warnings wave weakref webbrowser winreg winsound wsgiref xml xmlrpc zipapp zipfile zipimport zlib zoneinfo ";
 
-/// The version of a Python, and the folder with its packages.
-pub fn python_home(program: &str) -> Option<(String, PathBuf)> {
+/// The first two parts of a version, such as 3.12.
+fn minor(version: &str) -> String {
+    version.split('.').take(2).collect::<Vec<_>>().join(".")
+}
+
+/// The version of a Python, and the folders with its packages. What is in an earlier folder counts.
+pub fn python_home(program: &str) -> Option<(String, Vec<PathBuf>)> {
     let folder = Path::new(program).parent()?;
     let own = folder.parent().filter(|p| p.join("pyvenv.cfg").is_file());
     if let Some(own) = own {
@@ -955,46 +960,87 @@ pub fn python_home(program: &str) -> Option<(String, PathBuf)> {
         let version = text.lines().filter_map(|l| l.split_once('=')).find(|(name, _)| name.trim().starts_with("version")).map(|(_, v)| v.trim().to_owned())?;
         // Uv and others write more than the number, such as "3.12.4.final.0".
         let version = version.split('.').take(3).collect::<Vec<_>>().join(".");
-        let minor = version.rsplit_once('.').map_or(version.as_str(), |v| v.0).to_owned();
-        let packages = if cfg!(windows) { own.join("Lib").join("site-packages") } else { own.join("lib").join(format!("python{minor}")).join("site-packages") };
-        return Some((version, packages));
+        let packages = if cfg!(windows) { own.join("Lib").join("site-packages") } else { own.join("lib").join(format!("python{}", minor(&version))).join("site-packages") };
+        return Some((version, vec![packages]));
     }
     let from_header = |path: PathBuf| text_of(&path)?.lines().find_map(|l| l.strip_prefix("#define PY_VERSION ").map(|v| v.trim().trim_matches('"').to_owned()));
     if cfg!(windows) {
-        return Some((from_header(folder.join("include").join("patchlevel.h"))?, folder.join("Lib").join("site-packages")));
+        return Some((from_header(folder.join("include").join("patchlevel.h"))?, vec![folder.join("Lib").join("site-packages")]));
     }
     let mut places = vec![folder.parent()?.to_owned()];
     // It may be a link to where its files are, as from Homebrew.
-    places.extend(fs::canonicalize(program).ok().and_then(|p| Some(p.parent()?.parent()?.to_owned())));
+    let real = fs::canonicalize(program).ok();
+    places.extend(real.as_ref().and_then(|p| Some(p.parent()?.parent()?.to_owned())));
     if cfg!(target_os = "macos") && folder == Path::new("/usr/bin") {
         // This one only starts the Python in Apple's tools for developers.
         let tools = ["/var/db/xcode_select_link", "/Library/Developer/CommandLineTools"].map(Path::new);
         places.extend(tools.map(|t| t.join("Library/Frameworks/Python3.framework/Versions/Current")));
     }
-    places.into_iter().find_map(|place| {
+    // The file is often named after its version. There may be headers of others next to it.
+    let named = real.as_ref().and_then(|p| p.file_name()?.to_str()?.strip_prefix("python")).filter(|v| v.starts_with("3.") && v[2..].parse::<u32>().is_ok());
+    let packages = |place: &Path, version: &str| {
+        if cfg!(target_os = "linux") && place == Path::new("/usr") {
+            let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
+            return system_packages(place, home.as_deref(), &minor(version));
+        }
+        vec![place.join("lib").join(format!("python{}", minor(version))).join("site-packages")]
+    };
+    let known = places.iter().find_map(|place| {
         let mut versions: Vec<_> = fs::read_dir(place.join("include")).ok()?.flatten().filter_map(|e| from_header(e.path().join("patchlevel.h"))).collect();
+        versions.retain(|v| named.is_none_or(|n| minor(v) == n));
         versions.sort_by(|a, b| natural(a, b));
         let version = versions.pop()?;
-        let minor = version.rsplit_once('.').map_or(version.as_str(), |v| v.0).to_owned();
-        Some((version, place.join("lib").join(format!("python{minor}")).join("site-packages")))
+        let packages = packages(place, &version);
+        Some((version, packages))
+    });
+    // Most Linux systems have the headers only for developers.
+    known.or_else(|| {
+        let version = named?;
+        places.iter().map(|place| packages(place, version)).find(|all| all.iter().any(|p| p.is_dir())).map(|all| (version.to_owned(), all))
     })
 }
 
+/// Where the Python of a Linux system looks for packages, in its order: the user's own, those for this
+/// computer, and those of the system. Debian and Ubuntu have their own name for the last two.
+fn system_packages(usr: &Path, home: Option<&Path>, minor: &str) -> Vec<PathBuf> {
+    let python = format!("python{minor}");
+    let mut out: Vec<PathBuf> = home.map(|h| h.join(".local/lib").join(&python).join("site-packages")).into_iter().collect();
+    if usr.join("lib/python3/dist-packages").is_dir() {
+        out.extend([usr.join("local/lib").join(&python), usr.join("lib/python3"), usr.join("lib").join(&python)].map(|p| p.join("dist-packages")));
+    } else {
+        out.extend(["local/lib64", "local/lib", "lib64", "lib"].map(|lib| usr.join(lib).join(&python).join("site-packages")));
+    }
+    out.retain(|p| p.is_dir());
+    out
+}
+
 /// Installed packages by what one imports: their names and versions.
-fn installed(packages: &Path) -> HashMap<String, Vec<(String, String)>> {
+fn installed(folders: &[PathBuf]) -> HashMap<String, Vec<(String, String)>> {
     let mut out: HashMap<String, Vec<(String, String)>> = HashMap::new();
-    for entry in fs::read_dir(packages).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".dist-info")) {
+    let mut seen = BTreeSet::new();
+    // Those that came with a Linux system often have the older kind of notes.
+    let notes = |name: &str| name.ends_with(".dist-info") || name.ends_with(".egg-info");
+    for entry in folders.iter().flat_map(|f| fs::read_dir(f).into_iter().flatten().flatten()).filter(|e| notes(&e.file_name().to_string_lossy())) {
         let read = |name: &str| fs::read(entry.path().join(name)).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
-        let Some(about) = read("METADATA") else { continue };
+        let Some(about) = read("METADATA").or_else(|| read("PKG-INFO")) else { continue };
         let about = fields(about.split("\n\n").next().unwrap_or(""));
         let (Some(name), Some(version)) = (about.get("Name"), about.get("Version")) else { continue };
-        let modules: BTreeSet<String> = match read("top_level.txt") {
+        // Python uses the first one it comes to.
+        if !seen.insert(name.to_lowercase().replace(['_', '.'], "-")) {
+            continue;
+        }
+        let mut modules: BTreeSet<String> = match read("top_level.txt") {
             Some(list) => list.split_whitespace().map(str::to_owned).collect(),
             None => {
                 let files = read("RECORD").unwrap_or_default();
                 files.lines().filter_map(|l| l.split(['/', ',']).next()).map(|m| m.split('.').next().unwrap_or(m).to_owned()).filter(|m| is_word(m)).collect()
             }
         };
+        // Debian and Ubuntu take the list of files away. Most packages are imported by their own name.
+        if modules.is_empty() {
+            let module = name.to_lowercase().replace(['-', '.'], "_");
+            modules.extend(Some(module).filter(|m| [m.clone(), format!("{m}.py")].iter().any(|f| entry.path().with_file_name(f).exists())));
+        }
         for module in modules {
             out.entry(module).or_default().push((name.clone(), version.clone()));
         }
@@ -1389,7 +1435,42 @@ pub mod tests {
         }
         for program in session::find(Language::Python, "") {
             let (version, packages) = python_home(&program).unwrap_or_else(|| panic!("no home for {program}"));
-            assert!(version.starts_with('3') && packages.is_dir(), "{version} {packages:?}");
+            assert!(version.starts_with('3') && !packages.is_empty() && packages.iter().all(|p| p.is_dir()), "{program} {version} {packages:?}");
         }
+    }
+
+    #[test]
+    fn packages_of_a_linux_system_are_found_in_all_its_folders() {
+        let dir = TempDir::new();
+        let package = |folder: &str, notes: &str, name: &str, version: &str| {
+            let file = if notes == "egg-info" { "PKG-INFO" } else { "METADATA" };
+            write(&dir, &format!("{folder}/{name}-{version}.{notes}/{file}"), &format!("Name: {name}\nVersion: {version}\n"));
+            write(&dir, &format!("{folder}/{name}-{version}.{notes}/top_level.txt"), &format!("{}\n", name.to_lowercase()));
+        };
+        let found = |usr: &str| {
+            let folders = system_packages(&dir.0.join(usr), Some(&dir.0.join("home")), "3.12");
+            let mut all: Vec<String> = installed(&folders).into_values().flatten().map(|(name, version)| format!("{name} {version}")).collect();
+            all.sort();
+            all.join(", ")
+        };
+        // Ubuntu: the older kind of notes, and one package that was installed again since.
+        package("ubuntu/lib/python3/dist-packages", "egg-info", "Mako", "1.3.2");
+        package("ubuntu/lib/python3/dist-packages", "dist-info", "requests", "2.31.0");
+        package("ubuntu/local/lib/python3.12/dist-packages", "dist-info", "Requests", "2.32.3");
+        // Without a list of its files.
+        write(&dir, "ubuntu/lib/python3/dist-packages/wheel-0.42.0.dist-info/METADATA", "Name: wheel\nVersion: 0.42.0\n");
+        write(&dir, "ubuntu/lib/python3/dist-packages/wheel/__init__.py", "");
+        // This belongs to another Python.
+        package("ubuntu/local/lib/python3.12/site-packages", "dist-info", "other", "1.0");
+        assert_eq!(found("ubuntu"), "Mako 1.3.2, Requests 2.32.3, wheel 0.42.0");
+        // Fedora
+        package("fedora/lib64/python3.12/site-packages", "dist-info", "numpy", "2.1.0");
+        package("fedora/lib/python3.12/site-packages", "dist-info", "idna", "3.7");
+        package("fedora/lib/python3.11/site-packages", "dist-info", "old", "1.0");
+        assert_eq!(found("fedora"), "idna 3.7, numpy 2.1.0");
+        // What the user installed counts first on both.
+        package("home/.local/lib/python3.12/site-packages", "dist-info", "requests", "2.33.0");
+        assert_eq!(found("ubuntu"), "Mako 1.3.2, requests 2.33.0, wheel 0.42.0");
+        assert_eq!(found("fedora"), "idna 3.7, numpy 2.1.0, requests 2.33.0");
     }
 }
