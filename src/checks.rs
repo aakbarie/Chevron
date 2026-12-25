@@ -204,16 +204,32 @@ impl Test {
     }
 }
 
+/// Which files have hidden characters, in one sentence.
+pub fn hidden_in(found: &[Fault]) -> Option<String> {
+    let mut files: Vec<&str> = found.iter().map(|f| f.file.as_str()).collect();
+    files.dedup();
+    match files[..] {
+        [] => None,
+        [one] => Some(format!("{} has hidden characters in it.", file_name(one))),
+        _ => Some(format!("{} files have hidden characters in them.", files.len())),
+    }
+}
+
 impl Task {
     /// The proposals that are accepted or may still be. What was found out counts for exactly these.
     pub fn stands(&self) -> Vec<String> {
         self.changes.iter().filter(|c| c.verdict != Verdict::Rejected).flat_map(|c| c.letters.iter().cloned()).collect()
     }
 
+    /// Characters that nobody would see, in what may still be accepted.
+    pub fn hidden(&self) -> Vec<Fault> {
+        self.changes.iter().filter(|c| matches!(c.verdict, Verdict::Waiting | Verdict::Saving)).flat_map(Change::hidden).collect()
+    }
+
     /// What the checks say about the proposals, in one sentence.
     pub fn checked(&self) -> Option<(String, Tone)> {
         let wrong = self.checks.wrong.first().map(|w| (format!("{} has a mistake in it.", file_name(&w.file)), Tone::Bad));
-        wrong.or_else(|| self.checks.fits(&self.stands()).filter(|t| t.state != State::Stopped).map(Tests::verdict))
+        wrong.or_else(|| hidden_in(&self.hidden()).map(|text| (text, Tone::Bad))).or_else(|| self.checks.fits(&self.stands()).filter(|t| t.state != State::Stopped).map(Tests::verdict))
     }
 
     /// What the checks have said about one of them, for the history. If it was accepted, that has to be about
@@ -222,9 +238,10 @@ impl Task {
         if self.checks.wrong.iter().any(|w| w.file == change.name) {
             return Some(format!("{} has a mistake in it.", file_name(&change.name)));
         }
-        let tests = self.checks.tests.as_ref().filter(|t| t.state == State::Done)?;
-        let fits = if accepted { self.checks.fits(&self.stands()).is_some() } else { change.letters.iter().all(|l| tests.about.contains(l)) };
-        fits.then(|| tests.verdict().0)
+        let tests = self.checks.tests.as_ref().filter(|t| t.state == State::Done);
+        let fits = |t: &&Tests| if accepted { self.checks.fits(&self.stands()).is_some() } else { change.letters.iter().all(|l| t.about.contains(l)) };
+        let said: Vec<String> = hidden_in(&change.hidden()).into_iter().chain(tests.filter(fits).map(|t| t.verdict().0)).collect();
+        (!said.is_empty()).then(|| said.join(" "))
     }
 
     /// Tests that the agent has changed itself.
@@ -894,14 +911,19 @@ impl App {
     /// What to say to an agent about what does not work, for the user to read and send.
     pub fn complaint(&self, id: u64) -> Option<String> {
         let task = self.agents.tasks.iter().find(|t| t.id == id)?;
-        let mut lines: Vec<String> = task.checks.wrong.iter().map(|w| format!("{}, line {}: {}", w.file, w.line, w.text)).collect();
+        let hidden = task.hidden();
+        let mut lines: Vec<String> = task.checks.wrong.iter().chain(&hidden).map(|w| format!("{}, line {}: {}", w.file, w.line, w.text)).collect();
         if let Some(tests) = task.checks.fits(&task.stands()) {
             for test in tests.failures().into_iter().filter(|t| !t.before) {
                 let message: Vec<&str> = test.message.lines().take(8).collect();
                 lines.push(format!("{} ({})\n  {}", test.name, test.place(), message.join("\n  ").trim_end()));
             }
         }
-        let first = if task.checks.wrong.is_empty() { "These tests fail with your change:" } else { "Your change has mistakes in it:" };
+        let first = match (task.checks.wrong.is_empty(), hidden.is_empty()) {
+            (true, true) => "These tests fail with your change:",
+            (true, false) => "Your change has characters in it that don't show:",
+            _ => "Your change has mistakes in it:",
+        };
         (!lines.is_empty()).then(|| format!("{first}\n\n{}\n\nPlease correct it.", lines.join("\n\n")))
     }
 

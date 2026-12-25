@@ -4,7 +4,7 @@ use eframe::egui::{Align, Label, Layout, Rect, RichText, Sense, Stroke, Ui, pos2
 
 use crate::agent::{Task, Who};
 use crate::app::App;
-use crate::checks::{Fault, State, Test, Tests, Tone};
+use crate::checks::{Fault, State, Test, Tests, Tone, hidden_in};
 use crate::document::file_name;
 use crate::explorer::name_of;
 use crate::theme::{self, Kind, Look, button, describe};
@@ -30,7 +30,8 @@ pub fn section(app: &App, ui: &mut Ui, look: &Look, task: &Task, actions: &mut V
     let id = task.id;
     let report = &task.checks;
     let tests = report.fits(&task.stands());
-    if report.wrong.is_empty() && tests.is_none() && report.has_tests != Some(true) {
+    let hidden = task.hidden();
+    if report.wrong.is_empty() && hidden.is_empty() && tests.is_none() && report.has_tests != Some(true) {
         return about_guide(ui, look, task, actions);
     }
     if !report.wrong.is_empty() {
@@ -39,6 +40,13 @@ pub fn section(app: &App, ui: &mut Ui, look: &Look, task: &Task, actions: &mut V
         sentence(ui, look, &text, Tone::Bad, |_| {});
         ui.add_space(4.0);
         faults(ui, look, task, &report.wrong, actions);
+        ui.add_space(12.0);
+    }
+    if let Some(text) = hidden_in(&hidden) {
+        sentence(ui, look, &text, Tone::Bad, |_| {});
+        fact(ui, look, "They don't show in most programs, and can make code look different from what it does. Each has a red mark in the changes below.");
+        ui.add_space(4.0);
+        faults(ui, look, task, &hidden, actions);
         ui.add_space(12.0);
     }
     if let Some(tests) = tests {
@@ -51,7 +59,7 @@ pub fn section(app: &App, ui: &mut Ui, look: &Look, task: &Task, actions: &mut V
         });
         fact(ui, look, &format!("Tests run what {} wrote, on a copy of {}.", task.who.name(), name_of(&task.root)));
     }
-    let news = !report.wrong.is_empty() || tests.is_some_and(|t| t.failures().iter().any(|t| !t.before) && !t.runs());
+    let news = !report.wrong.is_empty() || !hidden.is_empty() || tests.is_some_and(|t| t.failures().iter().any(|t| !t.before) && !t.runs());
     if news && !task.working {
         ui.add_space(12.0);
         let label = match &task.who {

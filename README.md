@@ -215,6 +215,8 @@ GitHub Copilot and Claude Code can work here. They have to be installed, and the
 
 Chevron talks with Copilot over the Agent Client Protocol (`copilot --acp`), and with Claude Code in its own format. Each task has a program of its own, started in an empty folder. It gets the tools below and no others: commands, files, web pages and other MCP servers are switched off.
 
+Claude Code uses the account and the model from your own settings, but Chevron switches off your hooks and those of your plugins. Hooks are programs that Claude Code starts by itself, and they would see what is said here. Two kinds still run: hooks that your organisation has set for Claude Code, and your personal hooks for Copilot, which has no switch for them.
+
 **With a Copilot licence from your organisation**, two of its policies have to be on: “Copilot CLI” and “MCP servers in Copilot”. If an agent works without Chevron's tools, Chevron tells you.
 
 ### Started elsewhere
@@ -265,6 +267,7 @@ These tools don't write to your files, with one exception: an agent keeps its ow
 A proposal says at the top whether it works, in one sentence: "All 42 tests pass with this change."
 
 - **Mistakes in the code** are found by themselves. R or Python only reads the proposed files for that, and runs nothing.
+- **Hidden characters** are named at the top, with the file and the line, and have a red mark such as `<U+200B>` in the changes. They show nothing or turn the direction of writing, so code can look different from what it does. Those that belong to a word or an emoji, as in Persian, are left alone. The warning stays when all tests pass. You can still accept the change. The name of a new file can't have any.
 - **Tests** run when you press **Run Tests**, with pytest or unittest, or with testthat for R. They run what the agent wrote before you have read it, so Chevron waits for you. **Always Run** changes that for one project.
 - Tests that fail run a second time without the change, so you can see which ones the change broke and which failed before.
 - **Ask Claude Code to Correct It**, or the name of whichever agent made the change, sends it the failures. For an agent that works elsewhere you copy them. That one can also ask `check_proposals` which tests failed. It gets only their names, because messages can hold data.
@@ -288,7 +291,7 @@ The history stays on this computer, in `%LOCALAPPDATA%\Chevron\History`, or `~/.
 claude --tools=
 ```
 
-**What is tested:** the real Claude Code, GitHub Copilot and VS Code add Chevron to their lists, and Claude Code connects and gets the tools. `scripts/test-agents.sh` repeats the first part with lists of its own. For the window, the tests use pretend agents with Chevron's real tools. The real Copilot answers Chevron's greeting over ACP, and the real Claude Code gets Chevron's tools and no others: `cargo test worker::real -- --ignored`. Neither had an account in these tests, so no agent has worked on a real task yet. Codex can't work in the window, and it hasn't been tried elsewhere, because it isn't installed here.
+**What is tested:** the real Claude Code, GitHub Copilot and VS Code add Chevron to their lists, and Claude Code connects and gets the tools. `scripts/test-agents.sh` repeats the first part with lists of its own. For the window, the tests use pretend agents with Chevron's real tools. The real Copilot answers Chevron's greeting over ACP, and the real Claude Code gets Chevron's tools and no others, and starts no hooks from your settings: `cargo test worker::real -- --ignored`. That was not tried with hooks of plugins. Neither had an account in these tests, so no agent has worked on a real task yet. Codex can't work in the window, and it hasn't been tried elsewhere, because it isn't installed here.
 
 Any other agent that speaks MCP can start `chevron mcp <folder>`. Without a folder, it uses the one the agent works in.
 

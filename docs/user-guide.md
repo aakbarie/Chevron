@@ -71,7 +71,8 @@ Use this when code runs but does something you don't expect.
 
    ![Two changed files, and above them the sentence: All 42 tests pass with this change](images/review.png)
 
-5. Select **Accept** or **Reject** for each file. Accepted changes are saved at once.
+5. If the page says that a file has hidden characters in it, look for the red marks in the changes. Such characters don't show in most programs, and can make code look different from what it does. Select **Reject** if you don't know why they are there.
+6. Select **Accept** or **Reject** for each file. Accepted changes are saved at once.
 
 ## How to turn a problem into a plan
 

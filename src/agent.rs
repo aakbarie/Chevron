@@ -15,7 +15,7 @@ use similar::{ChangeTag, TextDiff};
 
 use crate::a2a::Contact;
 use crate::app::{App, Event};
-use crate::checks::Report;
+use crate::checks::{Fault as Trouble, Report};
 use crate::connect::Client;
 use crate::memory::Source;
 use crate::document::Document;
@@ -251,6 +251,23 @@ impl Change {
     pub fn goes_elsewhere(&self, root: &str) -> bool {
         self.machine.is_local() && !same_path(&self.root, root)
     }
+
+    /// New lines with characters that nobody would see, and what they are.
+    pub fn hidden(&self) -> Vec<Trouble> {
+        let new = self.lines.iter().filter(|l| l.kind == Kind::Added);
+        new.filter_map(|l| {
+            let found = hidden(&l.text);
+            let mut names: Vec<String> = found.iter().map(|(_, c)| format!("U+{:04X}", u32::from(*c))).collect();
+            names.sort();
+            names.dedup();
+            let more = names.len().saturating_sub(3);
+            names.truncate(3);
+            let names = if more > 0 { format!("{} and {more} more", names.join(", ")) } else { names.join(", ") };
+            let text = if found.len() == 1 { format!("A hidden character: {names}") } else { format!("{} hidden characters: {names}", found.len()) };
+            (!found.is_empty()).then(|| Trouble { file: self.name.clone(), line: l.number, text })
+        })
+        .collect()
+    }
 }
 
 /// The changed lines, with a few unchanged ones around them.
@@ -272,6 +289,37 @@ pub fn compare(before: &str, after: &str) -> Vec<Line> {
             let text = change.value().trim_end_matches(['\n', '\r']).to_owned();
             out.push(Line { kind, number: index.unwrap_or_default() + 1, text });
         }
+    }
+    out
+}
+
+/// Where a text has characters that show nothing, or that turn the direction of writing. With them, code can look
+/// different from what a program reads. Those that belong to a word or an emoji, as in Persian, are left alone.
+pub fn hidden(text: &str) -> Vec<(usize, char)> {
+    let odd = |c: char| match c {
+        '\t' => false,
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' => true,
+        '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' => true,
+        '\u{e0000}'..='\u{e0fff}' => true,
+        c => c.is_control(),
+    };
+    if text.bytes().all(|b| b == b'\t' || (b' '..=b'~').contains(&b)) {
+        return Vec::new();
+    }
+    let word = |c: Option<char>| c.is_some_and(|c| !c.is_ascii() && !odd(c));
+    let style = |c: char| matches!(c, '\u{fe0e}' | '\u{fe0f}');
+    let mut out = Vec::new();
+    let (mut last, mut earlier) = (None, None);
+    let mut rest = text.char_indices().peekable();
+    while let Some((at, c)) = rest.next() {
+        let next = rest.peek().map(|n| n.1);
+        // One sign for the look of an emoji or a key, and joiners between two letters or emoji.
+        let belongs = (style(c) && (word(last) || next == Some('\u{20e3}')))
+            || (matches!(c, '\u{200c}' | '\u{200d}') && word(next) && (word(last) || (last.is_some_and(style) && word(earlier))));
+        if odd(c) && !belongs {
+            out.push((at, c));
+        }
+        (earlier, last) = (last, Some(c));
     }
     out
 }
@@ -662,6 +710,32 @@ mod tests {
         );
         assert!(compare("same\n", "same\n").is_empty());
         assert_eq!(compare("", "a\nb").len(), 2);
+    }
+
+    #[test]
+    fn hidden_characters_are_found_but_not_those_of_words_and_emoji() {
+        let found = |text: &str| hidden(text).into_iter().map(|(at, c)| (at, u32::from(c))).collect::<Vec<_>>();
+        assert_eq!(found("admin\u{200b} <- TRUE"), [(5, 0x200b)]);
+        assert_eq!(found("x\u{202e}\u{2066}# ok"), [(1, 0x202e), (4, 0x2066)]);
+        assert_eq!(found("a\u{1b}[8mb\u{7}"), [(1, 0x1b), (6, 7)]);
+        // Letters that only a machine reads, and signs that hold a message behind an emoji.
+        assert_eq!(found("ok\u{e0072}\u{e006d}").len(), 2);
+        assert_eq!(found("😀\u{fe0f}\u{fe0e}\u{fe0f}").len(), 2);
+        assert_eq!(found("é\u{200d}\u{200d}é").len(), 2);
+        assert_eq!(found("if\u{200d}x").len(), 1);
+        for fine in ["", "x <- 1\t# plain", "Zürich, 東京, “quoted” – ½", "می\u{200c}خواهم", "क्\u{200d}ष", "👩\u{200d}⚕\u{fe0f}", "❤\u{fe0f}\u{200d}🔥", "1\u{fe0f}\u{20e3}"] {
+            assert_eq!(found(fine), [], "{fine:?}");
+        }
+    }
+
+    #[test]
+    fn only_new_lines_are_searched_for_hidden_characters() {
+        let change = |before: &str, after: &str| Change::new(Machine::Local, "C:/p".into(), "C:/p/a.R".into(), "a.R".into(), Some(before.into()), after.into()).hidden();
+        assert_eq!(change("old\u{200b}\nx\n", "old\u{200b}\ny\n"), []);
+        assert_eq!(change("x\u{200b}\n", "x\n"), []);
+        let one = |text: &str, line| Trouble { file: "a.R".into(), line, text: text.into() };
+        assert_eq!(change("a\n", "a\nb\u{202e}\n"), [one("A hidden character: U+202E", 2)]);
+        assert_eq!(change("", "\u{200b}\u{200b}\u{2060}\nb\n\u{1}\u{2}\u{3}\u{4}\u{5}"), [one("3 hidden characters: U+200B, U+2060", 1), one("5 hidden characters: U+0001, U+0002, U+0003 and 2 more", 3)]);
     }
 
     #[test]

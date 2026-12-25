@@ -6572,6 +6572,33 @@ fn code_that_cannot_be_read_is_said_at_once() {
 }
 
 #[test]
+fn hidden_characters_in_a_proposal_are_said_and_marked() {
+    let (mut ui, _) = Ui::with_checks();
+    ui.ask("Count better");
+    ui.propose("count.py", "one\nadmin\u{200b} = 1 # \u{202e}\n");
+    ui.app.hear(&ui.ctx.clone(), 1, Message::Done);
+    assert!(ui.sees("count.py has hidden characters in it."), "in the column, before anybody opens the review");
+    ui.ctrl(Key::R);
+    ui.wait_for(|ui| ui.sees("Run Tests"));
+    assert!(ui.sees("count.py has hidden characters in it.") && ui.sees("count.py, line 2"));
+    ui.click("Run Tests");
+    ui.wait_for(|ui| ui.sees("All 2 tests pass with this change."));
+    assert!(ui.sees("count.py has hidden characters in it."), "passing tests do not take it back");
+    ui.click("Ask Claude Code to Correct It");
+    let draft = &ui.app.agents.draft;
+    assert!(draft.starts_with("Your change has characters in it that don't show:\n\ncount.py, line 2: 2 hidden characters: U+200B, U+202E"), "{draft}");
+    assert!(crate::agent::hidden(&draft.replace('\n', " ")).is_empty(), "they are named, not repeated");
+    // It is gone with the next proposal, or once the user has decided.
+    ui.app.agents.draft.clear();
+    ui.propose("count.py", "one\nadmin = 1\n");
+    assert!(!ui.sees("count.py has hidden characters in it."));
+    ui.propose("count.py", "one\nadmin\u{2060} = 1\n");
+    assert!(ui.sees("count.py has hidden characters in it."));
+    ui.click("Reject count.py");
+    assert!(!ui.sees("count.py has hidden characters in it."));
+}
+
+#[test]
 fn data_only_goes_into_the_copy_if_the_user_says_so() {
     let (mut ui, _) = Ui::with_checks();
     ui.write("tests/test_count.py", "data\n");

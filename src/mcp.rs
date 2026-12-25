@@ -643,6 +643,9 @@ pub fn file_in(root: &str, asked: &str) -> Result<String, String> {
 /// Whether an agent may propose a whole file with this name. Returns whether there is one already.
 pub fn may_propose(flow: &Flow, to: &To, root: &str, name: &str) -> Result<bool, String> {
     let there = Path::new(root).join(name).exists();
+    if !there && !crate::agent::hidden(name).is_empty() {
+        return Err("The name of a new file can't have characters that don't show.".into());
+    }
     match dataflow::sort(name) {
         Sort::Notebook if there => return Err("Notebooks can be read here, but not changed.".into()),
         Sort::Secret => return Err("Files for passwords and keys are for the user to make.".into()),
@@ -923,6 +926,13 @@ mod tests {
         assert_eq!((&answer["result"]["isError"], &answer["result"]["resultType"]), (&json!(false), &json!("complete")));
         assert_eq!(desk.letters()[0].agent, "Codex", "every request says who it is from");
         assert_eq!(desk.one(modern(1, "tools/call", MODERN, json!({ "name": "delete_file" })))["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn names_of_new_files_show_all_their_characters() {
+        let desk = Desk::new();
+        let why = desk.tool("propose_file", json!({ "path": "scripts/lo\u{200b}ad.R", "text": "1\n", "why": "Test" })).unwrap_err();
+        assert!(why.contains("characters that don't show") && desk.letters().is_empty(), "{why}");
     }
 
     #[test]

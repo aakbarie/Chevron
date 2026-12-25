@@ -1082,6 +1082,22 @@ const SCENES: &[(&str, Step, f64)] = &[
         press_tests(app, ctx, FAILING);
         ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(620.0, 860.0)));
     }, 1.6),
+    ("M8-hidden-characters", |app, ctx| {
+        app.settings.show_files = true;
+        app.settings.show_agents = true;
+        if let Some(task) = app.agents.tasks.last_mut() {
+            task.checks.tests = None;
+            let root = task.root.clone();
+            if let Some(old) = task.changes.iter_mut().find(|c| c.name == "R/weeks_of.R") {
+                let after = old.after.replace("\"data/visits.csv\"", "\"data/visits\u{200b}.csv\"").replace("clinic, ]", "clinic, ] # \u{202e}all rows");
+                *old = crate::agent::Change::new(crate::machine::Machine::Local, root, old.path.clone(), old.name.clone(), old.before.clone(), after);
+            }
+            // The one with the marks comes first.
+            task.changes.reverse();
+        }
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1360.0, 860.0)));
+    }, 1.2),
+    ("M9-hidden-characters-dark", |app, ctx| app.run(ctx, Command::DarkAppearance), 1.0),
     // The specification of an epic
     ("N0-board-again", |app, ctx| {
         demo_board();

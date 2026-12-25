@@ -2,7 +2,9 @@
 
 use eframe::egui::{
     self, Align, Align2, Frame, Id, Key, Label, Layout, Modifiers, Panel, Popup, Rect, RichText, ScrollArea, Sense, TextEdit, Ui,
-    UiBuilder, pos2, vec2,
+    UiBuilder, pos2,
+    text::{LayoutJob, TextFormat},
+    vec2,
 };
 
 use crate::agent::{self, Change, Entry, Task, Verdict, Who};
@@ -532,6 +534,20 @@ fn file(ui: &mut Ui, look: &Look, change: &Change, only: bool, size: f32) -> Opt
     decision
 }
 
+/// A line with a mark for each character that would not show, or `None` if there is none.
+fn marked(look: &Look, text: &str, size: f32, colour: egui::Color32) -> Option<LayoutJob> {
+    let hidden = agent::hidden(text);
+    let mut job = LayoutJob::default();
+    let mut from = 0;
+    for (at, c) in &hidden {
+        job.append(&text[from..*at], 0.0, TextFormat::simple(theme::code(size), colour));
+        job.append(&format!("<U+{:04X}>", u32::from(*c)), 0.0, TextFormat::simple(theme::code_strong(size), look.danger));
+        from = at + c.len_utf8();
+    }
+    job.append(&text[from..], 0.0, TextFormat::simple(theme::code(size), colour));
+    (!hidden.is_empty()).then_some(job)
+}
+
 /// Changed lines, as they are in the file.
 pub fn lines(ui: &mut Ui, look: &Look, id: &str, lines: &[agent::Line], size: f32, settled: bool) {
     let line = (size * 1.55).round();
@@ -539,7 +555,8 @@ pub fn lines(ui: &mut Ui, look: &Look, id: &str, lines: &[agent::Line], size: f3
     let gutter = digit * 6.0;
     // Long lines scroll sideways together, under one bar.
     ScrollArea::horizontal().id_salt(("changes", id)).show(ui, |ui| {
-        let longest = lines.iter().map(|l| l.text.chars().count()).max().unwrap_or(0);
+        // A mark for a hidden character is up to nine letters long.
+        let longest = lines.iter().map(|l| l.text.chars().count() + agent::hidden(&l.text).len() * 9).max().unwrap_or(0);
         let width = (gutter + digit * (longest + 2) as f32).max(ui.available_width());
         for l in lines {
             let height = if l.kind == agent::Kind::Gap { line * 0.8 } else { line };
@@ -564,7 +581,13 @@ pub fn lines(ui: &mut Ui, look: &Look, id: &str, lines: &[agent::Line], size: f3
             p.text(pos2(rect.left() + digit * 3.6, y), Align2::RIGHT_CENTER, l.number, theme::code(size * 0.86), look.soft);
             p.text(pos2(rect.left() + digit * 4.6, y), Align2::LEFT_CENTER, sign, theme::code_strong(size), ink);
             let colour = if settled { look.soft } else { look.text };
-            p.text(pos2(rect.left() + gutter + digit * 0.6, y), Align2::LEFT_CENTER, &l.text, theme::code(size), colour);
+            let at = pos2(rect.left() + gutter + digit * 0.6, y);
+            if let Some(job) = marked(look, &l.text, size, colour) {
+                let galley = p.layout_job(job);
+                p.galley(at - vec2(0.0, galley.size().y / 2.0), galley, colour);
+                continue;
+            }
+            p.text(at, Align2::LEFT_CENTER, &l.text, theme::code(size), colour);
         }
     });
 }

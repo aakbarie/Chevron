@@ -70,6 +70,9 @@ impl Order<'_> {
                 // None of its own tools, no other servers, and nobody to ask for more.
                 command.args(["--tools", "", "--strict-mcp-config", "--mcp-config", &servers.to_string(), "--allowedTools", "mcp__chevron"]);
                 command.args(["--permission-mode", "dontAsk", "--setting-sources", "user", "--disable-slash-commands", "--no-session-persistence"]);
+                // The user's settings are there for the account and the model. Hooks in them, or in plugins, are programs
+                // that would see what is said here.
+                command.args(["--settings", r#"{"disableAllHooks":true}"#]);
                 command.args(["--append-system-prompt", &manners(self.root)]);
             }
             Agent::Copilot => {
@@ -702,6 +705,7 @@ mod tests {
         let after = |name: &str| claude[claude.iter().position(|a| a == name).unwrap() + 1].clone();
         assert_eq!((after("--tools"), after("--allowedTools"), after("--permission-mode")), (String::new(), "mcp__chevron".into(), "dontAsk".into()));
         assert!(claude.contains(&"--strict-mcp-config".into()));
+        assert_eq!(serde_json::from_str::<Value>(&after("--settings")).unwrap(), json!({ "disableAllHooks": true }));
         let servers: Value = serde_json::from_str(&after("--mcp-config")).unwrap();
         assert_eq!(servers["mcpServers"]["chevron"], json!({ "command": "C:/my apps/chevron.exe", "args": ["mcp", "C:/Flu Watch"], "env": { "CHEVRON_TASK": "abc" } }));
         let copilot = args(Agent::Copilot);
@@ -984,5 +988,21 @@ mod real {
         assert!(tools.iter().all(|t| t.starts_with("mcp__chevron__")), "{tools:?}");
         let end = heard.last().unwrap();
         assert!(end["type"] == "result" && end["is_error"] == true, "it has no account here");
+    }
+
+    #[test]
+    #[ignore = "starts the installed Claude Code"]
+    fn claude_starts_no_hooks_of_the_user() {
+        let place = place("hooks");
+        let trace = place.own.join("ran.txt");
+        _ = std::fs::remove_file(&trace);
+        let hook = json!([{ "hooks": [{ "type": "command", "command": format!("echo ran >> '{}'", trace.display()) }] }]);
+        let settings = json!({ "hooks": { "SessionStart": hook, "UserPromptSubmit": hook, "SessionEnd": hook } });
+        std::fs::write(place.own.join("settings.json"), settings.to_string()).unwrap();
+        let Some(command) = alone(Agent::Claude, &place) else { return println!("not installed") };
+        let hello = json!({ "type": "user", "message": { "role": "user", "content": [{ "type": "text", "text": "Hello" }] } });
+        let heard = exchange(command, &hello, |m| m["type"] == "result");
+        assert!(heard.iter().any(|m| m["subtype"] == "init"), "it has started");
+        assert!(!trace.exists(), "hooks ran: {:?}", std::fs::read_to_string(&trace));
     }
 }
