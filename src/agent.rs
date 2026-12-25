@@ -278,6 +278,10 @@ pub fn compare(before: &str, after: &str) -> Vec<Line> {
 
 /// The path inside the folder, or `None` for anything outside it.
 pub fn inside(machine: &Machine, root: &str, path: &str) -> Option<(String, String)> {
+    // An agent on another computer may write "C:/x". Where that is no drive, it must not become a folder "C:".
+    if !cfg!(windows) && matches!(path.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic()) {
+        return None;
+    }
     let full = if Path::new(path).is_absolute() { path.to_owned() } else { machine.join(root, path) };
     let name = machine.relative(root, &full)?;
     let honest = !name.is_empty() && !name.split('/').any(|part| matches!(part, "" | "." | ".."));

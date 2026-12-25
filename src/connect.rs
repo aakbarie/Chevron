@@ -56,7 +56,11 @@ pub struct Computer {
 impl Computer {
     pub fn this() -> Option<Self> {
         let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-        let path = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+        let mut path: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+        if cfg!(target_os = "macos") {
+            // VS Code is only on the search path if the user asked for that.
+            path.push("/Applications/Visual Studio Code.app/Contents/Resources/app/bin".into());
+        }
         Some(Self { home: crate::places::home(), path, var, chevron: std::env::current_exe().ok()?, run })
     }
 
@@ -178,6 +182,7 @@ impl Client {
             Self::Codex => own("CODEX_HOME", ".codex").join("config.toml"),
             Self::Copilot => own("COPILOT_HOME", ".copilot").join("mcp-config.json"),
             Self::Code if cfg!(windows) => own("APPDATA", "AppData/Roaming").join("Code/User/mcp.json"),
+            Self::Code if cfg!(target_os = "macos") => on.home.join("Library/Application Support/Code/User/mcp.json"),
             Self::Code => own("XDG_CONFIG_HOME", ".config").join("Code/User/mcp.json"),
         }
     }

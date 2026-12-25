@@ -382,7 +382,7 @@ pub fn show(ui: &mut Ui, doc: &mut Document, detail: &str, cache: &mut Cache, sy
                 body.painter().circle_filled(at, 13.0, look.fill);
             }
             theme::draw_icon(body.painter(), at, theme::Icon::Play, if near { look.text } else if off { look.faint } else { look.soft });
-            let hint = if off { "Run this chunk. It is left out when the whole file runs." } else { "Run this chunk (Ctrl+Alt+Enter)" };
+            let hint = if off { "Run this chunk. It is left out when the whole file runs.".to_owned() } else { format!("Run this chunk ({})", crate::view::keys(crate::app::Command::RunChunk)) };
             if response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint).clicked() {
                 go = Some(Go::Run(line));
             }

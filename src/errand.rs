@@ -1189,7 +1189,8 @@ mod tests {
         errands.keep("t");
         assert!(left(&folder).is_empty(), "this window looks after it");
         drop(errands);
-        let found = left(&folder);
+        // Programs that other tests start hold on to the lock for a moment.
+        let found = (0..100).map(|_| left(&folder)).find(|f| !f.is_empty() || { std::thread::sleep(Duration::from_millis(10)); false }).unwrap_or_default();
         assert_eq!(found.len(), 1);
         assert_eq!(serde_json::from_slice::<Kept>(&found[0].0).unwrap().task.as_deref(), Some("1"));
         assert!(!String::from_utf8_lossy(&found[0].0).contains("hunter2"));

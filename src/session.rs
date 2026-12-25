@@ -303,9 +303,10 @@ impl Session {
 
     /// Start it on a server. The scripts go there first, over the same connection.
     fn start_there(&self, remote: &Arc<Remote>, wake: impl Fn() + Send + Clone + 'static) -> Result<Link, String> {
-        // `head` takes exactly as much as it is told, and leaves the rest of the input for the program.
+        // `head` takes exactly as much as it is told, and leaves the rest of the input for the program. The one on a
+        // Mac reads ahead, so `dd` does it there, letter by letter.
         let mut steps = String::from(
-            r#"umask 077; d="${XDG_CACHE_HOME:-$HOME/.cache}/chevron/run"; mkdir -p "$d" || exit 1; take() { head -c "$1" > "$d/$2.$$" && mv -f "$d/$2.$$" "$d/$2"; }; "#,
+            r#"umask 077; d="${XDG_CACHE_HOME:-$HOME/.cache}/chevron/run"; mkdir -p "$d" || exit 1; part() { if [ "$(uname)" = Darwin ]; then dd bs=1 count="$1" 2>/dev/null; else head -c "$1"; fi; }; take() { part "$1" > "$d/$2.$$" && mv -f "$d/$2.$$" "$d/$2"; }; "#,
         );
         let mut first = Vec::new();
         for (name, contents) in self.language.scripts() {

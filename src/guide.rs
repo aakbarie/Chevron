@@ -504,10 +504,13 @@ fn begin(root: &str) -> Result<(), String> {
     keep_list(root).map(drop).or(Ok(()))
 }
 
+/// The keys with which this system puts a part of the screen on the clipboard.
+pub const TAKE_PICTURE: &str = if cfg!(target_os = "macos") { "Ctrl+Shift+Cmd+4" } else { "Windows+Shift+S" };
+
 /// The picture on the clipboard. Tests have one of their own.
 #[cfg(not(test))]
 fn copied() -> Result<ColorImage, String> {
-    let nothing = || "There is no picture to paste. Take one with Windows+Shift+S first, or copy a picture.".to_owned();
+    let nothing = || format!("There is no picture to paste. Take one with {TAKE_PICTURE} first, or copy a picture.");
     let image = arboard::Clipboard::new().and_then(|mut c| c.get_image()).map_err(|_| nothing())?;
     Ok(on_white(image.width, image.height, &image.bytes))
 }

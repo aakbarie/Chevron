@@ -363,6 +363,9 @@ pub fn fake(name: &str) -> Option<Remote> {
             Box::new(move |command| {
                 let mut c = Command::new(sh);
                 hidden(&mut c);
+                // What runs there may end everything in its group, which must not be us.
+                #[cfg(not(windows))]
+                std::os::unix::process::CommandExt::process_group(&mut c, 0);
                 c.args(["-c", command]);
                 c
             }),

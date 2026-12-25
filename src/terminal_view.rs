@@ -102,11 +102,11 @@ fn keys(ui: &mut Ui, terminal: &mut Terminal, actions: &mut Vec<Action>) {
                     ui.ctx().copy_text(text);
                     terminal.screen.lock().selection = None;
                 }
-                // Ctrl+C stops what runs, unless something is selected.
-                None if !shift => terminal.typed([3]),
+                // Ctrl+C stops what runs, unless something is selected. On a Mac this was Cmd+C, and Ctrl+C is a key.
+                None if !shift && !cfg!(target_os = "macos") => terminal.typed([3]),
                 None => {}
             },
-            Event::Cut => terminal.typed([24]),
+            Event::Cut if !cfg!(target_os = "macos") => terminal.typed([24]),
             Event::Paste(text) => actions.push(Box::new(move |app, _| app.paste_into_terminal(text, false))),
             Event::Text(text) if !done => terminal.typed(text),
             Event::Ime(ImeEvent::Commit(text)) => terminal.typed(text),

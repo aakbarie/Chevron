@@ -161,7 +161,7 @@ impl Settings {
         settings.font_size = settings.font_size.clamp(8.0, 40.0);
         settings.file = file;
         if settings.team.is_none() && !settings.no_team {
-            settings.team = defaults().and_then(|t| team_in(&t, cfg!(windows)));
+            settings.team = defaults().and_then(|t| team_in(&t, std::env::consts::OS));
         }
         settings
     }
@@ -302,10 +302,10 @@ fn rules_in(text: &str) -> Rules {
 }
 
 /// The team's folder in `defaults.json`, which lies beside the program. The same folder has another path on
-/// each system: `{"team": {"windows": "…", "linux": "…"}}`.
-fn team_in(text: &str, windows: bool) -> Option<String> {
+/// each system: `{"team": {"windows": "…", "macos": "…", "linux": "…"}}`.
+fn team_in(text: &str, system: &str) -> Option<String> {
     let all: serde_json::Value = serde_json::from_str(text).ok()?;
-    all["team"][if windows { "windows" } else { "linux" }].as_str().filter(|p| !p.is_empty()).map(str::to_owned)
+    all["team"][system].as_str().filter(|p| !p.is_empty()).map(str::to_owned)
 }
 
 /// Where Chevron keeps what belongs to this user.
@@ -330,11 +330,12 @@ mod tests {
 
     #[test]
     fn the_team_folder_can_come_with_the_program() {
-        let text = r#"{"team":{"windows":"\\\\server\\share\\Team","linux":"/srv/Team"}}"#;
-        assert_eq!(team_in(text, true).as_deref(), Some(r"\\server\share\Team"));
-        assert_eq!(team_in(text, false).as_deref(), Some("/srv/Team"));
+        let text = r#"{"team":{"windows":"\\\\server\\share\\Team","macos":"/Volumes/Team","linux":"/srv/Team"}}"#;
+        assert_eq!(team_in(text, "windows").as_deref(), Some(r"\\server\share\Team"));
+        assert_eq!(team_in(text, "macos").as_deref(), Some("/Volumes/Team"));
+        assert_eq!(team_in(text, "linux").as_deref(), Some("/srv/Team"));
         for wrong in ["", "{}", r#"{"team":"x"}"#, r#"{"team":{"windows":""}}"#] {
-            assert_eq!(team_in(wrong, true), None);
+            assert_eq!(team_in(wrong, "windows"), None);
         }
     }
 

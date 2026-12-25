@@ -4,12 +4,14 @@ Chevron is an editor for R and Python. You write and run code in it, and coding 
 
 ## What you need
 
-- Windows 10 or 11, or Linux
+- Windows 10 or 11, a Mac, or Linux
 - R or Python, if you want to run code
 - Git, if you want to work with GitHub
 - Claude Code or GitHub Copilot with an account of your own, if you want to work with an agent
 
 [Run it](../README.md#run-it) in the README says how to install Chevron.
+
+On a Mac, press Cmd where this guide says Ctrl. If a key such as F5 does something else there, hold Fn as well.
 
 ## First steps
 
@@ -123,7 +125,7 @@ Memory Alpha is best for a question, such as how you handled something before. F
 1. On the left, select **Guide**.
 2. If the project has no guide yet, select **Start the Guide**.
 3. Select the request to your agent above the page, and send it. The agent proposes a text, and you review it like any other change.
-4. Where a picture is missing, press Windows+Shift+S and select the part of the screen that matters. Then select **Paste Picture**.
+4. Where a picture is missing, press Windows+Shift+S, or Ctrl+Shift+Cmd+4 on a Mac, and select the part of the screen that matters. Then select **Paste Picture**.
 
    ![A user guide with numbered steps and a picture](images/guide.png)
 

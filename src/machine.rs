@@ -352,7 +352,16 @@ fn open_alone(path: &str) -> io::Result<fs::File> {
             }
         }
     }
-    options.open(path)
+    let file = options.open(path)?;
+    // Elsewhere files are open to everybody, so every Chevron asks for a lock first. Drives without locks do without.
+    #[cfg(not(windows))]
+    for _ in 0..200 {
+        match file.try_lock() {
+            Err(fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
+            _ => break,
+        }
+    }
+    Ok(file)
 }
 
 fn stamp(meta: &fs::Metadata) -> Stamp {

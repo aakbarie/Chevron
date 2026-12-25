@@ -15,6 +15,7 @@ use crate::app::{App, Event};
 use crate::debug::Breakpoint;
 use crate::document::Document;
 use crate::editing;
+use crate::explorer::natural;
 use crate::machine::{Machine, Stamp};
 use crate::memory::same_path;
 
@@ -86,8 +87,11 @@ impl Keeper {
             if lock.try_lock().is_err() {
                 continue;
             }
-            for page in fs::read_dir(entry.path()).into_iter().flatten().flatten().filter(|p| p.path().extension().is_some_and(|e| e == "json")) {
-                if let Some(one) = fs::read(page.path()).ok().and_then(|b| serde_json::from_slice::<Unsaved>(&b).ok()) {
+            let mut pages: Vec<PathBuf> = fs::read_dir(entry.path()).into_iter().flatten().flatten().map(|p| p.path()).filter(|p| p.extension().is_some_and(|e| e == "json")).collect();
+            // By their numbers, which is how they were opened. Not every system lists them like that.
+            pages.sort_by(|a, b| natural(&a.to_string_lossy(), &b.to_string_lossy()));
+            for page in pages {
+                if let Some(one) = fs::read(page).ok().and_then(|b| serde_json::from_slice::<Unsaved>(&b).ok()) {
                     left.push(one);
                 }
             }
@@ -371,6 +375,12 @@ mod tests {
     use super::*;
     use crate::machine::tests::TempDir;
 
+    /// Programs that other tests start hold on to a lock for a moment after it was let go.
+    fn after(folder: &Path) -> (Keeper, Vec<Unsaved>) {
+        std::thread::sleep(Duration::from_millis(100));
+        Keeper::new(folder)
+    }
+
     #[test]
     fn what_a_window_leaves_behind_is_found_once() {
         let dir = TempDir::new();
@@ -384,13 +394,13 @@ mod tests {
         assert!(left.is_empty() && own.exists());
         // It disappears without a word.
         drop(first);
-        let (third, left) = Keeper::new(&dir.0);
+        let (third, left) = after(&dir.0);
         assert_eq!(left, [page]);
         assert!(!own.exists(), "it has moved");
         drop(second);
         // The third one crashes too, before it could do anything.
         drop(third);
-        let (mut fourth, left) = Keeper::new(&dir.0);
+        let (mut fourth, left) = after(&dir.0);
         assert_eq!(left.len(), 1);
         fourth.finish();
         assert_eq!(Keeper::new(&dir.0).1.len(), 0, "all is well");

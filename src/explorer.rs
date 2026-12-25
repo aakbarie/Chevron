@@ -338,8 +338,8 @@ pub fn work(work: Work) -> (Option<Done>, Option<String>) {
                 return (None, Some(r#"A name cannot contain < > : " / \ | ? * or end with a dot"#.into()));
             }
             let target = Path::new(&path).with_file_name(name);
-            // On Windows, "plan" and "Plan" are the same file.
-            if fs::symlink_metadata(&target).is_ok() && !same_path(&text(&target), &path) {
+            // On Windows and on a Mac, "plan" and "Plan" are the same file.
+            if fs::symlink_metadata(&target).is_ok() && !same_path(&text(&target), &path) && !places::only_case_differs(&target, Path::new(&path)) {
                 return (None, Some(format!("There is something called {name} already")));
             }
             match places::rename(Path::new(&path), &target) {
@@ -364,7 +364,7 @@ pub fn work(work: Work) -> (Option<Done>, Option<String>) {
         Work::Undo(Done::Moved(all)) => {
             let mut back = Vec::new();
             for (from, to) in all.into_iter().rev() {
-                if fs::symlink_metadata(&from).is_ok() && !same_path(&from, &to) {
+                if fs::symlink_metadata(&from).is_ok() && !same_path(&from, &to) && !places::only_case_differs(Path::new(&from), Path::new(&to)) {
                     return (Some(Done::Moved(back)), Some(format!("{} cannot go back, as there is a new one", name_of(&from))));
                 }
                 match places::rename(Path::new(&to), Path::new(&from)) {
@@ -729,7 +729,7 @@ impl App {
                     [] => None,
                     _ if undo => Some("Back where it was".to_owned()),
                     [(from, to)] if parent(from) == parent(to) => Some(format!("Renamed to {}", name_of(to))),
-                    all => Some(format!("Moved {}. Ctrl+Z takes it back.", count(all.len()))),
+                    all => Some(format!("Moved {}. {} takes it back.", count(all.len()), crate::view::keys_here("Ctrl+Z"))),
                 };
             }
             Some(Done::Copied(all)) => {
@@ -955,9 +955,11 @@ mod tests {
             let (done, error) = work(Work::Rename { path: a.clone(), name: name.into() });
             assert!(done.is_none() && error.unwrap().starts_with(problem), "{name}");
         }
-        // Only the case is different, which is still the same file on Windows.
+        // Only the case is different, which is still the same file on Windows and on a Mac.
         let (done, error) = work(Work::Rename { path: a.clone(), name: "A.txt".into() });
         assert!(done.is_some() && error.is_none());
+        assert_eq!(work(Work::Undo(done.unwrap())).1, None);
+        work(Work::Rename { path: a.clone(), name: "A.txt".into() });
         let names: Vec<_> = read_folder(&at(&dir, "")).unwrap().into_iter().map(|i| i.name).collect();
         assert!(names.contains(&"A.txt".into()) && !names.contains(&"a.txt".into()), "{names:?}");
         // Something new is in the way of going back.

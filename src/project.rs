@@ -220,6 +220,11 @@ pub fn projects_in_home(home: &str) -> Vec<String> {
     found.into_iter().map(|p| p.to_string_lossy().into_owned()).collect()
 }
 
+/// Whether a program is part of an app on a Mac. Installing a new version replaces everything in there.
+pub fn is_in_app(program: &Path) -> bool {
+    program.parent().is_some_and(|p| p.ends_with("Contents/MacOS"))
+}
+
 /// Chevron's own folder, where projects and notes are kept unless the user picks another place.
 pub fn app_folder() -> PathBuf {
     let program = std::env::current_exe().unwrap_or_default();
@@ -230,7 +235,7 @@ pub fn app_folder() -> PathBuf {
     }
     // Places where programs are installed are not for documents.
     let installed = ["ProgramFiles", "ProgramFiles(x86)"].iter().filter_map(std::env::var_os).any(|p| folder.starts_with(p));
-    if installed || folder.ends_with("bin") || folder.starts_with("/usr") || folder.starts_with("/opt") {
+    if installed || is_in_app(&folder.join("chevron")) || folder.ends_with("bin") || folder.starts_with("/usr") || folder.starts_with("/opt") {
         let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from).unwrap_or_default();
         return home.join("Chevron");
     }
@@ -375,6 +380,12 @@ mod tests {
         assert!(!guide::keep_list(&root.to_string_lossy()).unwrap());
         assert_eq!(projects_in_home(&home).len(), 2);
         assert!(projects_in_home(&dir.0.join("nowhere").to_string_lossy()).is_empty());
+    }
+
+    #[test]
+    fn an_app_on_a_mac_is_no_place_for_projects() {
+        assert!(is_in_app(Path::new("/Applications/Chevron.app/Contents/MacOS/chevron")));
+        assert!(!is_in_app(Path::new("/Users/sam/tools/chevron")) && !is_in_app(Path::new("chevron")));
     }
 
     #[test]

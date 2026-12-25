@@ -48,7 +48,8 @@ local({
     pending <<- NULL
     back <- grDevices::dev.cur()
     file <- tempfile("chevron-plot-", fileext = ".png")
-    type <- if (capabilities("cairo")) "cairo" else getOption("bitmapType", "windows")
+    # R for the Mac has cairo as well, but that only works for people who installed XQuartz.
+    type <- if (capabilities("aqua")) "quartz" else if (capabilities("cairo")) "cairo" else getOption("bitmapType", "windows")
     grDevices::png(file, width = 1400, height = 1000, res = 200, type = type)
     tryCatch(grDevices::replayPlot(plot), finally = {
       grDevices::dev.off()

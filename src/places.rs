@@ -42,6 +42,12 @@ pub fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
     system::rename(from, to)
 }
 
+/// Whether two names stand for one file, as "plan" and "Plan" do on most drives of a Mac.
+pub fn only_case_differs(a: &Path, b: &Path) -> bool {
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    a.parent() == b.parent() && name(a) == name(b) && system::is_one_file(a, b)
+}
+
 /// Move files and folders to the bin. Nothing is ever deleted for good.
 pub fn to_bin(paths: &[String]) -> Result<(), String> {
     if paths.is_empty() {
@@ -158,6 +164,11 @@ mod system {
         }
     }
 
+    /// Windows compares names without their case itself.
+    pub fn is_one_file(_: &Path, _: &Path) -> bool {
+        false
+    }
+
     pub fn has_bin(path: &str) -> bool {
         let mut start = path.chars();
         match (start.next(), start.next()) {
@@ -224,32 +235,74 @@ mod system {
     use std::io::ErrorKind;
     use std::path::{Path, PathBuf};
 
-    use super::{Place, home};
+    use super::Place;
 
     pub fn is_network(_: char) -> bool {
         false
     }
 
     pub fn drives() -> Vec<Place> {
-        vec![Place::new("Computer", Path::new("/"))]
+        let mut out = vec![Place::new("Computer", Path::new("/"))];
+        if cfg!(target_os = "macos") {
+            // The drive that the Mac started from is a link here, and is in the list already.
+            let others = fs::read_dir("/Volumes").into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir()));
+            let mut others: Vec<_> = others.map(|e| Place::new(&e.file_name().to_string_lossy(), &e.path())).filter(|p| !p.name.starts_with('.')).collect();
+            others.sort_by(|a, b| a.name.cmp(&b.name));
+            out.extend(others);
+        }
+        out
     }
 
     pub fn folder(_: &str) -> Option<PathBuf> {
         None
     }
 
+    pub fn is_one_file(a: &Path, b: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let id = |path: &Path| fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()));
+        id(a).is_some() && id(a) == id(b)
+    }
+
     pub fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
-        if fs::symlink_metadata(to).is_ok() {
+        if fs::symlink_metadata(to).is_ok() && !super::only_case_differs(from, to) {
             return Err(ErrorKind::AlreadyExists.into());
         }
         fs::rename(from, to)
     }
 
+    /// Every drive of a Mac has a bin of its own, except those on the network.
+    #[cfg(target_os = "macos")]
+    pub fn has_bin(path: &str) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        let Some(there) = Path::new(path).ancestors().find(|p| fs::symlink_metadata(p).is_ok()) else { return false };
+        let Ok(there) = std::ffi::CString::new(there.as_os_str().as_bytes()) else { return false };
+        // SAFETY: the path ends with a zero, and the answer is only read if the call says that it filled it in.
+        unsafe {
+            let mut drive: libc::statfs = std::mem::zeroed();
+            libc::statfs(there.as_ptr(), &mut drive) == 0 && drive.f_flags & libc::MNT_LOCAL as u32 != 0
+        }
+    }
+
+    /// The Finder shows them in the Trash, and knows where each one belongs.
+    #[cfg(target_os = "macos")]
+    pub fn to_bin(paths: &[String]) -> Result<(), String> {
+        use objc2_foundation::{NSFileManager, NSString, NSURL};
+        objc2::rc::autoreleasepool(|_| {
+            let files = NSFileManager::defaultManager();
+            paths.iter().try_for_each(|path| {
+                let place = NSURL::fileURLWithPath(&NSString::from_str(path));
+                files.trashItemAtURL_resultingItemURL_error(&place, None).map_err(|e| e.localizedDescription().to_string())
+            })
+        })
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn bin() -> PathBuf {
-        std::env::var_os("XDG_DATA_HOME").map_or_else(|| home().join(".local/share"), PathBuf::from).join("Trash")
+        std::env::var_os("XDG_DATA_HOME").map_or_else(|| super::home().join(".local/share"), PathBuf::from).join("Trash")
     }
 
     /// Only what is on the same drive as the bin can be moved there at once.
+    #[cfg(not(target_os = "macos"))]
     pub fn has_bin(path: &str) -> bool {
         use std::os::unix::fs::MetadataExt;
         let drive = |path: &Path| path.ancestors().find_map(|p| fs::symlink_metadata(p).ok()).map(|m| m.dev());
@@ -257,6 +310,7 @@ mod system {
     }
 
     /// As described by freedesktop.org, so that other programs can restore things.
+    #[cfg(not(target_os = "macos"))]
     pub fn to_bin(paths: &[String]) -> Result<(), String> {
         let plain = |e: std::io::Error| e.to_string();
         let (files, info) = (bin().join("files"), bin().join("info"));

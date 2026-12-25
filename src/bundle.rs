@@ -749,7 +749,7 @@ fn without_comment(line: &str) -> &str {
 pub fn r_home(program: &str) -> Option<PathBuf> {
     let mut parents = Path::new(program).ancestors().skip(1);
     parents.find(|p| p.join("library").join("base").is_dir()).map(Path::to_owned).or_else(|| {
-        let usual = ["/usr/lib/R", "/usr/lib64/R", "/usr/local/lib/R", "/opt/R/current/lib/R"].map(PathBuf::from);
+        let usual = ["/usr/lib/R", "/usr/lib64/R", "/usr/local/lib/R", "/opt/R/current/lib/R", "/Library/Frameworks/R.framework/Resources", "/opt/homebrew/lib/R"].map(PathBuf::from);
         usual.into_iter().find(|p| !cfg!(windows) && p.join("library").join("base").is_dir())
     })
 }
@@ -780,6 +780,9 @@ pub fn r_libraries(home: &Path, version: &str, folder: &Path, root: &Path) -> Ve
     } else {
         let own = var("HOME").map(|h| h.join("R"));
         out.extend(own.into_iter().flat_map(|h| fs::read_dir(h).into_iter().flatten().flatten()).map(|e| e.path().join(minor)));
+        // On a Mac, by the kind of processor since R 4.1.
+        let own = var("HOME").filter(|_| cfg!(target_os = "macos")).map(|h| h.join("Library/R"));
+        out.extend(own.into_iter().flat_map(|r| [r.join("arm64"), r.join("x86_64"), r]).map(|r| r.join(minor).join("library")));
         out.extend(["/usr/local/lib/R/site-library", "/usr/lib/R/site-library", "/usr/share/R/library"].map(PathBuf::from));
     }
     out.push(home.join("site-library"));
@@ -960,11 +963,21 @@ pub fn python_home(program: &str) -> Option<(String, PathBuf)> {
     if cfg!(windows) {
         return Some((from_header(folder.join("include").join("patchlevel.h"))?, folder.join("Lib").join("site-packages")));
     }
-    let mut versions: Vec<_> = fs::read_dir(folder.parent()?.join("include")).ok()?.flatten().filter_map(|e| from_header(e.path().join("patchlevel.h"))).collect();
-    versions.sort_by(|a, b| natural(a, b));
-    let version = versions.pop()?;
-    let minor = version.rsplit_once('.').map_or(version.as_str(), |v| v.0).to_owned();
-    Some((version, folder.parent()?.join("lib").join(format!("python{minor}")).join("site-packages")))
+    let mut places = vec![folder.parent()?.to_owned()];
+    // It may be a link to where its files are, as from Homebrew.
+    places.extend(fs::canonicalize(program).ok().and_then(|p| Some(p.parent()?.parent()?.to_owned())));
+    if cfg!(target_os = "macos") && folder == Path::new("/usr/bin") {
+        // This one only starts the Python in Apple's tools for developers.
+        let tools = ["/var/db/xcode_select_link", "/Library/Developer/CommandLineTools"].map(Path::new);
+        places.extend(tools.map(|t| t.join("Library/Frameworks/Python3.framework/Versions/Current")));
+    }
+    places.into_iter().find_map(|place| {
+        let mut versions: Vec<_> = fs::read_dir(place.join("include")).ok()?.flatten().filter_map(|e| from_header(e.path().join("patchlevel.h"))).collect();
+        versions.sort_by(|a, b| natural(a, b));
+        let version = versions.pop()?;
+        let minor = version.rsplit_once('.').map_or(version.as_str(), |v| v.0).to_owned();
+        Some((version, place.join("lib").join(format!("python{minor}")).join("site-packages")))
+    })
 }
 
 /// Installed packages by what one imports: their names and versions.

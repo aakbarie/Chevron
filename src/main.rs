@@ -18,6 +18,8 @@ mod deploy;
 mod deploy_view;
 mod desk;
 mod lsp;
+#[cfg(target_os = "macos")]
+mod mac;
 mod guide;
 mod guide_view;
 mod machine;
@@ -98,6 +100,19 @@ use settings::Settings;
 struct Window(App);
 
 impl eframe::App for Window {
+    /// Runs before each `ui`, and alone while no one can see the window.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().visible()) == Some(false) {
+            view::behind(&mut self.0, ctx);
+            self.0.tend(ctx);
+            // Pictures can be taken while someone works in another window.
+            #[cfg(feature = "shot")]
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+            #[cfg(feature = "shot")]
+            ctx.request_repaint();
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         view::draw(&mut self.0, ui);
         self.0.tend(ui.ctx());
@@ -212,11 +227,15 @@ fn main() -> eframe::Result {
         mcp::Server::new(project, settings::flow(), Settings::load).with_history(settings::history()).for_task(std::env::var(worker::TASK).ok()).serve(std::io::stdin().lock(), std::io::stdout());
         return Ok(());
     }
+    #[cfg(target_os = "macos")]
+    mac::find_programs();
+    // An app on a Mac brings its icon in all sizes, and an empty one here leaves that alone.
+    let packed = cfg!(target_os = "macos") && std::env::current_exe().is_ok_and(|p| project::is_in_app(&p));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Chevron")
             .with_app_id("chevron")
-            .with_icon(icon())
+            .with_icon(if packed { egui::IconData::default() } else { icon() })
             .with_inner_size([1360.0, 860.0])
             .with_min_inner_size([720.0, 460.0]),
         centered: true,
@@ -231,6 +250,8 @@ fn main() -> eframe::Result {
             #[cfg(not(feature = "shot"))]
             let settings = Settings::load();
             theme::install(&cc.egui_ctx, settings.appearance);
+            #[cfg(target_os = "macos")]
+            mac::ask_before_quitting();
             let mut app = App::new(settings);
             app.flow = settings::flow();
             if let Some(why) = app.flow.broken() {

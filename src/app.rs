@@ -124,6 +124,8 @@ pub struct App {
     pub working: usize,
     /// Close the window once that is done.
     pub leaving: bool,
+    /// The window was minimized or covered since it was last drawn.
+    pub unseen: bool,
     pub team: Team,
     pub deploy: Option<Deploy>,
     /// Open the page for scripts, as soon as the project was looked at.
@@ -375,6 +377,11 @@ macro_rules! commands {
 
 const CTRL: Modifiers = Modifiers::COMMAND;
 const CTRL_SHIFT: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+/// Commands use Cmd on a Mac. The system keeps Cmd+Tab, Cmd+Space, Cmd+` and Cmd+H for itself, so these stay with Ctrl.
+const REAL_CTRL: Modifiers = if cfg!(target_os = "macos") { Modifiers::CTRL } else { CTRL };
+const REPLACE: Option<KeyboardShortcut> = if cfg!(target_os = "macos") { key(CTRL.plus(Modifiers::ALT), Key::F) } else { key(CTRL, Key::H) };
+/// Option with an arrow goes to the next word on a Mac.
+const GO_BACK: Option<KeyboardShortcut> = if cfg!(target_os = "macos") { key(REAL_CTRL, Key::Minus) } else { key(Modifiers::ALT, Key::ArrowLeft) };
 
 const fn key(modifiers: Modifiers, key: Key) -> Option<KeyboardShortcut> {
     Some(KeyboardShortcut::new(modifiers, key))
@@ -400,22 +407,22 @@ commands! {
     SaveAs "Save As…" key(CTRL_SHIFT, Key::S);
     Save "Save" key(CTRL, Key::S);
     CloseTab "Close Tab" key(CTRL, Key::W);
-    PreviousTab "Show Previous Tab" key(CTRL_SHIFT, Key::Tab);
-    NextTab "Show Next Tab" key(CTRL, Key::Tab);
+    PreviousTab "Show Previous Tab" key(REAL_CTRL.plus(Modifiers::SHIFT), Key::Tab);
+    NextTab "Show Next Tab" key(REAL_CTRL, Key::Tab);
     FindPrevious "Find Previous" key(Modifiers::SHIFT, Key::F3);
     FindNext "Find Next" key(Modifiers::NONE, Key::F3);
     SearchProject "Search in Project…" key(CTRL_SHIFT, Key::F);
     SearchEverywhere "Search in All Projects…" None;
     ReplaceProject "Replace in Project…" key(CTRL_SHIFT, Key::H);
-    Replace "Replace in File…" key(CTRL, Key::H);
+    Replace "Replace in File…" REPLACE;
     Find "Find in File…" key(CTRL, Key::F);
     OtherPage "Go to the Other Page" key(CTRL_SHIFT, Key::Backslash);
     Beside "Show One or Two Pages" key(CTRL, Key::Backslash);
-    OfferNames "Offer Names" key(CTRL, Key::Space);
+    OfferNames "Offer Names" key(REAL_CTRL, Key::Space);
     Explain "Explain Name at Cursor" key(Modifiers::NONE, Key::F1);
     ShowUses "Find All Uses of Name" key(Modifiers::SHIFT, Key::F12);
     Definition "Go to Definition" key(Modifiers::NONE, Key::F12);
-    GoBack "Go Back to Where I Was" key(Modifiers::ALT, Key::ArrowLeft);
+    GoBack "Go Back to Where I Was" GO_BACK;
     RenameName "Rename Name Everywhere…" key(Modifiers::NONE, Key::F2);
     TidyUp "Tidy Up File" key(CTRL_SHIFT, Key::T);
     ShowProblems "Show or Hide Problems" key(CTRL_SHIFT, Key::M);
@@ -436,8 +443,8 @@ commands! {
     StepOver "Step Over" key(Modifiers::NONE, Key::F10);
     StepOut "Step Out" key(Modifiers::SHIFT, Key::F11);
     StepInto "Step Into" key(Modifiers::NONE, Key::F11);
-    ShowTerminal "Go to Terminal" key(CTRL_SHIFT, Key::Backtick);
-    ToggleResults "Show or Hide Results" key(CTRL, Key::Backtick);
+    ShowTerminal "Go to Terminal" key(REAL_CTRL.plus(Modifiers::SHIFT), Key::Backtick);
+    ToggleResults "Show or Hide Results" key(REAL_CTRL, Key::Backtick);
     NewTerminal "New Terminal" None;
     CloseTerminal "Close Terminal" None;
     ToggleVariables "Show or Hide Variables" None;
@@ -531,6 +538,7 @@ impl App {
             undo: Vec::new(),
             working: 0,
             leaving: false,
+            unseen: false,
             team: Team::default(),
             deploy: None,
             automating_next: false,
@@ -1584,10 +1592,10 @@ impl App {
         let page = self.active_doc().map(|d| editor::id(d));
         let focused = ctx.memory(|m| m.focused());
         let elsewhere = self.palette.is_some() || focused.is_some_and(|id| Some(id) != page);
-        // Programs in a terminal use most keys themselves.
+        // Programs in a terminal use most keys themselves, but never Cmd on a Mac.
         let terminal = focused.is_some() && focused == self.results.terminal.map(crate::terminal_view::id);
         for command in Command::ALL {
-            let ours = |s: KeyboardShortcut| s.modifiers.command && s.modifiers.shift || s.logical_key == Key::Backtick;
+            let ours = |s: KeyboardShortcut| s.modifiers.shift && (s.modifiers.command || s.modifiers.ctrl) || s.logical_key == Key::Backtick || cfg!(target_os = "macos") && s.modifiers.command;
             if terminal && !command.shortcut().is_some_and(ours) {
                 continue;
             }

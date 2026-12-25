@@ -21,9 +21,32 @@ cargo run --release -- path/to/folder
 
 **Windows:** the project is set up for Rust's GNU toolchain, which needs no administrator rights. It needs `dlltool.exe` on the PATH: run `rustup component add llvm-tools`, then copy `llvm-ar.exe` from the toolchain to `%USERPROFILE%\.cargo\bin\dlltool.exe`.
 
+**Mac:** `scripts/mac.sh` runs the tests and builds `target/mac/Chevron.app`. `scripts/mac.sh install` also copies it to the `Applications` folder in your home folder. It needs Rust and Apple's command line tools (`xcode-select --install`).
+
+- The app is for the kind of Mac that built it, Apple silicon or Intel, with macOS 11 or later.
+- It is not signed by an Apple developer account, so another Mac warns about it or doesn't open it. Build it there instead.
+- An app that doesn't start from a terminal doesn't know where your programs are. So Chevron asks your shell for its `PATH` when it starts, and waits up to four seconds for the answer.
+- Chevron can't be chosen under **Open With** in the Finder yet.
+
+**How far this is tested on a Mac:** all tests pass on macOS 27 with Apple silicon. The app has run an R script with a plot there. It has not been tried on an Intel Mac or an older macOS. The coding agents, the installation of code help and servers over SSH have not been tried on a Mac either.
+
 **Linux:** `scripts/linux.sh install` tests, builds and installs it for the current user. The script lists the packages it needs.
 
 ## Shortcuts
+
+On a Mac, press Cmd for Ctrl and Option for Alt. macOS needs some of these keys itself, so a few are different there:
+
+| Keys on a Mac | Action |
+|---|---|
+| Option+Cmd+F | Replace in the file |
+| Ctrl+Space | Offer names |
+| Ctrl+Minus | Go back to where you were |
+| Ctrl+Tab, Ctrl+Shift+Tab | Go to the next or the previous tab |
+| Ctrl+`, Ctrl+Shift+` | Show or hide results, go to the terminal |
+
+On most Mac keyboards, F1 to F12 need the Fn key as well. If you type in several languages, macOS may use Ctrl+Space to change between them. You can turn that off in the settings of your keyboard.
+
+The keys on Windows and Linux:
 
 | Keys | Action |
 |---|---|
@@ -68,7 +91,7 @@ cargo run --release -- path/to/folder
 - **Searching again is faster.** Chevron remembers which groups of three letters occur in each file, and doesn't open a file that cannot have what you are looking for. It always reads a file again if its size or date has changed. This stays in memory and ends with the program, because on disk it could tell others which words a file has. Agents that search a project get the same help.
 - **Two pages** can be beside each other: two files, or two places in the same one.
 - **A project opens the way you left it.** To turn that off, use "Reopen Files with Their Project: On or Off" in the list of commands.
-- **Work that you haven't saved survives a crash.** Chevron keeps a copy of it in its own folder (`%APPDATA%\Chevron\Unsaved` on Windows, `~/.config/chevron/Unsaved` on Linux) until you save the file or close it without saving. The next start brings it back.
+- **Work that you haven't saved survives a crash.** Chevron keeps a copy of it in its own folder (`%APPDATA%\Chevron\Unsaved` on Windows, `~/.config/chevron/Unsaved` on a Mac and on Linux) until you save the file or close it without saving. The next start brings it back.
 - **Screen readers** get the names of all buttons, lists and fields.
 
 ## Code help
@@ -100,7 +123,7 @@ Chevron runs R and Python code with the versions installed on your computer. It 
 
 Stopping Python keeps your variables. Stopping R ends its session, so its variables are lost. Code cannot ask for input yet: `input()` in Python reports an error.
 
-**How far this is tested:** the window is tested with a recorded R session and a pretend one. Two tests start the real programs, and passed with R 4.6.2 and Python 3.14.11 on Windows. They only run when asked for: `cargo test -- --ignored with_the_installed`. `tables_of_the_installed` does the same for tables, and passed with data frames of R, pandas and polars.
+**How far this is tested:** the window is tested with a recorded R session and a pretend one. Two tests start the real programs, and passed with R 4.6.2 and Python 3.14.11 on Windows, and with R 4.6.1 and Python 3.12.9 on a Mac. They only run when asked for: `cargo test -- --ignored with_the_installed`. `tables_of_the_installed` does the same for tables, and passed with data frames of R, pandas and polars on Windows. On a Mac, only the one for R has been run.
 
 ## Variables and tables
 
@@ -135,7 +158,7 @@ Click beside a line number, or press F9, to set a breakpoint. **F5** runs the fi
 
 Debugging makes code slower: in R by about a millionth of a second for every statement, in Python only in functions with breakpoints.
 
-**How far this is tested:** `cargo test -- --ignored debugging_with_the_installed` goes through the same steps with the real programs, and passed with R 4.6.2 and Python 3.14.11 on Windows.
+**How far this is tested:** `cargo test -- --ignored debugging_with_the_installed` goes through the same steps with the real programs, and passed with R 4.6.2 and Python 3.14.11 on Windows, and with R 4.6.1 and Python 3.12.9 on a Mac.
 
 ## Reports and notebooks
 
@@ -150,16 +173,17 @@ Quarto (`.qmd`), R Markdown (`.Rmd`) and Jupyter (`.ipynb`) files open as pages,
 
 ## Terminal
 
-Ctrl+Shift+` opens a terminal in the project's folder. **New Terminal** offers the shells on your computer: PowerShell, the Command Prompt and Git Bash on Windows, or your own shell on Linux.
+Ctrl+Shift+` opens a terminal in the project's folder. **New Terminal** offers the shells on your computer: PowerShell, the Command Prompt and Git Bash on Windows, or your own shell on a Mac and on Linux.
 
 - Programs that use the whole screen work, such as `vim`, `less` or a coding agent. They get every key except those with Ctrl+Shift and Ctrl+`, which stay with Chevron.
 - Ctrl+C copies what is selected. If nothing is, it stops the program. Ctrl+V pastes. If you paste several lines into a shell that would run them at once, Chevron shows them first.
 - Hold Ctrl and click a file name to open it, at its line if there is one.
+- On a Mac, Cmd+C copies and Cmd+V pastes, and Ctrl+C always stops the program. Every shortcut with Cmd stays with Chevron. Option types letters such as @ and [, as it does elsewhere.
 - If a program is still running, Chevron asks before it closes the terminal.
 
 A terminal does not get your keys from [Integrations](#integrations), because an agent that you start there could read them. Programs in it can't read or change the clipboard by themselves.
 
-**How far this is tested:** the window is tested with pretend terminals. One test starts the real Windows PowerShell: `cargo test with_the_installed_shell -- --ignored`.
+**How far this is tested:** the window is tested with pretend terminals. One test starts the real shell, and passed with Windows PowerShell and with zsh on a Mac: `cargo test with_the_installed_shell -- --ignored`.
 
 ## Servers
 
@@ -255,7 +279,7 @@ Projects on a server aren't checked. R tests have to be in `tests/testthat`.
 
 An agent gets the last decisions about a task when it takes it, so that it doesn't propose again what you rejected.
 
-The history stays on this computer, in `%LOCALAPPDATA%\Chevron\History`, or `~/.local/share/chevron/History` on Linux. There is one file for every month, and Chevron never deletes any. Passwords, keys and labelled personal numbers are taken out before a change is written down. What was decided before December 2026 isn't in it.
+The history stays on this computer, in `%LOCALAPPDATA%\Chevron\History`, or `~/.local/share/chevron/History` on a Mac and on Linux. There is one file for every month, and Chevron never deletes any. Passwords, keys and labelled personal numbers are taken out before a change is written down. What was decided before December 2026 isn't in it.
 
 **The own tools of an agent that you start elsewhere don't go through Chevron.** Claude Code, Codex and Copilot can then also read files and run commands by themselves, including data files. You can start Claude Code without those tools, so that it has nothing but Chevron's:
 
@@ -301,7 +325,7 @@ Each project has a board with milestones, epics and tasks. It is made for work t
 | TeamDynamix | Project plans, card walls | A token from your company account, which lasts one day. For longer, a service account, or the BEID and key from your administrator. |
 | Wrike | Projects, folders, spaces | A permanent access token |
 
-Windows keeps these keys in the Credential Manager. On Linux, Chevron forgets them when you close it.
+Windows keeps these keys in the Credential Manager. On a Mac and on Linux, Chevron forgets them when you close it.
 
 **What it becomes.** Work becomes tasks. What holds tasks together becomes an epic, or a milestone if it holds epics. Finished work comes along if it is not older than 90 days, or all of it if you like.
 
@@ -342,7 +366,7 @@ key = os.environ["REDCAP_API_KEY"]      # Python
 
 A change reaches R and Python with the next run, and they keep running.
 
-**Where the keys are.** Windows keeps them in the Credential Manager, under your account. Chevron's own settings hold only the names. On Linux, Chevron forgets the keys when you close it.
+**Where the keys are.** Windows keeps them in the Credential Manager, under your account. Chevron's own settings hold only the names. On a Mac and on Linux, Chevron forgets the keys when you close it. It doesn't use the Keychain of a Mac yet.
 
 **OAuth.** Register `http://localhost:17010/callback` with the provider, as a redirect for a desktop app. Chevron uses PKCE. It gets a new token before your code runs if the old one has run out or is about to. During a run the token stays the same. **Sign in as the app, and not as a person** is for scripts that run without a person, if the provider allows it.
 
@@ -357,7 +381,7 @@ A change reaches R and Python with the next run, and they keep running.
 - An agent with a terminal of its own works under your account. It could ask Windows for the keys. Start it with [nothing but Chevron's tools](#agents).
 - Your scripts do get the keys. Read a script from an agent before you run it.
 - A key with fewer than six characters can't be told apart from ordinary text, so Chevron doesn't look for it.
-- On Linux, agents talk to a program of their own that doesn't know your keys. It only takes out lines that look like a password or a key.
+- On a Mac and on Linux, agents talk to a program of their own that doesn't know your keys. It only takes out lines that look like a password or a key.
 
 **How far this is tested:** OAuth has only been tried with a pretend provider on the same computer, not with Microsoft, Google, GitHub or any other. The tests keep keys in memory. One test uses the real Credential Manager with a made-up key, and it has not been run yet: `cargo test a_key_is_really_kept -- --ignored`.
 
@@ -392,7 +416,7 @@ It can't recognise people's names in a text. [dataflow/README.md](dataflow/READM
 
 A Python project also gets a `requirements.txt`.
 
-Projects go into `Projects` in Chevron's own folder. That is the folder the program is in, or this folder while you build it from source. If Chevron is installed where programs usually go, such as `Program Files` or `/usr`, it uses `Chevron` in your home folder instead. **Change…** in the New Project window picks another folder.
+Projects go into `Projects` in Chevron's own folder. That is the folder the program is in, or this folder while you build it from source. If Chevron is installed where programs usually go, such as `Program Files` or `/usr`, or if it is an app on a Mac, it uses `Chevron` in your home folder instead. **Change…** in the New Project window picks another folder.
 
 The project's name at the top of the files opens a list of all projects.
 
@@ -410,7 +434,7 @@ Every project has both. The README is for people who work on it, and the user gu
 
 **Pictures.** The guide shows a place for each picture that is missing, with a description of what it should show.
 
-1. Press Windows+Shift+S and select the part of the screen that matters.
+1. Press Windows+Shift+S, or Ctrl+Shift+Cmd+4 on a Mac, and select the part of the screen that matters.
 2. In the guide, press **Paste Picture**. You can also choose a PNG file, or take the last plot from R or Python.
 3. Check that the picture shows made-up data only, and press **Add to Guide**.
 
@@ -455,7 +479,7 @@ The explorer shows every folder on this computer and on shared drives. It also t
 - Type to filter the folder. Type or paste a path to go there.
 - Drag files onto a folder, or use Cut, Copy and Paste. F2 renames, and Ctrl+Z takes back the last change.
 - Nothing is replaced without asking. A copy gets a new name instead.
-- Delete puts files into the Recycle Bin. On a drive without one, such as a shared drive, the files stay where they are: Chevron never deletes anything for good.
+- Delete puts files into the Recycle Bin, or into the Trash on a Mac and on Linux. On a Mac, the keys are Cmd+Delete, as in the Finder. On a drive without one, such as a shared drive, the files stay where they are: Chevron never deletes anything for good.
 - **Open as Project** in the bottom row opens the folder you are looking at.
 
 ## Shared projects
@@ -469,10 +493,10 @@ A team can work in the same project. There is no server: the projects are ordina
 
 Changes appear after about eight seconds, not letter by letter. Everyone who can open the folder can read the projects in it.
 
-**A folder for everyone.** To give every copy of Chevron the same team folder, put a file named `defaults.json` next to the program:
+**A folder for everyone.** To give every copy of Chevron the same team folder, put a file named `defaults.json` next to the program. On a Mac, the program is inside `Chevron.app`, so the file belongs in the folder `Chevron` in your home folder instead.
 
 ```json
-{ "team": { "windows": "S:/Team/Chevron Projects", "linux": "/srv/team/Chevron Projects" } }
+{ "team": { "windows": "S:/Team/Chevron Projects", "macos": "/Volumes/Team/Chevron Projects", "linux": "/srv/team/Chevron Projects" } }
 ```
 
 Chevron makes the last folder in that path when the first project is shared, and nothing above it. Anyone can choose another folder, or none.
@@ -490,7 +514,7 @@ The **Deploy** button appears at the top as soon as a project has something that
 
 Notebooks can't be deployed yet.
 
-1. The first time, enter the address of your server and an API key. You make the key on the server, under your name. Windows keeps it in the Credential Manager. On Linux, Chevron forgets it when you close it.
+1. The first time, enter the address of your server and an API key. You make the key on the server, under your name. Windows keeps it in the Credential Manager. On a Mac and on Linux, Chevron forgets it when you close it.
 2. Chevron lists every file with a tick if it goes. Code goes. Files that may hold data stay until you tick them, and files with passwords or keys never go. A list below the files says what could go wrong, such as code that reads a file which stays behind.
 3. Nothing leaves this computer before you press **Deploy**. A new app can only be opened by you, until you decide otherwise on the server. The next time, the button says **Update** and replaces the same app.
 
@@ -503,9 +527,11 @@ Notebooks can't be deployed yet.
 chevron deploy "C:/Projects/Flu Watch" [--file app.R] [--content <id of the app on the server>]
 ```
 
+On a Mac, the program is `Chevron.app/Contents/MacOS/Chevron`.
+
 **Packages.** For R, the server gets the list of packages your code uses, with the versions installed here. They have to be installed on this computer, from CRAN, Bioconductor or GitHub. For Python, `requirements.txt` counts. Without one, Chevron makes a list from your imports for the upload. It asks you about packages it does not know, because anyone can publish a package under the name of your own file.
 
-Chevron finds all of this in the folders of R and Python, and starts neither. It talks to the server over Windows' own web connection, which uses your organisation's proxy and certificates. On Linux it uses `curl`.
+Chevron finds all of this in the folders of R and Python, and starts neither. It talks to the server over Windows' own web connection, which uses your organisation's proxy and certificates. On a Mac and on Linux it uses `curl`.
 
 **How far this is tested:** against a pretend server on the same computer, not yet against a real Posit Connect.
 
@@ -560,9 +586,9 @@ The conversation lists all of it under "Shared from Memory Alpha", and each pass
 | Regression | `cargo test --workspace` | Clicks and types in the real interface, then checks the screen and the files on disk. Also tests the data library. |
 | UAT | see below | Photographs every screen of the real app into `uat/`, for a person to review |
 
-On Windows, set `CHEVRON_SHOTS` to the full path of an existing folder, then run `cargo run --features shot`. On Linux, run `scripts/linux.sh uat`.
+On Windows, set `CHEVRON_SHOTS` to the full path of an existing folder, then run `cargo run --features shot`. On a Mac, run `scripts/mac.sh uat`, and on Linux `scripts/linux.sh uat`.
 
-`scripts/test-agents.sh` checks the connection with the agents on this computer. It doesn't change your settings for them.
+`scripts/test-agents.sh` checks the connection with the agents on this computer. It doesn't change your settings for them. On a Mac it stops at VS Code, which keeps its list of servers in a place that the script can't replace.
 
 The Git tests need Git. They use settings and folders of their own, and no network.
 

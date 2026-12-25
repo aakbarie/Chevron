@@ -382,6 +382,8 @@ pub fn key_code(key: Key, held: Modifiers, mode: TermMode) -> Option<Vec<u8>> {
             Key::F12 => tilde(24),
             // Some keyboards need Ctrl+Alt to type a letter. Then it comes as text.
             _ if held.ctrl && held.alt => return None,
+            // Many keyboards of a Mac need Option for letters such as @ and [.
+            _ if held.alt && cfg!(target_os = "macos") => return None,
             _ if held.ctrl => {
                 let code = match key {
                     Key::Space => 0,
@@ -444,7 +446,9 @@ pub fn shells() -> Vec<Start> {
             known.push(file_name(p).to_owned());
             new
         });
-        paths.into_iter().map(|p| start(&file_name(&p).to_owned(), p, &[])).collect()
+        // Programs that people install on a Mac are only known to a shell that somebody logs in to.
+        let args: &[&str] = if cfg!(target_os = "macos") { &["-l"] } else { &[] };
+        paths.into_iter().map(|p| start(&file_name(&p).to_owned(), p, args)).collect()
     };
     all.into_iter().filter(|s| Path::new(&s.program).is_file()).collect()
 }
@@ -492,7 +496,14 @@ fn has_children(process: u32) -> bool {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn has_children(process: u32) -> bool {
+    let mut some = [0; 16];
+    // SAFETY: the list is as long as the call is told. It returns how many it found.
+    unsafe { libc::proc_listchildpids(process as libc::pid_t, some.as_mut_ptr().cast(), size_of_val::<[libc::pid_t]>(&some) as i32) > 0 }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn has_children(process: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{process}/task/{process}/children")).is_ok_and(|all| !all.trim().is_empty())
 }
@@ -675,7 +686,8 @@ mod tests {
         assert_eq!((code(Key::Tab, NONE, plain), code(Key::Tab, Modifiers::SHIFT, plain)), ("\t".into(), "\x1b[Z".into()));
         assert_eq!((code(Key::Backspace, NONE, plain), code(Key::Enter, NONE, plain)), ("\x7f".into(), "\r".into()));
         assert_eq!((code(Key::C, Modifiers::CTRL, plain), code(Key::Z, Modifiers::CTRL, plain), code(Key::Space, Modifiers::CTRL, plain)), ("\x03".into(), "\x1a".into(), "\0".into()));
-        assert_eq!((code(Key::F, Modifiers::ALT, plain), code(Key::F, Modifiers::ALT | Modifiers::SHIFT, plain)), ("\x1bf".into(), "\x1bF".into()));
+        let with_alt = if cfg!(target_os = "macos") { ["nothing"; 2] } else { ["\x1bf", "\x1bF"] };
+        assert_eq!([code(Key::F, Modifiers::ALT, plain), code(Key::F, Modifiers::ALT | Modifiers::SHIFT, plain)], with_alt);
         // These come as text.
         assert_eq!(code(Key::A, NONE, plain), "nothing");
         assert_eq!(code(Key::Q, Modifiers::CTRL | Modifiers::ALT, plain), "nothing");
@@ -753,6 +765,21 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
+    fn a_program_that_a_shell_started_is_noticed() {
+        use std::process::{Command, Stdio};
+        let mut shell = Command::new("/bin/sh").args(["-c", "read x; sleep 60 & read x; kill $!; wait"]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        let mut input = shell.stdin.take().unwrap();
+        let until = |wanted: bool| (0..500).any(|_| has_children(shell.id()) == wanted || { std::thread::sleep(std::time::Duration::from_millis(10)); false });
+        assert!(until(false), "it waits for us");
+        std::io::Write::write_all(&mut input, b"go\n").unwrap();
+        assert!(until(true));
+        std::io::Write::write_all(&mut input, b"stop\n").unwrap();
+        assert!(until(false));
+        shell.wait().unwrap();
+    }
+
+    #[test]
     #[ignore = "starts the shell of this computer"]
     fn with_the_installed_shell() {
         use std::time::{Duration, Instant};
@@ -767,7 +794,8 @@ mod tests {
                 terminal.poll(|_| Default::default());
             }
         };
-        until(&mut terminal, "chevron");
+        // Most shells show the folder in front of what one types.
+        until(&mut terminal, &Path::new(env!("CARGO_MANIFEST_DIR")).file_name().unwrap().to_string_lossy());
         assert!(!terminal.is_working());
         // The answer differs from what was typed.
         terminal.typed("echo \"é $(1 + 41) 日本\"\r");

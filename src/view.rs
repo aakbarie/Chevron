@@ -47,8 +47,43 @@ const NOTICE_SECONDS: f64 = 4.0;
 
 pub type Action = Box<dyn FnOnce(&mut App, &Context)>;
 
+/// If the window is about to close and something would be lost, keep it open and say what. True if it stays.
+fn stay(app: &mut App, ctx: &Context) -> bool {
+    if app.may_quit || !ctx.input(|i| i.viewport().close_requested()) {
+        return false;
+    }
+    if app.working > 0 {
+        app.leaving = true;
+        app.tell(ctx, "Files are still being copied. The window closes as soon as that is done.");
+    } else if !app.may_end && app.terminals.iter().any(|t| t.is_working()) {
+        app.dialog = Some(Dialog::EndTerminals);
+    } else if app.has_unsaved() {
+        app.dialog = Some(Dialog::Quit);
+    } else {
+        return false;
+    }
+    ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+    true
+}
+
+/// In place of `draw` while the window is minimized or another one covers it. Agents and running code go
+/// on working then, and the window can still be told to close.
+pub fn behind(app: &mut App, ctx: &Context) {
+    app.unseen = true;
+    app.poll(ctx);
+    if stay(app, ctx) {
+        // A question that no one sees would look as if nothing had happened.
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+    }
+}
+
 pub fn draw(app: &mut App, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
+    // A message that came while no one could see it starts to count now.
+    if std::mem::take(&mut app.unseen) && let Some(notice) = &mut app.notice {
+        notice.since = ctx.input(|i| i.time);
+    }
     app.poll(&ctx);
     if theme::changed(&ctx, "looked for projects", true) {
         app.look_for_projects(&ctx);
@@ -61,17 +96,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     if app.dialog.is_none() && app.picker.is_none() && !asking {
         app.shortcuts(&ctx);
     }
-    if ctx.input(|i| i.viewport().close_requested()) && !app.may_quit && app.working > 0 {
-        ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-        app.leaving = true;
-        app.tell(&ctx, "Files are still being copied. The window closes as soon as that is done.");
-    } else if ctx.input(|i| i.viewport().close_requested()) && !app.may_quit && !app.may_end && app.terminals.iter().any(|t| t.is_working()) {
-        ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-        app.dialog = Some(Dialog::EndTerminals);
-    } else if ctx.input(|i| i.viewport().close_requested()) && !app.may_quit && app.has_unsaved() {
-        ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-        app.dialog = Some(Dialog::Quit);
-    }
+    stay(app, &ctx);
     if ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) {
         app.check_files(&ctx);
     }
@@ -155,7 +180,12 @@ fn working_light(app: &App, ctx: &Context, window: Rect) {
 }
 
 pub fn keys(command: Command) -> String {
-    command.shortcut().map(|s| s.format(&ModifierNames::NAMES, false)).unwrap_or_default()
+    command.shortcut().map(|s| s.format(&ModifierNames::NAMES, cfg!(target_os = "macos"))).unwrap_or_default()
+}
+
+/// Keys that belong to no command, by the names they have on this keyboard.
+pub fn keys_here(keys: &str) -> String {
+    if cfg!(target_os = "macos") { keys.replace("Ctrl+", "Cmd+") } else { keys.to_owned() }
 }
 
 /// A command in a menu, with its shortcut if it has one.

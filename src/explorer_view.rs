@@ -596,6 +596,10 @@ fn keyboard(e: &mut Explorer, ui: &Ui, which: Which, page: isize, actions: &mut 
         on(Modifiers::NONE, Key::Enter, Box::new(move |app, ctx| app.open_chosen(ctx, which)));
         if page_of_files {
             on(Modifiers::NONE, Key::Delete, Box::new(move |app, ctx| put_in_bin(app, ctx)));
+            if cfg!(target_os = "macos") {
+                // The key that a Mac calls Delete is Backspace. The Finder uses it like this.
+                on(Modifiers::COMMAND, Key::Backspace, Box::new(move |app, ctx| put_in_bin(app, ctx)));
+            }
             on(Modifiers::COMMAND, Key::Z, Box::new(move |app, ctx| app.undo_work(ctx, which)));
             on(Modifiers::COMMAND, Key::D, Box::new(duplicate));
             on(Modifiers::NONE, Key::F2, Box::new(rename));
@@ -678,7 +682,7 @@ fn new_folder(app: &mut App, ctx: &Context, which: Which) {
 /// Entries of a menu, with their keys at the right.
 fn entry(ui: &mut Ui, actions: &mut Vec<Action>, label: &str, keys: &str, action: impl FnOnce(&mut App, &Context) + 'static) {
     let button = egui::Button::new(label);
-    if ui.add(if keys.is_empty() { button } else { button.shortcut_text(keys) }).clicked() {
+    if ui.add(if keys.is_empty() { button } else { button.shortcut_text(crate::view::keys_here(keys)) }).clicked() {
         actions.push(Box::new(action));
     }
 }
@@ -726,7 +730,7 @@ fn item_menu(app: &App, ui: &mut Ui, folder: bool, path: &str, actions: &mut Vec
         entry(ui, actions, "Copy Path", "", move |_, ctx| ctx.copy_text(path));
     }
     ui.separator();
-    entry(ui, actions, &format!("Move to {BIN}"), "Del", put_in_bin);
+    entry(ui, actions, &format!("Move to {BIN}"), if cfg!(target_os = "macos") { "Cmd+Delete" } else { "Del" }, put_in_bin);
 }
 
 // ---- Around the list

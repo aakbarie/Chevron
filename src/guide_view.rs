@@ -306,7 +306,7 @@ fn picture(app: &App, ui: &mut Ui, look: &Look, page: &str, link: &str, about: &
 fn ways(app: &App, ui: &mut Ui, look: &Look, place: Rect, file: &str, about: &str, actions: &mut Vec<Action>) {
     let place = &mut row(ui, place, Layout::left_to_right(Align::Center));
     let given = || (file.to_owned(), about.to_owned());
-    if quiet(place, look, "Paste Picture").on_hover_text("Take it with Windows+Shift+S first").clicked() {
+    if quiet(place, look, "Paste Picture").on_hover_text(format!("Take it with {} first", crate::guide::TAKE_PICTURE)).clicked() {
         let (file, about) = given();
         actions.push(Box::new(move |app, ctx| app.paste_picture(ctx, file, about)));
     }

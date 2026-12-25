@@ -117,6 +117,19 @@ impl Ui {
         }
     }
 
+    /// What happens in place of a frame while another window covers this one.
+    fn covered(&mut self, close: bool) {
+        let mut input = RawInput::default();
+        let window = input.viewports.entry(ViewportId::ROOT).or_default();
+        (window.minimized, window.occluded) = (Some(false), Some(true));
+        if close {
+            window.events.push(ViewportEvent::Close);
+        }
+        let app = &mut self.app;
+        let output = self.ctx.run_logic(&input, |ctx| view::behind(app, ctx));
+        self.commands = output.viewport_commands.into_values().flatten().collect();
+    }
+
     /// Let background work and focus changes finish.
     fn settle(&mut self) {
         let start = Instant::now();
@@ -150,6 +163,12 @@ impl Ui {
 
     fn ctrl(&mut self, key: Key) {
         self.press(Modifiers::COMMAND | Modifiers::CTRL, key);
+    }
+
+    /// Press the keys that a command has on this system.
+    fn keys_of(&mut self, command: Command) {
+        let keys = command.shortcut().unwrap();
+        self.press(keys.modifiers, keys.logical_key);
     }
 
     fn typing(&mut self, text: &str) {
@@ -565,7 +584,7 @@ fn replacing_goes_one_by_one_or_all_at_once_and_can_be_undone() {
     let mut ui = Ui::new();
     ui.open("notes.txt");
     let before = ui.text();
-    ui.ctrl(Key::H);
+    ui.keys_of(Command::Replace);
     ui.typing("alpha");
     ui.app.find.as_mut().unwrap().with = Some("gamma".into());
     ui.click("Replace");
@@ -585,7 +604,7 @@ fn replacing_goes_one_by_one_or_all_at_once_and_can_be_undone() {
     ui.click("Close Find");
     ui.ctrl(Key::Z);
     assert_eq!(ui.text(), "gamma\nbeta\nAlpha beta\n");
-    ui.ctrl(Key::H);
+    ui.keys_of(Command::Replace);
     let find = ui.app.find.as_mut().unwrap();
     (find.query.text, find.query.pattern) = ("(".into(), true);
     ui.settle();
@@ -902,6 +921,35 @@ fn quitting_with_unsaved_files_asks_first() {
 }
 
 #[test]
+fn a_covered_window_works_on_and_asks_before_closing() {
+    let mut ui = Ui::new();
+    ui.open("notes.txt");
+    ui.covered(true);
+    assert!(!ui.commands.contains(&ViewportCommand::CancelClose), "nothing to save, so just quit");
+    ui.typing("X");
+    let (ctx, id) = (ui.ctx.clone(), ui.app.active_doc().unwrap().id);
+    ui.app.save(&ctx, id, false);
+    let start = Instant::now();
+    while ui.app.busy > 0 {
+        assert!(start.elapsed() < Duration::from_secs(60), "saving did not finish");
+        ui.covered(false);
+    }
+    assert!(!ui.app.has_unsaved(), "the page knows that it was saved");
+    // Much later the window is on show again, and what was said meanwhile can still be read.
+    ui.app.tell(&ctx, "Done while you were away");
+    ui.time += 60.0;
+    ui.frame(vec![]);
+    assert!(ui.sees("Done while you were away"));
+
+    ui.typing("Y");
+    ui.covered(true);
+    assert!(ui.commands.contains(&ViewportCommand::CancelClose));
+    assert!(ui.commands.contains(&ViewportCommand::Focus), "the question comes to the front");
+    ui.settle();
+    assert!(ui.sees("Not saved yet: notes.txt"));
+}
+
+#[test]
 fn quitting_without_saving_leaves_files_alone() {
     let mut ui = Ui::new();
     ui.open("notes.txt");
@@ -1201,7 +1249,7 @@ fn markdown_wraps_and_is_edited_like_any_other_file() {
 fn menus_and_the_search_field_work_with_the_mouse() {
     let mut ui = Ui::new();
     ui.click("More");
-    ui.click("New File Ctrl+N");
+    ui.click(&format!("New File {}", crate::view::keys(Command::NewFile)));
     assert_eq!(ui.app.docs.len(), 1);
     ui.click("Search Files and Commands");
     ui.typing("lib");
@@ -5250,7 +5298,7 @@ fn a_name_leads_to_its_definition_and_back() {
     ui.go(used);
     ui.press(Modifiers::NONE, Key::F12);
     assert_eq!(ui.cursor(), 4..4);
-    ui.press(Modifiers::ALT, Key::ArrowLeft);
+    ui.keys_of(Command::GoBack);
     assert_eq!(ui.cursor(), used..used);
 
     // The same with the mouse.
@@ -5523,7 +5571,7 @@ fn files_with_values_open_as_tables() {
     ui.wait_for(|ui| !ui.app.docs.is_empty());
     assert!(ui.app.page_shown());
     assert_eq!(ui.text(), "id,score\n1,2\n");
-    ui.press(Modifiers::COMMAND, Key::Tab);
+    ui.keys_of(Command::NextTab);
     assert!(ui.app.table.is_some(), "tables are among the tabs");
     ui.press(Modifiers::COMMAND, Key::W);
     assert!(ui.app.tables.is_empty() && ui.app.page_shown());
@@ -5596,17 +5644,33 @@ fn a_terminal_gets_the_keys_and_shows_what_is_printed() {
     ui.typing("ls");
     ui.press(Modifiers::NONE, Key::Enter);
     // Chevron leaves these to the shell.
+    let held = if cfg!(target_os = "macos") { Modifiers::CTRL } else { Modifiers::COMMAND | Modifiers::CTRL };
     for key in [Key::K, Key::R, Key::W, Key::L] {
-        ui.ctrl(key);
+        ui.press(held, key);
     }
     ui.press(Modifiers::NONE, Key::Tab);
     ui.press(Modifiers::NONE, Key::Escape);
     ui.press(Modifiers::NONE, Key::ArrowUp);
     assert_eq!(ui.app.terminals[0].given(), "ls\r\x0b\x12\x17\x0c\t\x1b\x1b[A");
     assert!(ui.app.page_shown() && ui.app.dialog.is_none());
-    // Ctrl+C stops, unless something is selected.
+    // Ctrl+C stops, unless something is selected. On a Mac it always does, and copying is Cmd+C.
     ui.frame(vec![Event::Copy]);
+    if cfg!(target_os = "macos") {
+        assert_eq!(ui.app.terminals[0].given(), "");
+        ui.press(Modifiers::CTRL, Key::C);
+    }
     assert_eq!(ui.app.terminals[0].given(), "\x03");
+    // No program in a terminal ever gets Cmd, so all of its shortcuts still work. Option types letters.
+    if cfg!(target_os = "macos") {
+        let option = Event::Key { key: Key::L, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::ALT };
+        ui.frame(vec![option, Event::Text("@".into())]);
+        assert_eq!(ui.app.terminals[0].given(), "@");
+        ui.press(Modifiers::COMMAND | Modifiers::MAC_CMD, Key::P);
+        assert!(ui.app.palette.is_some());
+        assert_eq!(ui.app.terminals[0].given(), "");
+        ui.press(Modifiers::NONE, Key::Escape);
+        ui.press(CTRL_SHIFT, Key::Backtick);
+    }
     ui.app.terminals[0].print("first line\r\nsecond line\r\n");
     ui.app.terminals[0].select_all();
     ui.frame(vec![Event::Copy]);
@@ -5990,6 +6054,8 @@ fn code_runs_on_the_server_that_its_file_is_on() {
     let Some(mut ui) = Ui::on_a_server() else { return };
     // It takes the place of R: says that it is ready, and repeats what it gets.
     ui.make("trial/bin/R", "#!/bin/sh\ncase $4 in --file=*) [ -s \"${4#--file=}\" ] || exit 1;; *) exit 1;; esac\nprintf '\\036ready 9.9\\n'\nwhile IFS='\t' read -r id kind name columns code; do [ $kind = part ] || continue; printf '\\036out <%s> in %s\\n\\036done %s\\n' \"$code\" \"${PWD##*/}\" \"$id\"; done\n");
+    #[cfg(unix)]
+    fs::set_permissions(ui.dir.0.join("trial/bin/R"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     ui.click("plot.R");
     ui.app.job(&ui.ctx.clone(), || crate::app::Event::Found(Starting { language: Language::R, programs: vec!["/opt/R/9.9/bin/R".into()], chosen: 0, host: Some("lab".into()), typed: String::new(), code: vec![crate::session::Code { text: "x".into(), file: "plot.R".into(), line: 0, scope: crate::session::Scope::Part }] }));
     ui.settle();
