@@ -415,6 +415,8 @@ pub enum Icon {
     Guide,
     /// Four projects.
     Projects,
+    /// Somebody says something.
+    Requests,
     /// A line that leaves another one.
     Git,
     /// The thing that opens doors.
@@ -509,6 +511,11 @@ pub fn draw_icon(p: &Painter, c: Pos2, icon: Icon, colour: Color32) {
             for at in [vec2(-3.7, -3.7), vec2(3.7, -3.7), vec2(-3.7, 3.7), vec2(3.7, 3.7)] {
                 p.rect_stroke(Rect::from_center_size(c + at, Vec2::splat(5.0)), 1.4, Stroke::new(1.3, colour), StrokeKind::Middle);
             }
+        }
+        Icon::Requests => {
+            let points = [vec2(-7.0, -5.5), vec2(7.0, -5.5), vec2(7.0, 3.0), vec2(-0.5, 3.0), vec2(-4.0, 6.4), vec2(-4.0, 3.0), vec2(-7.0, 3.0)].map(|v| c + v);
+            p.add(egui::Shape::closed_line(points.to_vec(), Stroke::new(1.3, colour)));
+            line(vec2(-3.6, -1.3), vec2(3.6, -1.3));
         }
         Icon::More => {
             for x in [-5.0, 0.0, 5.0] {

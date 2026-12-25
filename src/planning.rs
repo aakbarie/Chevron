@@ -192,9 +192,14 @@ impl App {
     }
 
     pub fn save_board(&mut self, ctx: &Context, work: impl FnOnce() -> Result<Option<String>, String> + Send + 'static) {
+        self.save_board_with(ctx, move || Event::BoardSaved(work()));
+    }
+
+    /// The same, for news that says more. Whoever hears it calls `finish_saving_board`.
+    pub fn save_board_with(&mut self, ctx: &Context, work: impl FnOnce() -> Event + Send + 'static) {
         self.planning.saving += 1;
         self.planning.version += 1;
-        self.job(ctx, move || Event::BoardSaved(work()));
+        self.job(ctx, work);
     }
 
     pub fn finish_saving_board(&mut self, ctx: &Context, result: Result<Option<String>, String>) {

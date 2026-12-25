@@ -77,6 +77,8 @@ pub struct Settings {
     pub team: Option<String>,
     /// The user does not want the folder that this copy of Chevron came with.
     pub no_team: bool,
+    /// The folder with the organization's questions and rules for requests. See `requests.rs`.
+    pub requests: Option<String>,
     /// What the others in the team see, if it is not the name of the account.
     pub name: Option<String>,
     /// The Posit Connect server and the user's name there. The key is never in this file.
@@ -132,6 +134,7 @@ impl Default for Settings {
             home: None,
             team: None,
             no_team: false,
+            requests: None,
             name: None,
             connect: None,
             automated: Vec::new(),
@@ -193,7 +196,7 @@ impl Settings {
     /// Something was moved or renamed. Returns whether that changes anything here.
     pub fn follow_move(&mut self, from: &str, to: &str) -> bool {
         let lists = [&mut self.recent, &mut self.projects, &mut self.closed, &mut self.automated, &mut self.tested, &mut self.copied].into_iter().flatten();
-        let single = [&mut self.home, &mut self.team, &mut self.notes].into_iter().flatten();
+        let single = [&mut self.home, &mut self.team, &mut self.notes, &mut self.requests].into_iter().flatten();
         let keys = self.integrations.iter_mut().flat_map(|i| &mut i.projects);
         let programs = self.programs.iter_mut().map(|p| &mut p.folder).chain(keys).chain(self.deployments.iter_mut().flat_map(|d| [&mut d.folder, &mut d.project]));
         let mut any = false;
@@ -280,6 +283,11 @@ pub fn history() -> Option<History> {
 /// Tasks that agents elsewhere still work on.
 pub fn errands() -> Option<PathBuf> {
     here().map(|f| f.join("Tasks Elsewhere"))
+}
+
+/// A new request and decisions that are not finished yet.
+pub fn unfinished_requests() -> Option<PathBuf> {
+    here().map(|f| f.join("Requests").join("unfinished.json"))
 }
 
 /// For what has parts of projects in it: a folder that Windows does not keep in step between computers.

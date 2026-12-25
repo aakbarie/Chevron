@@ -42,6 +42,19 @@ pub enum State {
     Done,
 }
 
+/// Such as `REQ-001 and REQ-002 of RQ-20261225-101500-3fa9`, for people.
+pub fn met(meets: &[String]) -> String {
+    let mut requests: Vec<(&str, Vec<&str>)> = Vec::new();
+    for one in meets {
+        let (request, part) = one.split_once('/').map_or((one.as_str(), None), |(r, p)| (r, Some(p)));
+        match requests.iter_mut().find(|r| r.0 == request) {
+            Some(known) => known.1.extend(part),
+            None => requests.push((request, part.into_iter().collect())),
+        }
+    }
+    requests.iter().map(|(request, parts)| if parts.is_empty() { (*request).to_owned() } else { format!("{} of {request}", parts.join(", ")) }).collect::<Vec<_>>().join(", ")
+}
+
 impl Kind {
     pub const ALL: [Self; 3] = [Self::Milestone, Self::Epic, Self::Task];
 
@@ -87,6 +100,9 @@ pub struct Item {
     /// What has to be true at the end, and whether it is.
     pub points: Vec<(bool, String)>,
     pub log: Vec<String>,
+    /// The approved requirements that it is for, such as `RQ-20261225-101500-3fa9/REQ-003`. An epic has only the
+    /// first half, which is the request. See `handover.rs`.
+    pub meets: Vec<String>,
     /// Its address in the service that the plan comes from.
     pub from: Option<String>,
     /// What it looked like there at the last look, for telling changes there from changes here.
@@ -116,6 +132,7 @@ impl Item {
                 "after" => item.after = list(value),
                 "who" => item.who = Some(value.to_owned()).filter(|v| !v.is_empty()),
                 "due" => item.due = NaiveDate::parse_from_str(value, "%Y-%m-%d").ok(),
+                "meets" if value.split(", ").all(is_requirement) => item.meets = value.split(", ").map(str::to_owned).collect(),
                 "order" => item.order = value.parse().ok().filter(|n: &f64| n.is_finite()).unwrap_or_default(),
                 "from" => item.from = Some(value.to_owned()).filter(|v| !v.is_empty()),
                 "seen" => item.seen = value.to_owned(),
@@ -181,6 +198,7 @@ impl Item {
         line("who", self.who.as_deref().unwrap_or_default());
         line("due", &self.due.map(|d| d.to_string()).unwrap_or_default());
         line("order", &self.order.to_string());
+        line("meets", &self.meets.join(", "));
         line("from", self.from.as_deref().unwrap_or_default());
         line("seen", &self.seen);
         for extra in &self.extra {
@@ -221,6 +239,11 @@ pub fn is_key(key: &str) -> bool {
     let Some((letters, number)) = key.split_once('-') else { return false };
     let plain = !letters.is_empty() && letters.len() <= 6 && letters.starts_with(|c: char| c.is_ascii_uppercase());
     plain && letters.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) && (1..=6).contains(&number.len()) && number.chars().all(|c| c.is_ascii_digit())
+}
+
+/// The name of a request, or of a requirement in it. Agents read these, so they can only be names.
+pub fn is_requirement(name: &str) -> bool {
+    name.starts_with("RQ-") && name.len() <= 60 && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '/'))
 }
 
 /// Whether a file with this name inside a project belongs to its board.
@@ -271,8 +294,13 @@ fn number(key: &str) -> u32 {
 }
 
 pub fn title(root: &str, key: &str) -> Option<String> {
+    read(root, key).map(|i| i.title)
+}
+
+/// One item as it is in its file now.
+pub fn read(root: &str, key: &str) -> Option<Item> {
     let text = fs::read_to_string(file(root, key)).ok().filter(|_| is_key(key))?;
-    Item::parse(key, &text).map(|i| i.title)
+    Item::parse(key, &text)
 }
 
 pub fn file(root: &str, key: &str) -> String {
@@ -444,6 +472,12 @@ impl Board {
         for other in self.waits_for(item) {
             out += &format!("Waits for: {} {}\n", other.key, other.title);
         }
+        if !item.meets.is_empty() {
+            out += &format!("Meets: {}\n", item.meets.join(", "));
+        }
+        if item.kind == Kind::Task && !item.meets.is_empty() {
+            out += "Start the name of each test with the requirement that it shows, such as “REQ-001: …”.\n";
+        }
         if let Some(service) = item.from.as_deref().and_then(source::Service::of) {
             out += &format!("Also in: {}\n", service.name());
         }
@@ -604,6 +638,11 @@ pub struct Idea {
     /// The key of something on the board, or the id of another idea.
     pub part_of: Option<String>,
     pub after: Vec<String>,
+    /// What only an approved request can say, and never an agent.
+    #[serde(skip)]
+    pub meets: Vec<String>,
+    #[serde(skip)]
+    pub who: Option<String>,
 }
 
 /// What is wrong with a plan, in words that help to fix it.
@@ -666,7 +705,7 @@ pub fn accept(root: &str, project: &str, ideas: &[Idea], chosen: &[bool]) -> Res
             };
             let order = &mut last.iter_mut().find(|(k, _)| *k == kind).expect("every kind is there").1;
             let points = idea.done_when.iter().filter(|p| !p.trim().is_empty()).map(|p| (false, one_line(p))).collect();
-            let item = Item { kind, title: one_line(&idea.title), text: idea.text.trim().to_owned(), points, part_of: place, order: *order, ..Default::default() };
+            let item = Item { kind, title: one_line(&idea.title), text: idea.text.trim().to_owned(), points, part_of: place, order: *order, meets: idea.meets.clone(), who: idea.who.clone(), ..Default::default() };
             *order += 1.0;
             let key = add(root, &letters, &item)?;
             if !idea.id.is_empty() {

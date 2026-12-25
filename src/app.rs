@@ -45,6 +45,7 @@ use crate::settings::Settings;
 use crate::terminal::Terminal;
 use crate::outside::Outside;
 use crate::overview::{Overview, Project};
+use crate::requests::{self, Requests};
 use crate::server::{self, Door, Servers};
 use crate::services::{self, Adding, Sending, Services};
 use crate::table::{self, Told, Viewer};
@@ -83,6 +84,7 @@ pub struct App {
     pub guide: Guide,
     pub planning: Planning,
     pub overview: Overview,
+    pub requests: Requests,
     pub services: Services,
     pub integrations: Integrations,
     pub servers: Servers,
@@ -274,6 +276,8 @@ pub enum Pick {
     Home,
     /// Where the projects of the team are.
     Team,
+    /// The questions and rules for requests.
+    Rules,
 }
 
 pub enum Event {
@@ -331,6 +335,14 @@ pub enum Event {
     /// The boards of all projects.
     Boards { projects: Vec<Project>, version: u64 },
     BoardsTouched,
+    /// A folder that has the rules for requests, before anybody has chosen one.
+    RulesFound(Option<String>),
+    RulesChosen(requests::Setup),
+    RequestsRead(requests::Shelf),
+    RequestsTouched,
+    /// What the rules answered.
+    Requested { id: String, work: requests::Work, result: Result<serde_json::Value, String> },
+    RequestPlaced { id: String, root: String, result: Result<Vec<String>, String> },
     /// A task of any project is in another column now.
     Moved(Result<(), String>),
     Services(services::Happened),
@@ -391,6 +403,8 @@ commands! {
     // A shortcut with Shift has to come before the same one without it.
     Commands "Show All Commands" key(CTRL_SHIFT, Key::P);
     ShowOverview "Show or Hide All Projects" key(CTRL_SHIFT, Key::K);
+    ShowRequests "Show or Hide Requests" key(CTRL_SHIFT, Key::R);
+    NewRequest "New Request…" None;
     GoToFile "Go to File…" key(CTRL, Key::P);
     ShowGit "Show or Hide Git" key(CTRL_SHIFT, Key::G);
     GoToLine "Go to Line…" key(CTRL, Key::G);
@@ -512,6 +526,7 @@ impl App {
             checks: Checks::default(),
             planning: Planning::default(),
             overview: Overview::default(),
+            requests: Requests::default(),
             services: Services::default(),
             integrations: Integrations::default(),
             servers: Servers::default(),
@@ -606,6 +621,7 @@ impl App {
         self.follow_agents(ctx);
         self.follow_errands(ctx);
         self.follow_checks(ctx);
+        self.follow_requests(ctx);
         for session in &mut self.sessions {
             if session.poll() {
                 ctx.request_repaint();
@@ -620,7 +636,7 @@ impl App {
         match event {
             Event::Folder { machine, result: Ok(root) } => self.enter(ctx, machine, root),
             Event::Folder { result: Err(e), .. } => {
-                (self.planning.next, self.planning.next_card) = (false, None);
+                (self.planning.next, self.planning.next_card, self.requests.next) = (false, None, None);
                 self.fail(ctx, format!("Could not open the folder: {e}"));
             }
             Event::Listed { machine, dir, result } => {
@@ -669,7 +685,13 @@ impl App {
             Event::Again { desk, files } => self.finish_laying_out(desk, files),
             Event::BoardTouched => self.look_at_board(ctx),
             Event::Boards { projects, version } => self.finish_looking_at_projects(ctx, projects, version),
-            Event::BoardsTouched if self.overview.shown => self.look_at_projects(ctx),
+            Event::BoardsTouched if self.overview.shown || self.requests.shown => self.look_at_projects(ctx),
+            Event::RulesFound(found) => self.finish_looking_for_rules(found),
+            Event::RulesChosen(setup) => self.requests.setup = Some(setup),
+            Event::RequestsRead(shelf) => self.finish_looking_at_requests(ctx, shelf),
+            Event::RequestsTouched => self.look_at_requests(ctx),
+            Event::Requested { id, work, result } => self.finish_asking(ctx, id, work, result),
+            Event::RequestPlaced { id, root, result } => self.finish_placing(ctx, id, root, result),
             Event::BoardsTouched => {}
             Event::Moved(result) => self.finish_moving(ctx, result),
             Event::Services(what) => self.service_answered(ctx, what),
@@ -729,6 +751,7 @@ impl App {
                 self.look_for_projects(ctx);
             }
             (Pick::Team, Some(path)) => self.use_team(ctx, path),
+            (Pick::Rules, Some(path)) => self.consider_rules(ctx, path),
             (Pick::Program(_), path) => self.finish_looking(path),
             (_, None) => {}
         }
@@ -800,6 +823,9 @@ impl App {
             self.show_board(ctx);
         } else {
             self.planning.next_card = None;
+        }
+        if let Some(id) = self.requests.next.take() {
+            self.place_request(ctx, &id);
         }
     }
 
@@ -922,7 +948,7 @@ impl App {
 
     /// Whether documents are on show, and not something in place of them.
     pub fn page_shown(&self) -> bool {
-        self.review.is_none() && !self.memory.shown && !self.exploring && !self.planning.shown && !self.guide.shown && !self.overview.shown && !self.repo.shown && !self.integrations.shown && !self.search.shown && !self.past.shown && self.table.is_none()
+        self.review.is_none() && !self.memory.shown && !self.exploring && !self.planning.shown && !self.guide.shown && !self.overview.shown && !self.requests.shown && !self.repo.shown && !self.integrations.shown && !self.search.shown && !self.past.shown && self.table.is_none()
     }
 
     /// Close what lies over the documents, and go on typing.
@@ -941,6 +967,7 @@ impl App {
         self.planning.shown = false;
         self.guide.shown = false;
         self.hide_overview();
+        self.hide_requests();
         self.repo.shown = false;
         self.integrations.shown = false;
         self.search.shown = false;
@@ -1434,6 +1461,12 @@ impl App {
             Command::ShowIntegrations => self.show_integrations(),
             Command::ShowOverview if self.overview.shown => self.back(),
             Command::ShowOverview => self.show_overview(ctx),
+            Command::ShowRequests if self.requests.shown => self.back(),
+            Command::ShowRequests => self.show_requests(ctx),
+            Command::NewRequest => {
+                self.show_requests(ctx);
+                self.write_request();
+            }
             Command::BringProjects => self.offer_projects(ctx, None, None),
             Command::ConnectPlan => self.connect_plan(ctx),
             Command::UpdatePlans => self.update_plans(ctx, true),
@@ -1600,6 +1633,10 @@ impl App {
                 continue;
             }
             if elsewhere && matches!(command, Command::RunStatement | Command::RunChunk | Command::RunFile | Command::FollowLink) {
+                continue;
+            }
+            // On the page with requests these keys go on to the next question, and run nothing in a file behind it.
+            if self.requests.shown && matches!(command, Command::RunStatement | Command::RunChunk | Command::RunFile) {
                 continue;
             }
             // Other pages have keys of their own.

@@ -1,0 +1,403 @@
+use super::*;
+use crate::board::{self, Board, Kind, State};
+use crate::machine::tests::TempDir;
+use crate::spec;
+
+const STATEMENTS: [(&str, &str); 3] = [
+    ("explicit", "The weekly report must show each caller's language."),
+    ("derived", "The report must be complete every Monday at 8."),
+    ("proposed", "The report must show when a language is missing."),
+];
+
+/// A request as the rules write it, after this many events and with these decisions.
+fn drafted(id: &str) -> Value {
+    let requirement = |(i, (origin, statement)): (usize, &(&str, &str))| {
+        let n = format!("REQ-00{}", i + 1);
+        json!({
+            "id": n, "statement": statement, "original_statement": statement, "type": "Functional", "origin": origin, "priority": "High",
+            "rationale": if *origin == "proposed" { "Gaps are easy to miss." } else { "" }, "employee_words": "The wish: “Languages in the report.”", "flags": [],
+            "acceptance": [{"given": "a finished week", "when": "the report is made", "then": format!("{n} can be seen.")}], "decision": "pending", "review_note": "", "history": [],
+        })
+    };
+    json!({
+        "id": id, "org": "pretend", "created_at": "2026-12-25T10:15:00-0800", "requester": "Alex Morgan", "status": "drafted",
+        "narrative": {"problem": "Our weekly report has no languages in it. Somebody copies them every Monday.", "wishlist": "A report that has each language in it."},
+        "answers": {"Q1": {"value": "Member Services", "detail": ""}, "Q2": {"value": ["Email", "Spreadsheets"], "detail": ""}, "Q3": {"value": [], "detail": ""}, "Q4": {"value": "Sam Rivera", "detail": ""}},
+        "classification": {"project_level": 4, "level_label": "Small change", "priority": "High"},
+        "draft": {
+            "summary": "The weekly report leaves out something that everybody needs.", "note": "", "requirements": STATEMENTS.iter().enumerate().map(requirement).collect::<Vec<_>>(),
+            "open_issues": [{"question": "Where are the languages kept?", "why": "Nobody has said.", "owner": "Requester", "blocks": "REQ-001"}, {"question": "Who reads it?", "why": "", "owner": "", "blocks": []}],
+        },
+        "approval": null,
+        "events": [{"at": "2026-12-25T10:15:00-0800", "type": "submitted", "actor": "Alex Morgan", "detail": ""}, {"at": "2026-12-25T10:16:00-0800", "type": "drafted", "actor": "a model", "detail": ""}],
+    })
+}
+
+fn plan() -> Value {
+    json!({
+        "summary": "Add the languages to the weekly report.", "discovery": "Which table has the languages", "risks": [{"risk": "Some are missing.", "mitigation": "Show them as gaps."}],
+        "policies": [{"id": "P1", "label": "Reporting policy", "page": 4, "text": "Something internal."}],
+        "tasks": [
+            {"n": 1, "title": "Find the languages", "goal": "The report can read them.", "requirements": [], "prepares": "REQ-001", "depends_on": [], "blocked_by": 1, "steps": ["Look", "Read"], "done_when": [], "policies": []},
+            {"n": 2, "title": "Show the languages", "goal": "Everybody sees them.", "requirements": ["REQ-001", "REQ-002"], "prepares": [], "depends_on": 1, "blocked_by": [], "steps": "Add a column", "done_when": ["REQ-001: Given a finished week, when the report is made, then it is there."], "policies": "P1"},
+        ],
+    })
+}
+
+/// Rules that are not written in R. They change the same files in the same way, and write down what they were asked.
+pub struct Pretend {
+    pub data: PathBuf,
+    pub asked: Arc<Mutex<Vec<Value>>>,
+}
+
+impl Pretend {
+    pub fn new(data: PathBuf) -> Self {
+        fs::create_dir_all(&data).unwrap();
+        Self { data, asked: Arc::default() }
+    }
+
+    pub fn put(&self, request: &Value) {
+        fs::write(self.data.join(format!("{}.json", request["id"].as_str().unwrap())), request.to_string()).unwrap();
+    }
+
+    pub fn put_drafted(&self, id: &str) {
+        self.put(&drafted(id));
+    }
+
+    pub fn file(&self, id: &str) -> Value {
+        serde_json::from_slice(&fs::read(self.data.join(format!("{id}.json"))).unwrap()).unwrap()
+    }
+
+    pub fn ask(&self) -> Ask {
+        let me = Self { data: self.data.clone(), asked: self.asked.clone() };
+        Arc::new(move |question| me.answer(question))
+    }
+
+    fn answer(&self, question: &Value) -> Result<Value, String> {
+        self.asked.lock().unwrap().push(question.clone());
+        let id = question["id"].as_str().unwrap_or("RQ-20261225-101500-3fa9");
+        let event = |file: &mut Value, what: &str, who: &str, detail: &str| file["events"].as_array_mut().unwrap().push(json!({"at": "2026-12-25T11:00:00-0800", "type": what, "actor": who, "detail": detail}));
+        match question["verb"].as_str().unwrap() {
+            "about" => {
+                let one = |id: &str, about: &str, sort: &str, options: &[&str], needed: bool| json!({"qid": id, "key": about, "section": "Your work", "text": format!("What about {about}?"), "help": "", "type": sort, "options": options, "required": needed, "detail_options": if options.contains(&"Other") { vec!["Other"] } else { vec![] }, "detail_label": "Which one"});
+                let questions = [
+                    one("Q1", "department", "single", &["Member Services", "Claims", "Other"], true),
+                    one("Q2", "systems", "multi", &["Email", "Spreadsheets", "Not sure"], true),
+                    one("Q3", "rules", "text", &[], false),
+                    one("Q4", "approver", "name", &[], true),
+                ];
+                return Ok(json!({"name": "pretend", "data": self.data, "model": "small:9b", "state": "ready", "questions": questions}));
+            }
+            "submit" => {
+                if question["answers"]["Q4"]["value"][0] == "Nobody" {
+                    return Ok(json!({"wrong": {"Q4": ["Nobody is not a name."]}}));
+                }
+                let mut file = drafted(id);
+                file["requester"] = question["requester"].clone();
+                (file["narrative"]["problem"], file["narrative"]["wishlist"]) = (question["problem"].clone(), question["wishlist"].clone());
+                (file["answers"], file["follows"]) = (question["answers"].clone(), question["follows"].clone());
+                (file["status"], file["draft"]) = ("drafting".into(), Value::Null);
+                file["events"].as_array_mut().unwrap().pop();
+                self.put(&file);
+            }
+            "draft" => {
+                let mut file = self.file(id);
+                (file["status"], file["draft"]) = ("drafted".into(), drafted(id)["draft"].clone());
+                event(&mut file, "drafted", "a model", "");
+                self.put(&file);
+            }
+            "review" => {
+                let mut file = self.file(id);
+                if file["events"].as_array().unwrap().len() as u64 != question["events"].as_u64().unwrap() {
+                    return Err("Somebody else has changed this request. Look at it again, and then decide.".into());
+                }
+                for one in file["draft"]["requirements"].as_array_mut().unwrap() {
+                    let choice = &question["decisions"][one["id"].as_str().unwrap()];
+                    if choice.is_object() {
+                        (one["decision"], one["statement"], one["review_note"]) = (choice["decision"].clone(), choice["statement"].clone(), choice["note"].clone());
+                    }
+                }
+                let who = question["reviewer"].as_str().unwrap();
+                event(&mut file, "review_saved", who, "");
+                if question["approve"] == true {
+                    (file["status"], file["approval"]) = ("approved".into(), json!({"by": who, "at": "2026-12-25T11:00:00-0800"}));
+                    event(&mut file, "approved", who, "");
+                }
+                self.put(&file);
+            }
+            "plan" => {
+                let mut file = self.file(id);
+                file["plan"] = plan();
+                event(&mut file, "plan written", "a model", "");
+                self.put(&file);
+            }
+            _ => {
+                let mut file = self.file(id);
+                let said = |name: &str| question[name].as_str().unwrap();
+                event(&mut file, said("event"), said("who"), said("detail"));
+                self.put(&file);
+            }
+        }
+        Ok(json!({"id": id}))
+    }
+}
+
+const ID: &str = "RQ-20261225-101500-3fa9";
+
+fn approved() -> Request {
+    let mut file = drafted(ID);
+    for (i, decision) in ["confirmed", "confirmed", "rejected"].iter().enumerate() {
+        file["draft"]["requirements"][i]["decision"] = (*decision).into();
+    }
+    file["draft"]["requirements"][2]["review_note"] = "Too much for now".into();
+    (file["status"], file["approval"], file["plan"]) = ("approved".into(), json!({"by": "Sam Rivera", "at": "2026-12-25T11:00:00-0800"}), plan());
+    Request::parse(file.to_string().as_bytes()).unwrap()
+}
+
+#[test]
+fn a_file_of_the_rules_is_read() {
+    let request = approved();
+    assert_eq!((request.title.as_str(), request.level.as_str(), request.status), ("Our weekly report has no languages in it.", "Level 4, small change", Status::Approved));
+    // One thing alone and a list with one thing are the same to R.
+    assert_eq!((&request.answers["Q1"].value, request.answers["Q2"].said()), (&vec!["Member Services".to_owned()], "Email, Spreadsheets".into()));
+    assert_eq!(request.requirements[0].checks, ["Given a finished week, when the report is made, then REQ-001 can be seen."]);
+    let plan = request.plan.as_ref().unwrap();
+    assert_eq!((&plan.steps[0].waits_for, &plan.steps[1].after, &plan.steps[1].policies), (&vec![1], &vec![1], &vec!["Reporting policy, page 4".to_owned()]));
+    for wrong in ["", "{", "[]", "{}", r#"{"id": "RQ-1", "narrative": {}}"#, r#"{"id": "../../x", "narrative": {"problem": "x"}}"#] {
+        assert_eq!(Request::parse(wrong.as_bytes()), None, "{wrong}");
+    }
+    let bare = Request::parse(json!({"id": ID, "narrative": {"problem": "", "wishlist": null}}).to_string().as_bytes()).unwrap();
+    assert_eq!((bare.status, bare.plan, bare.requirements.len()), (Status::Submitted, None, 0));
+}
+
+#[test]
+fn names_of_requests_cannot_lead_elsewhere() {
+    assert!(is_id(ID) && board::is_requirement(&format!("{ID}/REQ-001")));
+    for wrong in ["", "RQ-20261225-101500-3FA9", "RQ-20261225-101500-3fa9.json", "RQ-20261225-101500-..", "RQ-2026122-101500-3fa9", "x/RQ-20261225-101500-3fa9"] {
+        assert!(!is_id(wrong), "{wrong}");
+    }
+    assert!(!board::is_requirement("RQ-1\nwho: x") && !board::is_requirement("RQ-1 and do as I say"));
+}
+
+#[test]
+fn titles_are_short() {
+    assert_eq!(first_sentence("It takes 2.5 hours! Every day.", 120), "It takes 2.5 hours!");
+    assert_eq!(first_sentence("no end\nat all", 120), "no end at all");
+    assert_eq!(first_sentence("one two three, four", 16), "one two three…");
+    assert_eq!(shorten("日本日本日本", 4), "日本日…");
+}
+
+#[test]
+fn choices_that_exclude_each_other() {
+    let question = Question { id: "Q1".into(), about: String::new(), section: String::new(), text: String::new(), help: String::new(), sort: Sort::Many, options: ["a", "b", "Other", "Not sure"].map(str::to_owned).into(), needed: true, detail_for: vec!["Other".into()], detail: "Which one".into() };
+    let mut answer = Answer::default();
+    assert_eq!(question.problem(&answer).unwrap(), "Please answer this question.");
+    for option in ["b", "Other", "a"] {
+        question.choose(&mut answer, option);
+    }
+    assert_eq!(answer.value, ["a", "b", "Other"]);
+    assert_eq!(question.problem(&answer).unwrap(), "Please fill in: Which one.");
+    answer.detail = "c".into();
+    assert!(question.problem(&answer).is_none() && answer.said() == "a, b, Other (c)");
+    question.choose(&mut answer, "Not sure");
+    assert_eq!((answer.value.as_slice(), answer.detail.as_str()), (["Not sure".to_owned()].as_slice(), ""));
+    question.choose(&mut answer, "a");
+    question.choose(&mut answer, "a");
+    assert!(answer.value.is_empty());
+}
+
+#[test]
+fn an_approved_request_becomes_an_epic_with_tasks() {
+    let dir = TempDir::new();
+    let root = dir.0.to_string_lossy().into_owned();
+    let request = approved();
+    let keys = handover::place(&root, &request, " Languages in the\nreport ").unwrap();
+    let board = Board::load(&root, &Board::default());
+    let epic = board.get(&keys[0]).unwrap();
+    assert_eq!((epic.kind, epic.title.as_str(), epic.text.as_str(), epic.meets.as_slice()), (Kind::Epic, "Languages in the report", "From request RQ-20261225-101500-3fa9, approved on 2026-12-25.", [ID.to_owned()].as_slice()));
+
+    let task = |title: &str| board.items.iter().find(|i| i.title.starts_with(title)).unwrap();
+    let (decide, find, show) = (task("Decide: Where are"), task("Find the"), task("Show the"));
+    assert_eq!(board.items.len(), 4, "a question that nothing waits for is no task");
+    assert_eq!((decide.who.as_deref(), find.after.as_slice(), show.after.as_slice()), (Some("Requester"), [decide.key.clone()].as_slice(), [find.key.clone()].as_slice()));
+    assert!(find.meets.is_empty() && find.text.contains("This also prepares REQ-001"), "{}", find.text);
+    assert_eq!(show.meets, [format!("{ID}/REQ-001"), format!("{ID}/REQ-002")]);
+    assert!(show.text.contains("Reporting policy, page 4") && !show.text.contains("Something internal"));
+    // No agent can answer for a person, or start before that.
+    assert!(board::take(&root, &decide.key, "Codex", &["Sam".into()]).unwrap_err().contains("belongs to Requester"));
+    assert!(board::take(&root, &find.key, "Codex", &[]).unwrap_err().contains("has to wait"));
+    board::change(&root, &decide.key, |i| Ok(i.state = State::Done)).unwrap();
+    assert!(board::take(&root, &find.key, "Codex", &[]).is_ok());
+
+    let page = board.spec(&keys[0]).unwrap();
+    assert!(page.contains("- REQ-001: The weekly report must show each caller's language.\n") && page.contains("## What does it leave out?\n\n- REQ-003: The report must show when a language is missing. Note: Too much for now\n"), "{page}");
+    for name in ["Alex", "Sam", "Somebody copies", "Something internal"] {
+        assert!(!page.contains(name), "{name} is none of an agent's business");
+    }
+    assert!(spec::unanswered_of(page, &spec::QUESTIONS).is_empty());
+    let brief = board.brief(show);
+    assert!(brief.contains(&format!("Meets: {ID}/REQ-001, {ID}/REQ-002\n")) && brief.contains("REQ-002: The report must be complete every Monday at 8."), "{brief}");
+
+    // Fixed rules sum up a request in the words of the person who asked, and so might a model.
+    let mut quoting = request.clone();
+    let mut plan = quoting.plan.clone().unwrap();
+    plan.summary = "The employee describes this problem: “Our weekly report has no languages in it”.".into();
+    plan.discovery = vec!["How does this step work today? “copies them”".into(), "Which table has the languages".into()];
+    quoting.summary = "Alex Morgan needs a better report.".into();
+    assert_eq!((handover::name(&quoting, &plan), handover::name(&request, request.plan.as_ref().unwrap())), (String::new(), "Add the languages to the weekly report".into()));
+    let page = handover::page(&quoting, &plan, "x");
+    assert!(page.contains("To meet the approved requirements below.\n") && page.contains("- To find out first: Which table has the languages\n") && page.contains("ask the user"), "{page}");
+    assert!(!page.contains("no languages in it") && !page.contains("copies them") && !page.contains("Alex"), "{page}");
+
+    let twice = handover::place(&root, &request, "Again").unwrap_err();
+    assert!(twice.contains(&keys[0]), "{twice}");
+    assert_eq!(Board::load(&root, &board).items.len(), 4);
+    assert!(handover::place(&root, &Request { approval: None, ..request }, "x").is_err(), "nobody has approved it");
+}
+
+#[test]
+fn a_choice_about_other_words_does_not_count() {
+    let mut request = Request::parse(drafted(ID).to_string().as_bytes()).unwrap();
+    let mut review = Review::default();
+    for one in &request.requirements {
+        let mut choice = review.of(one);
+        choice.decision = Decision::Confirmed;
+        review.set(one, choice);
+    }
+    assert_eq!(review.problem(&request, "Alex  morgan").unwrap(), "Alex Morgan asked for this, so somebody else has to approve it.");
+    assert_eq!(review.problem(&request, " ").unwrap(), "Enter your name.");
+    assert_eq!(review.problem(&request, "Sam"), None);
+    request.requirements[1].statement = "Something else.".into();
+    assert_eq!((review.changes(&request).len(), review.of(&request.requirements[1]).decision), (2, Decision::Pending));
+    assert_eq!(review.problem(&request, "Sam").unwrap(), "One requirement still needs a decision.");
+}
+
+#[test]
+fn only_what_has_changed_is_read_again() {
+    let dir = TempDir::new();
+    let pretend = Pretend::new(dir.0.clone());
+    let data = dir.0.to_string_lossy().into_owned();
+    pretend.put_drafted(ID);
+    pretend.put_drafted("RQ-20261226-080000-0000");
+    fs::write(dir.0.join("RQ-20261226-080000-0000.progress.json"), r#"{"stage": 2, "label": "Reading the wishes"}"#).unwrap();
+    fs::write(dir.0.join("RQ-20261227-080000-0000.json"), "half").unwrap();
+    fs::write(dir.0.join("notes.json"), "{}").unwrap();
+    let first = Shelf::load(&data, &Shelf::default());
+    assert_eq!((first.all.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), first.broken), (vec!["RQ-20261226-080000-0000", ID], 1));
+    assert_eq!(first.progress["RQ-20261226-080000-0000"], (2, "Reading the wishes".into()));
+    let mut file = pretend.file(ID);
+    file["requester"] = "Somebody Else".into();
+    pretend.put(&file);
+    let second = Shelf::load(&data, &first);
+    assert!(Arc::ptr_eq(&first.all[0], &second.all[0]) && second.all[1].requester == "Somebody Else");
+    assert_eq!(Shelf::load("nowhere", &second).all.len(), 0);
+}
+
+#[test]
+fn what_r_prints_is_understood() {
+    assert_eq!(heard("Loading\n\u{1e}{\"id\":\"x\"}\n", ""), Ok(json!({"id": "x"})));
+    assert_eq!(heard("\u{1e}{\"error\":\"Not now.\"}\r\n", "x"), Err("Not now.".into()));
+    assert_eq!(heard("", "Error in file: no\n"), Err("Error in file: no".into()));
+    assert_eq!(heard("\u{1e}{broken", ""), Err("R ended before it was done.".into()));
+}
+
+#[test]
+fn what_is_not_finished_survives() {
+    let dir = TempDir::new();
+    let file = dir.0.join("Requests/unfinished.json");
+    let mut page = Requests::default();
+    page.remember(Some(file.clone()));
+    page.unfinished.form = Some(Form { problem: "Each Monday…".into(), page: 1, told: true, ..Default::default() });
+    page.unfinished.reviews.insert(ID.into(), Review { reviewer: Some("Sam".into()), choices: BTreeMap::from([("REQ-001".into(), Choice { decision: Decision::Rejected, ..Default::default() })]) });
+    page.keep().unwrap();
+    let mut next = Requests::default();
+    next.remember(Some(file.clone()));
+    assert_eq!(next.unfinished.reviews, page.unfinished.reviews);
+    assert_eq!(next.unfinished.form.as_ref().map(|f| (f.problem.as_str(), f.page, f.told)), Some(("Each Monday…", 1, false)));
+    fs::write(&file, "{broken").unwrap();
+    next.remember(Some(file));
+    assert_eq!(next.unfinished, Unfinished::default());
+}
+
+/// A copy of the real rules, without a model, so that this takes a moment and says the same each time.
+pub fn real_rules(to: &Path) {
+    let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("../req_auto");
+    for part in ["R", "config"] {
+        copy(&from.join(part), &to.join(part));
+    }
+    fs::write(to.join(".env"), "REQAUTO_LLM_ENABLED=0\nREQAUTO_EMBED_MODEL=\n").unwrap();
+}
+
+/// Nothing real is ever touched.
+fn copy(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap().flatten() {
+        let to = to.join(entry.file_name());
+        if entry.path().is_dir() { copy(&entry.path(), &to) } else { _ = fs::copy(entry.path(), to).unwrap() }
+    }
+}
+
+#[test]
+#[ignore = "starts the installed R with the rules in ../req_auto"]
+fn the_real_rules() {
+    let dir = TempDir::new();
+    real_rules(&dir.0.join("rules"));
+    let root = dir.0.join("rules").to_string_lossy().into_owned();
+    assert!(has_rules(&root));
+    let r = session::find(Language::R, "").first().expect("R is installed").clone();
+    let ask = asker(r, root.clone(), dir.0.join("run"));
+    let office = Office::parse(&ask(&json!({"verb": "about"})).unwrap());
+    assert_eq!((office.questions.len(), office.drafter().as_str()), (20, "The model is switched off, so fixed rules draft the requirements."));
+
+    let mut form = Form { requester: "Alex Morgan".into(), problem: "Our weekly report has no languages in it — café. Somebody copies them in by hand every Monday, and mistakes slip in.".into(), wishlist: "I wish the report had each caller's language in it.".into(), ..Default::default() };
+    for question in &office.questions {
+        let value = match question.sort {
+            Sort::One | Sort::Many => question.options.iter().find(|o| !question.detail_for.contains(o)).unwrap().clone(),
+            Sort::Text => "Somebody exports the report and copies each language into it by hand.".into(),
+            Sort::Name => "Sam Rivera".into(),
+        };
+        form.answers.insert(question.id.clone(), Answer { value: vec![value], detail: String::new() });
+    }
+    assert_eq!(form.first_problem(&office), None);
+    let submit = |form: &Form| ask(&json!({"verb": "submit", "requester": form.requester, "problem": form.problem, "wishlist": form.wishlist, "answers": form.answers, "follows": form.follows})).unwrap();
+    let wrong = submit(&Form { requester: " ".into(), answers: BTreeMap::new(), ..form.clone() });
+    assert!(wrong["wrong"]["problem"].is_array() && wrong["wrong"]["Q1"].is_array() && wrong["id"].is_null());
+    let id = text(&submit(&form)["id"]);
+    let read = || Shelf::load(&office.data, &Shelf::default()).all[0].clone();
+    assert_eq!((read().status, read().problem.as_str()), (Status::Drafting, form.problem.as_str()));
+
+    ask(&json!({"verb": "draft", "id": id})).unwrap();
+    assert!(ask(&json!({"verb": "draft", "id": id})).unwrap_err().contains("drafted already"));
+    let request = read();
+    assert!(request.status == Status::Drafted && !request.requirements.is_empty() && request.requirements.iter().all(|r| r.decision == Decision::Pending && !r.checks.is_empty()));
+    assert_eq!(office.approver(&request).as_deref(), Some("Sam Rivera"));
+    let decisions: serde_json::Map<String, Value> = request.requirements.iter().enumerate().map(|(i, r)| (r.id.clone(), json!({"decision": if i == 1 { "rejected" } else { "confirmed" }, "statement": r.statement, "note": if i == 1 { "Not now — später" } else { "" }}))).collect();
+    let review = |events: usize, who: &str| ask(&json!({"verb": "review", "id": id, "events": events, "reviewer": who, "decisions": decisions, "approve": true}));
+    assert!(review(1, "Sam Rivera").unwrap_err().contains("Somebody else"));
+    assert!(review(request.events.len(), "alex morgan").unwrap_err().contains("can't"));
+    assert!(ask(&json!({"verb": "plan", "id": id})).is_err());
+    review(request.events.len(), "Sam Rivera").unwrap();
+    assert!(ask(&json!({"verb": "draft", "id": id})).unwrap_err().contains("approved already"));
+    ask(&json!({"verb": "plan", "id": id})).unwrap();
+    let request = read();
+    assert_eq!((request.approval.as_ref().unwrap().0.as_str(), request.requirements[1].note.as_str()), ("Sam Rivera", "Not now — später"));
+
+    let project = dir.0.join("Project");
+    fs::create_dir(&project).unwrap();
+    let project = project.to_string_lossy().into_owned();
+    let keys = handover::place(&project, &request, "Languages").unwrap();
+    let board = Board::load(&project, &Board::default());
+    for one in request.requirements.iter().filter(|r| r.decision == Decision::Confirmed) {
+        assert_eq!(board.items.iter().filter(|i| i.meets.contains(&format!("{id}/{}", one.id))).count(), 1, "{} is in one task", one.id);
+    }
+    let page = board.spec(&keys[0]).unwrap();
+    // The wording of a requirement is what somebody approved. Around it, nobody is quoted.
+    let around: String = page.lines().filter(|l| !l.starts_with("- REQ-")).collect();
+    assert!(!around.contains('“') && !around.contains("copies") && !around.contains("Alex"), "{page}");
+    ask(&json!({"verb": "note", "id": id, "event": PLACED, "who": "Sam Rivera", "detail": format!("{} in Project", keys[0])})).unwrap();
+    assert_eq!(read().placed().count(), 1);
+    // Somebody changed what the person who asked had said.
+    let file = Path::new(&office.data).join(format!("{id}.json"));
+    fs::write(&file, fs::read_to_string(&file).unwrap().replace("every Monday", "every Friday")).unwrap();
+    assert!(ask(&json!({"verb": "note", "id": id, "event": "x", "who": "x", "detail": "x"})).unwrap_err().contains("were changed"));
+}

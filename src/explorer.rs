@@ -812,6 +812,7 @@ impl App {
             // Windows saves what Windows+Shift+S takes in here.
             Pick::Picture => Some(places::home().join("Pictures").to_string_lossy().into_owned()),
             Pick::Folder | Pick::Projects | Pick::Home => Some(self.projects_folder()),
+            Pick::Rules => self.settings.requests.clone().or_else(|| Some(self.projects_folder())),
             Pick::Notes => parent(&self.notes_folder),
             Pick::Team => self.settings.team.clone(),
             Pick::Program(_) => Some(if cfg!(windows) { "C:\\Program Files" } else { "/usr/bin" }.to_owned()),
@@ -877,7 +878,7 @@ impl Pick {
     }
 
     pub fn wants_folder(self) -> bool {
-        matches!(self, Self::Folder | Self::Notes | Self::Projects | Self::Home | Self::Team)
+        matches!(self, Self::Folder | Self::Notes | Self::Projects | Self::Home | Self::Team | Self::Rules)
     }
 
     pub fn title(self) -> String {
@@ -892,6 +893,7 @@ impl Pick {
             Self::Projects => "Choose a Project, or a Folder Full of Them".into(),
             Self::Home => "Choose Where to Keep Your Projects".into(),
             Self::Team => "Choose a Folder That Your Team Can Open".into(),
+            Self::Rules => "Choose the Folder with the Rules for Requests".into(),
         }
     }
 }

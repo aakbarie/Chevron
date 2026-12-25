@@ -1269,7 +1269,136 @@ const SCENES: &[(&str, Step, f64)] = &[
         app.settings.home = Some("C:\\Projects".into());
         app.dialog = Some(Dialog::Project(flu_season(Kind::R)));
     }, 0.9),
+    // The rules below are pretend, and so are the people. Nothing starts R.
+    ("U0-requests-project", |app, ctx| {
+        demo_requests();
+        app.dialog = None;
+        app.settings.home = Some(in_demo(""));
+        app.settings.name = Some("Sam Rivera".into());
+        app.settings.show_agents = false;
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1100.0, 760.0)));
+        app.open_folder(ctx, in_demo("Requests/Projects/Visit Report"));
+    }, 2.5),
+    ("U0b-requests-start", |app, ctx| app.show_requests(ctx), 0.8),
+    ("U1-requests", |app, ctx| {
+        app.requests.ask = Some(Arc::new(pretend_rules));
+        app.settings.requests = Some("/Users/sam/Projects/req_auto".into());
+        app.show_requests(ctx);
+    }, 1.2),
+    ("U2-request-problem", |app, _| {
+        app.write_request();
+        let form = app.requests.unfinished.form.as_mut().unwrap();
+        form.problem = "Every Monday I copy the visits of each clinic from five emails into one table. It takes two hours, and last month I mixed up two clinics.".into();
+        form.requester = "Alex Morgan".into();
+    }, 0.6),
+    ("U3-request-question", |app, _| {
+        let form = app.requests.unfinished.form.as_mut().unwrap();
+        form.page = 3;
+        form.answers.insert("Q2".into(), crate::requests::Answer { value: vec!["Email".into(), "Spreadsheets".into()], detail: String::new() });
+    }, 0.6),
+    ("U4-request-told", |app, _| {
+        let form = app.requests.unfinished.form.as_mut().unwrap();
+        (form.page, form.told) = (4, true);
+    }, 0.6),
+    ("U5-request-check", |app, _| app.requests.unfinished.form.as_mut().unwrap().page = 6, 0.6),
+    ("U6-request-decide", |app, _| {
+        app.requests.unfinished.form = None;
+        app.requests.writing = false;
+        app.requests.open = Some("RQ-20270112-091200-51c0".into());
+    }, 0.8),
+    ("U7-request-reword", |app, ctx| {
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1100.0, 1700.0)));
+        app.requests.editing = vec!["REQ-003".into()];
+    }, 1.0),
+    ("U8-request-plan", |app, _| {
+        app.requests.editing.clear();
+        app.requests.open = Some("RQ-20270111-140500-7be2".into());
+    }, 1.0),
+    ("U9-request-placed", |app, ctx| {
+        app.requests.name = Some("Visits of Each Clinic".into());
+        app.place_request(ctx, "RQ-20270111-140500-7be2");
+    }, 1.5),
+    ("UA-request-tasks", |app, ctx| app.show_requests(ctx), 1.2),
+    ("UB-card-meets", |app, ctx| app.open_board_of(ctx, in_demo("Requests/Projects/Visit Report"), Some("VR-3".into())), 1.2),
+    ("UC-requests-dark", |app, ctx| {
+        app.dialog = None;
+        app.requests.open = None;
+        app.run(ctx, Command::DarkAppearance);
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1100.0, 760.0)));
+        app.show_requests(ctx);
+    }, 1.2),
+    ("UD-request-dark", |app, _| app.requests.open = Some("RQ-20270112-091200-51c0".into()), 0.8),
+    ("UE-request-narrow", |_, ctx| ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(560.0, 900.0))), 1.0),
+    ("UF-question-narrow", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        app.write_request();
+        app.requests.unfinished.form.as_mut().unwrap().page = 2;
+    }, 0.8),
+    ("UG-requests-narrow", |app, _| app.requests.writing = false, 0.8),
 ];
+
+/// Answers as the rules would, about files that are there already.
+fn pretend_rules(question: &serde_json::Value) -> Result<serde_json::Value, String> {
+    use serde_json::json;
+    if question["verb"] != "about" {
+        return Ok(json!({"id": question["id"]}));
+    }
+    let one = |id: &str, about: &str, section: &str, text: &str, help: &str, sort: &str, options: &[&str]| json!({"qid": id, "key": about, "section": section, "text": text, "help": help, "type": sort, "options": options, "required": true, "detail_options": [], "detail_label": ""});
+    Ok(json!({"name": "pretend", "data": in_demo("Requests/Files"), "model": "small:9b", "state": "ready", "questions": [
+        one("Q1", "often", "How it is done today", "How often do you do this work?", "", "single", &["Several times a day", "Every day", "Every week", "Every month", "Not sure"]),
+        one("Q2", "systems", "How it is done today", "Where is the information that you need?", "Think of everything that you open while you do it.", "multi", &["Email", "Spreadsheets", "The patient record", "Paper", "Not sure"]),
+        one("Q3", "steps", "How it is done today", "What do you do, step by step?", "Write it down as you would for somebody who does it for you next week.", "text", &[]),
+        one("Q4", "approver", "Who decides", "Who owns this work?", "They will decide about the requirements.", "name", &[]),
+    ]}))
+}
+
+fn demo_requests() {
+    use serde_json::{Value, json};
+    let top = in_demo("Requests");
+    _ = std::fs::remove_dir_all(&top);
+    let write = |name: &str, text: &str| {
+        let path = PathBuf::from(join(&top, name));
+        std::fs::create_dir_all(path.parent().expect("a folder")).and_then(|()| std::fs::write(&path, text)).expect("the demo can be written");
+    };
+    write("Projects/Visit Report/README.md", "# Visit Report\n\nShows the visits of each clinic, week by week.\n");
+    write("Projects/Visit Report/R/read_visits.R", "read_visits <- function(path) read.csv(path)\n");
+    let requirement = |n: usize, origin: &str, kind: &str, statement: &str, check: [&str; 3], why: &str, flags: &[&str]| json!({
+        "id": format!("REQ-00{n}"), "statement": statement, "original_statement": statement, "type": kind, "origin": origin, "priority": if n == 1 { "High" } else { "Medium" }, "rationale": why,
+        "employee_words": "", "flags": flags, "acceptance": [{"given": check[0], "when": check[1], "then": check[2]}], "decision": "pending", "review_note": "", "history": [],
+    });
+    let requirements = [
+        requirement(1, "explicit", "Functional", "The report must show the visits of each clinic for each week.", ["visits from five clinics", "the report is made", "it has one row for each clinic and week."], "", &[]),
+        requirement(2, "derived", "Data", "The report must read the numbers from the clinics' own files.", ["a new file from a clinic", "the report is made", "its numbers are in the report."], "", &["Which files the clinics can send is not clear yet."]),
+        requirement(3, "proposed", "Quality", "The report must name each clinic whose numbers are missing.", ["a week without numbers from one clinic", "the report is made", "it says which clinic is missing."], "A clinic that is left out looks like a clinic without visits.", &[]),
+    ];
+    let request = |id: &str, when: &str, who: &str, problem: &str, status: &str, more: Value| {
+        let mut file = json!({
+            "id": id, "org": "pretend", "created_at": when, "requester": who, "status": status, "narrative": {"problem": problem, "wishlist": "I open one page on Monday, and everything is there."},
+            "answers": {"Q1": {"value": "Every week", "detail": ""}, "Q2": {"value": ["Email", "Spreadsheets"], "detail": ""}, "Q3": {"value": "I open each email and copy the numbers.", "detail": ""}, "Q4": {"value": "Sam Rivera", "detail": ""}},
+            "classification": {"project_level": 4, "level_label": "Small change", "priority": "High"},
+            "draft": {"summary": "The visits of all clinics are put together by hand every week, which is slow and leads to mistakes.", "note": "", "requirements": requirements, "open_issues": [{"question": "Which files can the clinics send?", "why": "The report reads them.", "owner": "Business owner", "blocks": ["REQ-002"]}]},
+            "approval": null, "events": [{"at": when, "type": "submitted", "actor": who, "detail": ""}, {"at": when, "type": "drafted", "actor": "the local model", "detail": ""}],
+        });
+        for (name, value) in more.as_object().expect("an object") {
+            file[name] = value.clone();
+        }
+        write(&format!("Files/{id}.json"), &file.to_string());
+    };
+    request("RQ-20270112-100300-d2a9", "2027-01-12T10:03:00-0800", "Robin Chen", "Nobody knows which waiting rooms are full.", "drafting", json!({"draft": null}));
+    write("Files/RQ-20270112-100300-d2a9.progress.json", r#"{"stage": 2, "label": "Finding what is missing"}"#);
+    request("RQ-20270112-091200-51c0", "2027-01-12T09:12:00-0800", "Alex Morgan", "Every Monday I copy the visits of each clinic from five emails into one table. It takes two hours.", "drafted", json!({}));
+    let mut decided = requirements.to_vec();
+    for (one, decision) in decided.iter_mut().zip(["confirmed", "confirmed", "rejected"]) {
+        one["decision"] = decision.into();
+    }
+    decided[2]["review_note"] = "Good idea, but not in the first version.".into();
+    let plan = json!({"summary": "One report that shows the visits of each clinic, week by week.", "discovery": [], "risks": [], "policies": [], "tasks": [
+        {"n": 1, "title": "Read the files of the clinics", "goal": "The numbers of every clinic are in one table.", "requirements": ["REQ-002"], "depends_on": [], "blocked_by": [1], "steps": ["Read each file", "Put them together"], "done_when": ["REQ-002: Given a new file from a clinic, when the report is made, then its numbers are in the report."], "policies": []},
+        {"n": 2, "title": "Show the visits of each week", "goal": "Everybody sees them on one page.", "requirements": ["REQ-001"], "depends_on": [1], "blocked_by": [], "steps": ["Add up the visits", "Draw the table"], "done_when": ["REQ-001: Given visits from five clinics, when the report is made, then it has one row for each clinic and week."], "policies": []},
+    ]});
+    let draft = json!({"summary": "The visits of all clinics are put together by hand every week.", "note": "", "requirements": decided, "open_issues": [{"question": "Which files can the clinics send?", "why": "The report reads them.", "owner": "Business owner", "blocks": ["REQ-002"]}]});
+    request("RQ-20270111-140500-7be2", "2027-01-11T14:05:00-0800", "Kim Novak", "The visits of our clinics are in five different places.", "approved", json!({"draft": draft, "plan": plan, "approval": {"by": "Sam Rivera", "at": "2027-01-11T16:20:00-0800"}}));
+}
 
 /// A guide as it should be, with one picture that is there and one that is missing.
 fn demo_guide() {
@@ -1353,6 +1482,7 @@ fn made_up_history() -> Vec<history::Entry> {
             root: in_demo("Apps/Flu Report"),
             agent: agent.into(),
             task: task.map(|(k, t)| (k.into(), t.into())),
+            meets: Vec::new(),
             sort,
             name: name.into(),
             why: vec![why.into()],
@@ -1760,7 +1890,7 @@ fn in_demo(name: &str) -> String {
     let top = join(&join(&folder(), "target"), "uat-demo");
     match name {
         "" => join(&top, "Projects"),
-        name if ["Notes", "Many/", "Team", "Apps", "R/", "Together", "Large/", "Nothing here"].iter().any(|n| name.starts_with(n)) => join(&top, name),
+        name if ["Notes", "Many/", "Team", "Apps", "R/", "Requests", "Together", "Large/", "Nothing here"].iter().any(|n| name.starts_with(n)) => join(&top, name),
         name => join(&join(&top, "Projects"), name),
     }
 }

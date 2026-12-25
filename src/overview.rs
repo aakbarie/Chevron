@@ -162,9 +162,9 @@ impl App {
         if std::mem::take(&mut self.overview.again) {
             return self.look_at_projects(ctx);
         }
-        if self.overview.shown {
+        if self.overview.shown || self.requests.shown {
             *self.overview.watched.lock().unwrap() = self.overview.projects.iter().map(|p| p.root.clone()).collect();
-            if std::mem::take(&mut self.overview.opened) {
+            if self.overview.shown && std::mem::take(&mut self.overview.opened) {
                 self.update_plans(ctx, false);
             }
         }

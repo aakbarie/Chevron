@@ -54,6 +54,9 @@ pub struct Entry {
     /// The key and the title of the task on the board, if it was for one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<(String, String)>,
+    /// The approved requirements that this task is for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub meets: Vec<String>,
     pub sort: Sort,
     /// The file, or what else it was.
     pub name: String,
@@ -80,7 +83,7 @@ impl Entry {
 
     pub fn is_about(&self, words: &[String]) -> bool {
         let task = self.task.as_ref().map_or(String::new(), |(key, title)| format!("{key} {title}"));
-        let all = [&self.agent, &task, &self.name, name_of(&self.root), &self.by, self.decided(), &self.why.join(" ")].join(" ").to_lowercase();
+        let all = [&self.agent, &task, &self.meets.join(" "), &self.name, name_of(&self.root), &self.by, self.decided(), &self.why.join(" ")].join(" ").to_lowercase();
         words.iter().all(|w| all.contains(w.as_str()))
     }
 
@@ -183,11 +186,13 @@ pub struct Past {
 impl App {
     /// The part of an entry that is the same for all kinds.
     fn entry(&self, root: &str, agent: &str, card: Option<&str>, decision: Decision) -> Entry {
+        let item = card.and_then(|key| board::read(root, key));
         Entry {
             when: Local::now().to_rfc3339_opts(SecondsFormat::Secs, false),
             root: root.to_owned(),
             agent: agent.to_owned(),
-            task: card.map(|key| (key.to_owned(), board::title(root, key).unwrap_or_default())),
+            task: card.map(|key| (key.to_owned(), item.as_ref().map(|i| i.title.clone()).unwrap_or_default())),
+            meets: item.map(|i| i.meets).unwrap_or_default(),
             sort: Sort::Change,
             name: String::new(),
             why: Vec::new(),
@@ -299,7 +304,7 @@ mod tests {
     use crate::machine::tests::TempDir;
 
     pub fn entry(when: &str, name: &str, decision: Decision) -> Entry {
-        Entry { when: when.into(), root: "C:/Apps/Flu Watch".into(), agent: "Codex".into(), task: Some(("FW-3".into(), "Plot them".into())), sort: Sort::Change, name: name.into(), why: vec!["Weeks were missing.".into()], added: 1, removed: 0, lines: vec![('+', 4, "x".into())], checks: None, decision, by: "Ana".into() }
+        Entry { when: when.into(), root: "C:/Apps/Flu Watch".into(), agent: "Codex".into(), task: Some(("FW-3".into(), "Plot them".into())), meets: Vec::new(), sort: Sort::Change, name: name.into(), why: vec!["Weeks were missing.".into()], added: 1, removed: 0, lines: vec![('+', 4, "x".into())], checks: None, decision, by: "Ana".into() }
     }
 
     #[test]

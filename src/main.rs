@@ -22,6 +22,7 @@ mod lsp;
 mod mac;
 mod guide;
 mod guide_view;
+mod handover;
 mod machine;
 mod markdown;
 mod mail;
@@ -61,6 +62,9 @@ mod project;
 mod prose;
 mod recall;
 mod repo;
+mod request_form_view;
+mod requests;
+mod requests_view;
 mod results;
 mod running;
 mod search;
@@ -121,6 +125,8 @@ impl eframe::App for Window {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // There is nobody left to tell if it fails.
+        _ = self.0.requests.keep();
         // If the system closes the window without a question, everything stays where it is safe.
         if self.0.may_quit || !self.0.has_unsaved() {
             self.0.clear_desk();
@@ -276,6 +282,8 @@ fn main() -> eframe::Result {
                 app.look_for_agents(&cc.egui_ctx);
                 app.watch_board(&cc.egui_ctx);
                 app.watch_projects(&cc.egui_ctx);
+                app.requests.remember(settings::unfinished_requests());
+                app.watch_requests(&cc.egui_ctx);
                 if let Some(folder) = settings::folder() {
                     app.keep_safe(&cc.egui_ctx, &folder);
                     app.help.home = Some(folder.join("Helpers"));

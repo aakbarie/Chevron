@@ -1,0 +1,149 @@
+# Does one thing with the requests of an organization for Chevron, by the rules in the folder that R is started in.
+#
+# That folder is req_auto, or one made like it: its R files hold the rules, its config folder the questions. Nothing
+# is decided here. What to do arrives on standard input as JSON, with its name under "verb". What came of it leaves on
+# standard output as JSON, in one line that starts with the character 036. The app for the browser works with the same
+# files, so a request is always read again right before something is written into it.
+
+local({
+  tell <- function(answer) {
+    text <- as.character(jsonlite::toJSON(answer, auto_unbox = TRUE, null = "null", na = "null", digits = NA))
+    writeLines(paste0("\036", enc2utf8(text)), stdout(), useBytes = TRUE)
+    flush(stdout())
+  }
+  # Something that the user can read, and that is not a mistake in the code.
+  refuse <- function(...) stop(structure(class = c("refused", "error", "condition"), list(message = paste0(...), call = NULL)))
+
+  input <- file("stdin", "r", encoding = "UTF-8")
+  asked <- readLines(input, warn = FALSE)
+  close(input)
+
+  # A model on this computer must not be asked by way of another one.
+  Sys.setenv(no_proxy = "127.0.0.1,localhost,::1", NO_PROXY = "127.0.0.1,localhost,::1")
+
+  # Whether the model is on this computer. Ollama can pass questions on to its own servers, and says so in its list.
+  is_here <- function(cfg) {
+    base <- llm_base_url(cfg)
+    host <- sub("^[a-z]+://", "", tolower(regmatches(base, regexpr("^[a-zA-Z]+://[^/?#]*", base))))
+    if (!length(host) || grepl("@", host, fixed = TRUE)) return(FALSE)
+    if (!sub(":[0-9]+$", "", host) %in% c("127.0.0.1", "localhost", "[::1]")) return(FALSE)
+    if (grepl("[:-]cloud$", tolower(cfg$llm_model))) return(FALSE)
+    if (!identical(cfg$llm_provider, "ollama")) return(TRUE)
+    listed <- tryCatch({
+      answer <- httr2::req_perform(httr2::req_timeout(httr2::request(paste0(base, "/api/tags")), 2))
+      httr2::resp_body_json(answer, simplifyVector = FALSE)$models
+    }, error = function(e) list())
+    !any(vapply(listed, function(m) identical(m$name, cfg$llm_model) && nzchar(m$remote_host %||% ""), logical(1)))
+  }
+
+  open <- function(cfg, id) {
+    if (!file.exists(request_path(cfg, id))) refuse("The request is not there any more.")
+    rec <- load_request(cfg, id)
+    if (!narrative_intact(rec)) refuse("The words of the person who asked were changed in the file, so nothing was done.")
+    rec
+  }
+
+  work <- function(ask) {
+    cfg <- reqauto_config(getwd())
+    org <- load_org(cfg)
+    away <- isTRUE(cfg$llm_enabled) && !is_here(cfg)
+    if (away) {
+      cfg$llm_enabled <- FALSE
+      cfg$embed_model <- ""
+    }
+    progress <- function(id) function(stage, label) write_progress(cfg, id, stage, label)
+
+    switch(ask$verb,
+      about = {
+        model <- if (away) "elsewhere" else check_model(cfg)$state
+        list(name = org$name, data = normalizePath(cfg$data_dir, winslash = "/", mustWork = FALSE), model = cfg$llm_model, state = model,
+             questions = lapply(org$questions, function(q) {
+               for (k in c("options", "detail_options")) q[[k]] <- as.list(q[[k]])
+               q
+             }))
+      },
+      submit = {
+        answers <- lapply(ask$answers, function(a) list(value = chr(a$value), detail = trimws(a$detail %||% "")))
+        wrong <- validate_answers(org$questions, answers)
+        first <- list(problem = problem_problems(ask$requester, ask$problem), wishlist = wishlist_problems(ask$wishlist))
+        wrong <- lapply(c(first[lengths(first) > 0], wrong), as.list)
+        if (length(wrong)) return(list(wrong = wrong))
+        rec <- new_request(org, ask$requester, ask$problem, ask$wishlist, answers, classify_request(answers, org))
+        if (nzchar(ask$follows %||% "")) {
+          rec$follows <- ask$follows
+          rec <- add_event(rec, "follows", rec$requester, ask$follows)
+        }
+        save_request(set_status(rec, "drafting"), cfg)
+        list(id = rec$id)
+      },
+      draft = {
+        rec <- open(cfg, ask$id)
+        if (identical(rec$status, "approved")) refuse("It is approved already, so the requirements stay as they are.")
+        # A second draft would throw away what somebody may be deciding about right now.
+        if (identical(rec$status, "drafted")) refuse("It is drafted already.")
+        if (!identical(rec$status, "drafting")) save_request(set_status(rec, "drafting"), cfg)
+        draft <- run_draft(rec, org, cfg, progress(rec$id))
+        # Writing them can take minutes, and the app for the browser may have been faster.
+        rec <- open(cfg, ask$id)
+        if (identical(rec$status, "drafting")) {
+          rec$draft <- draft
+          rec <- add_event(set_status(rec, "drafted"), "drafted", drafted_by(draft), draft$note %||% "")
+          save_request(rec, cfg)
+        }
+        clear_progress(cfg, rec$id)
+        list(id = rec$id)
+      },
+      review = {
+        rec <- open(cfg, ask$id)
+        if (length(rec$events) != ask$events) refuse("Somebody else has changed this request. Look at it again, and then decide.")
+        if (nchar(trimws(ask$reviewer %||% "")) < 2) refuse("Enter your name.")
+        if (same_person(ask$reviewer, rec$requester)) refuse("The person who asked for it can't review or approve it.")
+        rec <- apply_review(rec, ask$decisions, trimws(ask$reviewer))
+        if (isTRUE(ask$approve)) {
+          problems <- approval_problems(rec, ask$reviewer)
+          if (length(problems)) refuse(paste(problems, collapse = " "))
+          rec <- approve_request(rec, trimws(ask$reviewer), org)
+        }
+        save_request(rec, cfg)
+        list(id = rec$id)
+      },
+      plan = {
+        rec <- open(cfg, ask$id)
+        if (!identical(rec$status, "approved")) refuse("The plan is written when the request is approved.")
+        rec$in_progress <- "plan"
+        save_request(rec, cfg)
+        plan <- run_plan(rec, org, cfg, progress(rec$id))
+        rec <- open(cfg, ask$id)
+        if (is.null(rec[["plan"]])) {
+          rec$plan <- plan
+          rec$in_progress <- NULL
+          save_request(add_event(rec, "plan written", plan_drafted_by(plan), plan$error %||% ""), cfg)
+        }
+        clear_progress(cfg, rec$id)
+        list(id = rec$id)
+      },
+      # What happened to it outside, such as that it is on a board now.
+      note = {
+        rec <- open(cfg, ask$id)
+        save_request(add_event(rec, ask$event, ask$who, ask$detail), cfg)
+        list(id = rec$id)
+      },
+      refuse("Nobody knows how to do this: ", ask$verb))
+  }
+
+  answer <- tryCatch({
+    missing <- Filter(function(p) !requireNamespace(p, quietly = TRUE), c("jsonlite", "digest", "httr2"))
+    if (length(missing)) {
+      # Without jsonlite there is no other way to say it.
+      cat("\036{\"error\": \"R needs these packages first: ", paste(missing, collapse = ", "), "\"}\n", sep = "")
+      NULL
+    } else {
+      files <- list.files("R", pattern = "[.]R$", full.names = TRUE)
+      if (!length(files)) refuse("There are no rules in this folder.")
+      # The pages for the browser are in there as well, and only need their package once they are called.
+      for (file in files) source(file, local = globalenv(), encoding = "UTF-8", keep.source = FALSE)
+      work(jsonlite::fromJSON(paste(asked, collapse = "\n"), simplifyVector = FALSE))
+    }
+  }, error = function(e) list(error = conditionMessage(e)))
+  if (!is.null(answer)) tell(answer)
+})

@@ -74,6 +74,7 @@ The keys on Windows and Linux:
 | Ctrl+L | Ask an agent |
 | Ctrl+R | Review the changes or the plan an agent proposes |
 | Ctrl+Shift+K | Show or hide all projects |
+| Ctrl+Shift+R | Show or hide requests |
 | Ctrl+K, Ctrl+T | Show or hide the board, add a task |
 | Ctrl+Shift+U | Show or hide the user guide |
 | Ctrl+Shift+G | Show or hide Git |
@@ -291,6 +292,32 @@ claude --tools=
 
 Any other agent that speaks MCP can start `chevron mcp <folder>`. Without a folder, it uses the one the agent works in.
 
+## Requests
+
+**Requests** (Ctrl+Shift+R) is where work begins. Somebody describes a problem, requirements are drafted from that, the business owner decides about each one, and what is approved becomes tasks on a [board](#board).
+
+The questions and the rules for drafting and approving are not part of Chevron. They are written in R, in the folder of [req_auto](https://github.com/aakbarie/req_auto). Its app for the browser goes on working, and both use the same requests. The first time, choose that folder and the R that runs it. Chevron starts nothing in it before you agree.
+
+1. **Ask.** There is one question on each page. **Finish Later** keeps what you wrote on this computer.
+2. **Draft.** A model on this computer writes the requirements. Without one, fixed rules do, and the page says so.
+3. **Decide.** Confirm or reject each requirement, and reword it if you like. One that nobody asked for says so, and needs a decision of its own. Whoever asked can't approve their own request. If somebody else changed the request meanwhile, nothing is saved before you have seen that.
+4. **Plan.** After the approval, a plan is written. Put it on the board of the open project or of a new one.
+
+**On the board**, the plan is an epic with its specification, and each step is a task. A question that work waits for becomes a task for a person, and agents can't take it. Each task names the requirements it is for, such as `RQ-20261225-101500-3fa9/REQ-003`. Agents are told to begin the names of their tests with the requirement, and the history says which requirement a change was for. The page of the request shows the tasks of each requirement, how far they are, and which requirements have none.
+
+**What is approved stays as it is.** To change something, press **Ask for a Change**. That is a new request, which names the old one.
+
+**What agents see:** the name, the tasks, the approved and rejected requirements with their notes, and the open questions. They don't get the request itself. Chevron leaves out a summary that quotes or names the person who asked. A requirement stays word for word, though, and those of the fixed rules often quote the request. Reword them before you approve.
+
+**Limits:**
+
+- Names are typed and not checked. On one computer, one person could ask and approve under two names.
+- The rules run with your rights, like any other R code. Chevron doesn't let them use a model on another computer, but it can't see what else the code in that folder does.
+- There is no lock on the files. If the browser and Chevron save the same request within the same moment, the later one wins.
+- Requests are files in the data folder of req_auto. Chevron doesn't send them to anyone and doesn't make copies.
+
+**How far this is tested:** with the R rules of req_auto on macOS 27, and with made-up requests. One of them was drafted and planned by a 9B model on the same Mac, which took about two and a half minutes. Nobody has used it for a real request yet, and it has not been tried on Windows or Linux.
+
 ## Board
 
 Each project has a board with milestones, epics and tasks. It is made for work that you share with agents.
@@ -389,6 +416,7 @@ A change reaches R and Python with the next run, and they keep running.
 
 Everything that Chevron sends to an agent, to the team's folder, to Posit Connect, to GitHub or to a service with plans is checked by one library, in the folder `dataflow`. In short:
 
+- Agents never get [requests](#requests), only the tasks and requirements that come from them.
 - Agents never get data files or results. They get code and text without passwords and without numbers that point at a person.
 - Data goes to the team, to a server or to GitHub only if you chose it. Files with passwords or keys never go.
 - Every key from [Integrations](#integrations) is looked for by its exact value.
@@ -594,11 +622,13 @@ The Git tests need Git. They use settings and folders of their own, and no netwo
 
 Tests that start real programs, such as R, Python or a shell, are left out of a plain `cargo test`, because security software may report them. `cargo test -- --ignored with_the_installed` runs them. `with_the_installed_ssh` needs a `cargo build` before it.
 
+`cargo test the_real_rules -- --ignored` takes a request through the rules of req_auto, which has to be in the folder beside Chevron. It works on a copy, and never touches real requests.
+
 `CHEVRON_FIRST=40` starts the pictures at scene 40, which is where Memory Alpha begins. Its projects are made up, and are written to `target/uat-demo/`. `CHEVRON_LAST=38` stops after scene 38.
 
 ## When Chevron uses the network
 
-Only for Posit Connect, GitHub, Azure DevOps, TeamDynamix, Wrike, your servers and the OAuth providers you enter, and only once you connect them. Installing code help uses it too, after you choose Install. Agents use it by themselves.
+Only for Posit Connect, GitHub, Azure DevOps, TeamDynamix, Wrike, your servers and the OAuth providers you enter, and only once you connect them. Installing code help uses it too, after you choose Install. Agents use it by themselves. Drafting requirements uses a model on this computer and no network.
 
 ## Fonts
 

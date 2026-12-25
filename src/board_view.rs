@@ -928,6 +928,14 @@ fn details(app: &App, ui: &mut Ui, look: &Look, board: &Board, card: &mut Card) 
             }
         });
     }
+    if let Some(request) = app.request_of(&card.item.key).filter(|_| card.before.is_some()) {
+        line(ui, "Meets", &mut |ui| {
+            let about = if card.item.meets.is_empty() { request.clone() } else { crate::board::met(&card.item.meets) };
+            if quiet(ui, look, &short(about.clone())).on_hover_text(format!("{about}\nOpen the request that this comes from")).clicked() {
+                go = Some(App::open_request_of);
+            }
+        });
+    }
     let decided = if card.before.is_some() { app.decided_for(&app.planning.root, &card.item.key) } else { 0 };
     if decided > 0 {
         line(ui, "Proposals", &mut |ui| {

@@ -176,6 +176,10 @@ fn details(app: &App, ui: &mut Ui, look: &Look, entry: &Entry, index: usize, act
         ui.add_space(6.0);
         ui.label(RichText::new(format!("{} more are not kept.", plural(missing, "changed line"))).font(theme::body(12.5)).color(look.soft));
     }
+    if !entry.meets.is_empty() {
+        ui.add_space(6.0);
+        ui.add(Label::new(RichText::new(format!("Meets {}", crate::board::met(&entry.meets))).font(theme::body(12.5)).color(look.soft)).wrap());
+    }
     ui.add_space(6.0);
     let (place, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
     // The words begin where the text above them does.

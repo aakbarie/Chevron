@@ -15,6 +15,7 @@ use crate::deploy_view::{self, Reaction};
 use crate::board_view;
 use crate::integrations_view;
 use crate::overview_view;
+use crate::requests_view;
 use crate::server_view;
 use crate::services_view;
 use crate::connect_view;
@@ -122,7 +123,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         agent_view::panel(app, ui);
     }
     status(app, ui);
-    if in_folder || !app.docs.is_empty() || app.memory.shown || app.exploring || app.overview.shown || app.integrations.shown || app.search.shown || app.past.shown || !app.tables.is_empty() {
+    if in_folder || !app.docs.is_empty() || app.memory.shown || app.exploring || app.overview.shown || app.requests.shown || app.integrations.shown || app.search.shown || app.past.shown || !app.tables.is_empty() {
         top(app, ui, show_files, show_agents);
     }
     if app.results.shown && (app.page_shown() || app.table.is_some()) && (in_folder || !app.docs.is_empty() || app.results.terminal.is_some()) {
@@ -133,6 +134,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         () if app.planning.shown => board_view::page(app, ui),
         () if app.guide.shown => guide_view::page(app, ui),
         () if app.overview.shown => overview_view::page(app, ui),
+        () if app.requests.shown => requests_view::page(app, ui),
         () if app.integrations.shown => integrations_view::page(app, ui),
         () if app.repo.shown => git_view::page(app, ui),
         () if app.search.shown => search_view::page(app, ui),
@@ -258,6 +260,7 @@ fn top(app: &mut App, ui: &mut Ui, files_shown: bool, agents_shown: bool) {
                 Some(Command::ShowIntegrations),
                 Some(Command::NewNote),
                 Some(Command::ShowOverview),
+                Some(Command::ShowRequests),
                 Some(Command::ShowBoard),
                 Some(Command::ShowGit),
                 Some(Command::ShowMemory),
@@ -358,6 +361,10 @@ fn tabs(app: &mut App, ui: &mut Ui) {
             }
             if app.overview.shown {
                 let (tab, close) = tab(ui, look, "All Projects", true, false);
+                done = close.clicked() || tab.middle_clicked();
+            }
+            if app.requests.shown {
+                let (tab, close) = tab(ui, look, "Requests", true, false);
                 done = close.clicked() || tab.middle_clicked();
             }
             if app.integrations.shown {
@@ -673,6 +680,7 @@ fn files(app: &mut App, ui: &mut Ui) {
         let area = ui.available_rect_before_wrap();
         let pages = [
             ("All Projects", Icon::Projects, Command::ShowOverview, app.overview.shown),
+            ("Requests", Icon::Requests, Command::ShowRequests, app.requests.shown),
             ("Board", Icon::Board, Command::ShowBoard, app.planning.shown),
             ("Guide", Icon::Guide, Command::ShowGuide, app.guide.shown),
             ("Git", Icon::Git, Command::ShowGit, app.repo.shown),
@@ -837,6 +845,9 @@ fn welcome(app: &mut App, ui: &mut Ui) {
         ui.add_space(1.0);
         if quiet(ui, look, Command::OpenServer.label()).clicked() {
             app.run(&ctx, Command::OpenServer);
+        }
+        if quiet(ui, look, "Requests").on_hover_text(tip(Command::ShowRequests)).clicked() {
+            app.run(&ctx, Command::ShowRequests);
         }
     });
 

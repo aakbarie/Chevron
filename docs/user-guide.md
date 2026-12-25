@@ -5,7 +5,7 @@ Chevron is an editor for R and Python. You write and run code in it, and coding 
 ## What you need
 
 - Windows 10 or 11, a Mac, or Linux
-- R or Python, if you want to run code
+- R or Python, if you want to run code. Requests need R as well.
 - Git, if you want to work with GitHub
 - Claude Code or GitHub Copilot with an account of your own, if you want to work with an agent
 
@@ -73,6 +73,42 @@ Use this when code runs but does something you don't expect.
 
 5. Select **Accept** or **Reject** for each file. Accepted changes are saved at once.
 
+## How to turn a problem into a plan
+
+Use this when somebody needs something new and nobody has written down yet what it has to do. It needs R, and the folder of req_auto with the questions of your organization.
+
+The first time, Chevron asks for that folder:
+
+1. On the left, select **Requests**.
+2. Select **Choose Folder…**, and choose the folder of req_auto.
+3. Select **Use This Folder**. The list of requests opens.
+
+To ask for something:
+
+1. Select **New Request**. The first page asks what the problem is.
+2. Answer in your own words, and select **Continue** after each question. The last page shows all your answers.
+3. Select **Submit Request**. The requirements are drafted now. This can take some minutes, and you can go on with something else.
+
+To decide, which somebody else has to do:
+
+1. In the list, select the request. It shows what was drafted.
+2. Select **Confirm** or **Reject** for each requirement. To change its words first, select **Reword or Add a Note**.
+
+   ![A request with three requirements, and buttons to confirm or reject each one](images/request.png)
+
+3. Type your name into the field below the requirements.
+4. Select **Approve Request**. A plan with steps appears after a while.
+
+To begin the work:
+
+1. Open the project that the request is for.
+2. On the left, select **Requests**, and then the request.
+3. Select the blue button with the name of your project. The board opens with the new tasks.
+
+Later, the page of the request shows how far the tasks for each requirement are. To change something that is approved, select **Ask for a Change**.
+
+Agents see the tasks and the requirements. If a requirement quotes somebody, reword it before you approve it.
+
 ## How to plan the work
 
 1. On the left, select **Board**.
@@ -138,12 +174,16 @@ Memory Alpha is best for a question, such as how you handled something before. F
 | “Claude Code ended without saying why” | Ask again. Chevron starts it anew and tells it what was said before. |
 | Copilot answers, but it doesn't see your project | Ask the administrators of your organisation to turn on the policies “Copilot CLI” and “MCP servers in Copilot”. |
 | Chevron or the computer stopped before you saved | Start Chevron again. It brings your text back. |
+| “The rules do not work” on the page with requests | Read the sentence below it. Often a package for R is missing, or the folder was moved. Then select **Try Again**. |
 | The wrong version of R or Python runs your code | Press Ctrl+Shift+P and select **Choose R or Python Version…**. |
 
 ## What the words mean
 
 - **Agent**: a program that reads your code, answers questions and proposes changes
 - **Epic**: a part of a project that takes several tasks
+- **Business owner**: the person who decides what an app has to do. This is not the person who asked for it.
 - **Milestone**: a result that people can use, often with a date
 - **Memory Alpha**: the search across all your projects and notes
 - **Proposal**: a change that an agent has written and you have not decided about
+- **Request**: a problem in somebody's own words, with what became of it
+- **Requirement**: one thing that has to be true in the end, such as “The report shows each clinic.”

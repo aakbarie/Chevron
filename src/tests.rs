@@ -134,7 +134,7 @@ impl Ui {
     fn settle(&mut self) {
         let start = Instant::now();
         self.frame(vec![]);
-        while self.app.busy > 0 || self.app.dial.is_some() || self.app.memory.busy() || self.app.team_is_busy() || self.app.board_is_busy() || self.app.overview_is_busy() || self.app.services_are_busy() || self.app.git_is_busy() || self.app.search_is_busy() || self.app.help_is_busy() || self.app.errands.busy() || self.previewing() {
+        while self.app.busy > 0 || self.app.dial.is_some() || self.app.memory.busy() || self.app.team_is_busy() || self.app.board_is_busy() || self.app.overview_is_busy() || self.app.services_are_busy() || self.app.git_is_busy() || self.app.search_is_busy() || self.app.requests.busy() || self.app.help_is_busy() || self.app.errands.busy() || self.previewing() {
             assert!(start.elapsed() < Duration::from_secs(60), "background work did not finish");
             // Each frame counts as a moment for messages that go away again, so long waits need longer pauses.
             std::thread::sleep(if start.elapsed() < Duration::from_millis(200) { Duration::from_millis(1) } else { Duration::from_millis(25) });
@@ -2099,7 +2099,7 @@ fn smoke_the_history_at_every_size() {
     let root = ui.at("Flu Watch");
     ui.app.past.history = Some(History { folder: ui.dir.0.join("History") });
     let long = "word ".repeat(200);
-    let entry = |i: usize| history::Entry { when: format!("2026-{:02}-11T09:30:00-08:00", 1 + i % 12), root: root.clone(), agent: long.clone(), task: Some(("FW-1".into(), long.clone())), sort: [history::Sort::Change, history::Sort::NewFile, history::Sort::Note, history::Sort::Plan][i % 4], name: format!("{}/{i}.R", long.trim()), why: vec![long.clone(); 2], added: 5_000, removed: i, lines: (0..50).map(|n| (['=', '+', '-', '~', '?'][n % 5], n, long.clone())).collect(), checks: Some(long.clone()), decision: [history::Decision::Accepted, history::Decision::Rejected, history::Decision::Unfit(long.clone())][i % 3].clone(), by: "Ana".into() };
+    let entry = |i: usize| history::Entry { when: format!("2026-{:02}-11T09:30:00-08:00", 1 + i % 12), root: root.clone(), agent: long.clone(), task: Some(("FW-1".into(), long.clone())), meets: vec![long.clone()], sort: [history::Sort::Change, history::Sort::NewFile, history::Sort::Note, history::Sort::Plan][i % 4], name: format!("{}/{i}.R", long.trim()), why: vec![long.clone(); 2], added: 5_000, removed: i, lines: (0..50).map(|n| (['=', '+', '-', '~', '?'][n % 5], n, long.clone())).collect(), checks: Some(long.clone()), decision: [history::Decision::Accepted, history::Decision::Rejected, history::Decision::Unfit(long.clone())][i % 3].clone(), by: "Ana".into() };
     for count in [0, 300] {
         for size in [vec2(1400.0, 900.0), vec2(720.0, 460.0), vec2(300.0, 200.0), vec2(80.0, 60.0), vec2(3840.0, 2160.0)] {
             ui.size = size;
@@ -3830,7 +3830,7 @@ fn the_sheet_asks_for_exactly_what_is_needed() {
     ui.click("Open");
     assert_eq!(ui.titles(), ["lib.rs"]);
     // A folder: files are not offered, and the one on show is good enough.
-    for pick in [Pick::Folder, Pick::Notes, Pick::Projects, Pick::Home, Pick::Team] {
+    for pick in [Pick::Folder, Pick::Notes, Pick::Projects, Pick::Home, Pick::Team, Pick::Rules] {
         ui.app.pick = Some(pick);
         ui.settle();
         ui.app.browse(&ctx, Which::Sheet, ui.dir.0.to_string_lossy().into_owned());
@@ -6650,4 +6650,337 @@ fn a_project_without_tests_is_left_in_peace() {
     ui.count_becomes("1\n");
     ui.wait_for(|ui| ui.app.agents.tasks[0].checks.has_tests == Some(false));
     assert!(!ui.sees("Not tested yet.") && !ui.sees("Run Tests") && asked.lock().unwrap().len() == 1);
+}
+
+// ---- Requests
+
+const ASKED: &str = "RQ-20261225-101500-3fa9";
+
+impl Ui {
+    /// A project in Chevron's folder is open, and the rules for requests are pretend.
+    fn with_requests() -> (Self, crate::requests::tests::Pretend) {
+        let mut ui = Self::empty();
+        ui.make("Projects/Weekly Report/README.md", "# Weekly Report\n");
+        ui.app.open_folder(&ui.ctx, ui.at("Projects/Weekly Report"));
+        ui.settle();
+        let rules = crate::requests::tests::Pretend::new(ui.dir.0.join("Requests"));
+        ui.app.requests.ask = Some(rules.ask());
+        ui.app.settings.name = Some("Sam Rivera".into());
+        ui.app.show_requests(&ui.ctx.clone());
+        ui.settle();
+        (ui, rules)
+    }
+
+    /// Click something, wherever it is on a long page.
+    fn click_below(&mut self, label: &str) {
+        let size = std::mem::replace(&mut self.size, vec2(1280.0, 6000.0));
+        self.settle();
+        self.click(label);
+        self.size = size;
+        self.settle();
+    }
+}
+
+#[test]
+fn a_request_goes_all_the_way_to_the_board() {
+    let (mut ui, rules) = Ui::with_requests();
+    assert!(ui.sees("Requests") && ui.sees_part("Nobody has asked for anything yet"));
+    ui.click("New Request");
+    // Nobody can skip what is needed, and only hears about it when they try.
+    assert!(!ui.sees_part("at least a couple of sentences"));
+    ui.click("Continue");
+    assert!(ui.sees_part("at least a couple of sentences"));
+    ui.typing("Our weekly report has no languages in it. Somebody copies them every Monday.");
+    ui.app.requests.unfinished.form.as_mut().unwrap().requester = "Alex Morgan".into();
+    ui.click("Continue");
+    ui.typing("A report that has each language in it.");
+    ui.ctrl(Key::Enter);
+    ui.click("Other");
+    ui.click("Continue");
+    assert!(ui.sees_part("Please fill in: Which one."));
+    ui.click("Member Services");
+    ui.click("Continue");
+    ui.click("Spreadsheets");
+    ui.click("Email");
+    ui.click("Continue");
+    // This one can stay empty.
+    ui.click("Continue");
+    ui.typing("Nobody");
+    ui.click("Continue");
+    assert!(ui.sees_part("Is everything right?") && ui.sees("Email, Spreadsheets") && ui.sees("No answer"));
+    // The rules know more about answers than this page.
+    ui.click("Submit Request");
+    assert!(ui.sees("Nobody is not a name."));
+    ui.app.requests.unfinished.form.as_mut().unwrap().answers.get_mut("Q4").unwrap().value = vec!["Sam Rivera".into()];
+    ui.click("Continue");
+    ui.click("Submit Request");
+
+    // It was drafted right away, and is on show.
+    assert!(ui.app.requests.unfinished.form.is_none() && ui.sees_part("Requirements") && ui.sees("The weekly report must show each caller's language."));
+    let request = rules.file(ASKED);
+    assert_eq!((request["requester"].as_str(), request["answers"]["Q2"]["value"].to_string()), (Some("Alex Morgan"), r#"["Email","Spreadsheets"]"#.into()));
+    assert!(ui.sees_part("3 requirements still need a decision.") && ui.sees("REQ-003  ·  Functional  ·  High  ·  Nobody asked for this"));
+    ui.click("Confirm the 2 That Come from the Request");
+    assert!(ui.sees_part("One requirement still needs a decision."), "what nobody asked for needs a decision of its own");
+    ui.click_below("Reject REQ-003");
+    ui.app.requests.editing.push("REQ-001".into());
+    ui.settle();
+    let field = ui.place("The weekly report must show each caller's language.");
+    ui.click_at(field.center());
+    ui.press(Modifiers::COMMAND | Modifiers::CTRL, Key::A);
+    ui.typing("The report must show the language of each caller.");
+    ui.click_below("Approve Request");
+
+    let request = rules.file(ASKED);
+    assert_eq!((request["status"].as_str(), request["approval"]["by"].as_str()), (Some("approved"), Some("Sam Rivera")));
+    let said = |i: usize| request["draft"]["requirements"][i]["decision"].as_str().unwrap().to_owned();
+    assert_eq!([said(0), said(1), said(2)], ["confirmed", "confirmed", "rejected"]);
+    assert_eq!(request["draft"]["requirements"][0]["statement"], "The report must show the language of each caller.");
+    // The plan was written without another click.
+    assert!(ui.sees("2. Show the languages") && ui.app.requests.unfinished.reviews.is_empty());
+    assert!(ui.sees("Add the languages to the weekly report"), "agents see the name, so it has nobody's own words");
+    ui.app.requests.name = Some("Languages".into());
+    ui.click_below("Put on the Board of Weekly Report");
+    assert!(ui.app.planning.shown && ui.sees_part("WR-4"));
+    let task = ui.disk("Projects/Weekly Report/board/WR-4.md");
+    assert!(task.contains(&format!("meets: {ASKED}/REQ-001, {ASKED}/REQ-002\n")) && task.contains("after: WR-3"), "{task}");
+    assert!(ui.disk("Projects/Weekly Report/board/WR-1-spec.md").contains("REQ-001: The report must show the language of each caller."));
+    assert_eq!(rules.file(ASKED)["events"].as_array().unwrap().last().unwrap()["detail"], "WR-1 in Weekly Report");
+
+    // The way back: every requirement knows its tasks, and how far they are.
+    ui.app.show_requests(&ui.ctx.clone());
+    ui.settle();
+    assert!(ui.sees("This is on the board of Weekly Report as WR-1. 0 of 3 tasks done.") && !ui.sees_part("Put on the Board"), "{:?}", ui.nodes);
+    assert!(ui.sees("WR-4 Show the languages  ·  To Do"));
+    ui.click("WR-4 Show the languages  ·  To Do");
+    assert!(ui.app.planning.shown && matches!(&ui.app.dialog, Some(Dialog::Card(card)) if card.item.key == "WR-4"));
+    // And back again, also from a task that only prepares something.
+    ui.click("REQ-001, REQ-002 of RQ-20261225-101500-3fa9");
+    assert!(ui.app.requests.shown && ui.app.dialog.is_none() && ui.sees("This is on the board of Weekly Report as WR-1. 0 of 3 tasks done."));
+    assert_eq!(ui.app.request_of("WR-3").as_deref(), Some(ASKED));
+}
+
+#[test]
+fn nobody_approves_their_own_request() {
+    let (mut ui, rules) = Ui::with_requests();
+    rules.put_drafted(ASKED);
+    ui.app.settings.name = Some("alex morgan".into());
+    ui.app.show_requests(&ui.ctx.clone());
+    ui.settle();
+    ui.app.requests.open = Some(ASKED.into());
+    ui.settle();
+    assert_eq!(ui.app.reviewer(&ui.app.requests.get(ASKED).unwrap().clone()), "", "their own name is not even offered");
+    ui.click("Confirm the 2 That Come from the Request");
+    ui.click_below("Confirm REQ-003");
+    assert!(ui.sees("Enter your name."));
+    ui.app.requests.unfinished.reviews.get_mut(ASKED).unwrap().reviewer = Some("Alex Morgan".into());
+    ui.settle();
+    assert!(ui.sees("Alex Morgan asked for this, so somebody else has to approve it."));
+    ui.click_below("Approve Request");
+    ui.click_below("Save Decisions");
+    assert_eq!(rules.file(ASKED)["status"], "drafted");
+    assert!(rules.asked.lock().unwrap().iter().all(|q| q["verb"] != "review"));
+}
+
+#[test]
+fn decisions_are_only_about_what_was_on_show() {
+    let (mut ui, rules) = Ui::with_requests();
+    rules.put_drafted(ASKED);
+    ui.app.show_requests(&ui.ctx.clone());
+    ui.settle();
+    ui.click("Our weekly report has no languages in it., Waits for a decision");
+    ui.click("Confirm the 2 That Come from the Request");
+    ui.click_below("Confirm REQ-003");
+    // Somebody changes it in the browser, and nobody has seen that here yet.
+    let mut file = rules.file(ASKED);
+    file["draft"]["requirements"][2]["statement"] = "The report must be pink.".into();
+    file["events"].as_array_mut().unwrap().push(serde_json::json!({"at": "", "type": "review_saved", "actor": "Kim", "detail": ""}));
+    rules.put(&file);
+    ui.click_below("Approve Request");
+    assert!(ui.app.notice.as_ref().is_some_and(|n| n.error && n.text.contains("Somebody else has changed this request")));
+    assert_eq!(rules.file(ASKED)["status"], "drafted");
+    // Now it is on show, and needs a decision of its own. The others still count.
+    assert!(ui.sees("The report must be pink.") && ui.sees("One requirement still needs a decision."));
+    ui.click_below("Reject REQ-003");
+    ui.click_below("Save Decisions");
+    assert_eq!(rules.file(ASKED)["draft"]["requirements"][2]["decision"], "rejected");
+    assert!(ui.app.requests.unfinished.reviews.is_empty());
+}
+
+#[test]
+fn a_request_can_get_a_project_of_its_own() {
+    let (mut ui, rules) = Ui::with_requests();
+    rules.put_drafted(ASKED);
+    let ask = rules.ask();
+    let choose = |d: &str| serde_json::json!({"decision": d, "statement": "x", "note": ""});
+    ask(&serde_json::json!({"verb": "review", "id": ASKED, "events": 2, "reviewer": "Sam", "approve": true, "decisions": {"REQ-001": choose("confirmed"), "REQ-002": choose("confirmed"), "REQ-003": choose("rejected")}})).unwrap();
+    ui.app.run(&ui.ctx.clone(), Command::CloseFolder);
+    ui.app.show_requests(&ui.ctx.clone());
+    ui.settle();
+    ui.click("Our weekly report has no languages in it., Has no plan yet");
+    ui.click("Write the Plan");
+    ui.app.requests.name = Some("Languages".into());
+    ui.click_below("New Project…");
+    assert!(matches!(&ui.app.dialog, Some(Dialog::Project(d)) if d.name == "Languages" && d.about == "Add the languages to the weekly report."));
+    // Whoever thinks better of it finds nothing on the next board.
+    ui.press(Modifiers::NONE, Key::Escape);
+    ui.app.open_folder(&ui.ctx, ui.at("Projects/Weekly Report"));
+    ui.settle();
+    assert!(!ui.dir.0.join("Projects/Weekly Report/board").exists());
+    ui.app.show_requests(&ui.ctx.clone());
+    ui.settle();
+    ui.app.requests.name = Some("Languages".into());
+    ui.click_below("New Project…");
+    ui.click("Create Project");
+    ui.settle();
+    assert!(ui.app.planning.shown && ui.app.planning.root.ends_with("Languages"));
+    assert!(ui.disk("Projects/Languages/board/LAN-1.md").contains(&format!("meets: {ASKED}\n")));
+
+    // What is approved is never changed. A new request says which one it is about, and knows the old answers.
+    ui.app.show_requests(&ui.ctx.clone());
+    ui.settle();
+    ui.click_below("Ask for a Change");
+    let form = ui.app.requests.unfinished.form.as_ref().unwrap();
+    assert_eq!((form.follows.as_deref(), form.answers["Q4"].value.as_slice(), form.problem.as_str()), (Some(ASKED), ["Sam Rivera".to_owned()].as_slice(), ""));
+}
+
+#[test]
+fn nothing_runs_in_a_folder_before_the_user_agrees() {
+    let mut ui = Ui::empty();
+    ui.make("Other/README.md", "x");
+    for file in ["instrument.R", "storage.R", "review.R", "plan.R"] {
+        ui.make(&format!("Rules/R/{file}"), "stop('this must not run')\n");
+    }
+    ui.make("Rules/config/org.csv", "x");
+    ui.app.run(&ui.ctx.clone(), Command::ShowRequests);
+    ui.settle();
+    ui.click("Choose Folder…");
+    assert_eq!(ui.asked_for(), Some(Pick::Rules));
+    ui.app.picker = None;
+    let choose = |ui: &mut Ui, name: &str| {
+        let path = ui.at(name);
+        ui.app.use_pick(&ui.ctx.clone(), Pick::Rules, Some(path), false);
+        ui.settle();
+    };
+    choose(&mut ui, "Other");
+    assert!(ui.sees_part("There are no rules for requests in Other.") && ui.app.settings.requests.is_none());
+    choose(&mut ui, "Rules");
+    ui.app.requests.setup.as_mut().unwrap().programs = vec!["/nothing/here/R".into(), "/nothing/there/R".into()];
+    ui.settle();
+    assert!(ui.sees("Use the rules in Rules?") && ui.app.settings.requests.is_none() && ui.app.settings.programs.is_empty());
+    ui.click("/nothing/there/R");
+    ui.click("Use This Folder");
+    assert_eq!(ui.app.settings.requests, Some(ui.at("Rules")));
+    assert_eq!(ui.app.settings.program_near(Language::R, &ui.at("Rules")).as_deref(), Some("/nothing/there/R"));
+    assert!(ui.sees("The rules do not work") && ui.sees("Try Again"));
+}
+
+#[test]
+#[ignore = "starts the installed R with the rules in ../req_auto"]
+fn the_real_rules_in_the_window() {
+    let mut ui = Ui::empty();
+    crate::requests::tests::real_rules(&ui.dir.0.join("Rules"));
+    ui.app.show_requests(&ui.ctx.clone());
+    ui.settle();
+    let rules = ui.at("Rules");
+    ui.app.use_pick(&ui.ctx.clone(), Pick::Rules, Some(rules), false);
+    ui.settle();
+    ui.click("Use This Folder");
+    assert!(ui.sees("The model is switched off, so fixed rules draft the requirements."), "{:?} {:?}", ui.app.requests.trouble, ui.nodes);
+    ui.click("New Request");
+    ui.typing("Our weekly report has no languages in it. Somebody copies them in by hand every Monday.");
+    ui.app.requests.unfinished.form.as_mut().unwrap().requester = "Alex Morgan".into();
+    ui.click("Continue");
+    ui.typing("I wish the report had each language in it.");
+    ui.click("Continue");
+    let office = ui.app.requests.office.clone().unwrap();
+    for question in &office.questions {
+        assert!(ui.sees(&question.text), "{} is on show", question.text);
+        let form = ui.app.requests.unfinished.form.as_mut().unwrap();
+        let answer = question.options.iter().find(|o| !question.detail_for.contains(o)).cloned().unwrap_or_else(|| "Sam Rivera copies it by hand each week.".into());
+        form.answers.insert(question.id.clone(), crate::requests::Answer { value: vec![answer], detail: String::new() });
+        ui.settle();
+        ui.click("Continue");
+    }
+    ui.click_below("Submit Request");
+    assert!(ui.app.requests.unfinished.form.is_none(), "{:?}", ui.app.requests.unfinished.form);
+    assert!(ui.sees("Requirements") && ui.sees("Confirm REQ-001"), "{:?}", ui.nodes);
+    assert_eq!(ui.app.requests.shelf.all[0].status, crate::requests::Status::Drafted);
+}
+
+#[test]
+fn an_unfinished_request_waits_for_its_writer() {
+    let (mut ui, _) = Ui::with_requests();
+    let file = ui.dir.0.join("Unfinished/unfinished.json");
+    ui.app.requests.remember(Some(file.clone()));
+    ui.click("New Request");
+    ui.typing("Too slow");
+    ui.press(Modifiers::NONE, Key::Escape);
+    ui.press(Modifiers::NONE, Key::Escape);
+    assert!(!ui.app.requests.writing);
+    ui.app.back();
+    ui.settle();
+    assert!(fs::read_to_string(&file).unwrap().contains("Too slow"), "leaving the page writes it down");
+    ui.app.show_requests(&ui.ctx.clone());
+    ui.settle();
+    ui.click("Continue Request");
+    assert!(ui.sees("Too slow"));
+    ui.click("Finish Later");
+    ui.click("Throw Away…");
+    ui.click("Keep It");
+    ui.click("Throw Away…");
+    ui.click("Throw It Away for Good");
+    assert!(ui.app.requests.unfinished.form.is_none() && ui.sees("New Request"));
+}
+
+#[test]
+fn smoke_requests_at_every_size() {
+    let (mut ui, rules) = Ui::with_requests();
+    let long = "very long words é日本 ".repeat(60);
+    for (i, status) in ["submitted", "drafting", "drafted", "approved", "approved"].iter().enumerate() {
+        let id = format!("RQ-2026122{i}-101500-3fa9");
+        rules.put_drafted(&id);
+        let mut file = rules.file(&id);
+        (file["status"], file["requester"], file["narrative"]["problem"]) = ((*status).into(), long.clone().into(), long.clone().into());
+        (file["draft"]["summary"], file["draft"]["note"], file["priority"]) = (long.clone().into(), long.clone().into(), long.clone().into());
+        for one in file["draft"]["requirements"].as_array_mut().unwrap() {
+            (one["statement"], one["flags"], one["type"]) = (long.clone().into(), serde_json::json!([long, long]), long.clone().into());
+        }
+        if i < 2 {
+            file["draft"] = serde_json::Value::Null;
+        }
+        if i == 4 {
+            file["approval"] = serde_json::json!({"by": long, "at": "nonsense"});
+            file["plan"] = serde_json::json!({"summary": long, "tasks": [{"title": long, "requirements": ["REQ-001", long]}]});
+        }
+        rules.put(&file);
+    }
+    fs::write(rules.data.join("RQ-20261221-101500-3fa9.progress.json"), r#"{"stage": 3, "label": "Comparing"}"#).unwrap();
+    fs::write(rules.data.join("RQ-20261229-101500-3fa9.json"), "half").unwrap();
+    let ctx = ui.ctx.clone();
+    ui.app.show_requests(&ctx);
+    ui.settle();
+    for size in [vec2(720.0, 460.0), vec2(1280.0, 800.0), vec2(3840.0, 2160.0), vec2(200.0, 120.0), vec2(60.0, 60.0)] {
+        ui.size = size;
+        ui.app.requests.open = None;
+        ui.settle();
+        for i in 0..5 {
+            ui.app.requests.open = Some(format!("RQ-2026122{i}-101500-3fa9"));
+            ui.app.requests.editing = vec!["REQ-001".into()];
+            ui.settle();
+        }
+        ui.app.write_request();
+        for page in 0..7 {
+            let form = ui.app.requests.unfinished.form.as_mut().unwrap();
+            (form.page, form.told, form.problem) = (page, true, long.repeat(page));
+            ui.settle();
+        }
+        ui.app.requests.writing = false;
+        ui.app.requests.trouble = Some(long.clone());
+        ui.settle();
+        ui.app.requests.setup = Some(crate::requests::Setup { root: long.clone(), programs: vec![long.clone(); 3], chosen: 1, trouble: None });
+        ui.settle();
+        ui.app.requests.setup = None;
+        ui.app.requests.trouble = None;
+    }
 }

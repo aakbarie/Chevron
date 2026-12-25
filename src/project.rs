@@ -36,6 +36,8 @@ pub struct Draft {
     pub kind: Kind,
     /// Create it in the team's folder.
     pub shared: bool,
+    /// The approved request that it is for. Its plan goes on the board right away.
+    pub request: Option<String>,
     /// Why it could not be copied.
     pub trouble: Option<String>,
 }
@@ -264,7 +266,7 @@ impl App {
         let news = self.projects != found;
         self.projects = found;
         self.know_projects(ctx);
-        if news && self.overview.shown {
+        if news && (self.overview.shown || self.requests.shown) {
             self.look_at_projects(ctx);
         }
     }
@@ -323,6 +325,7 @@ impl App {
                 self.look_for_projects(ctx);
                 // A project starts with what it should reach.
                 self.planning.next = true;
+                self.requests.next = draft.request;
                 self.open_folder(ctx, path);
             }
             Err(e) => {

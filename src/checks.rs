@@ -269,7 +269,7 @@ impl Brake {
 }
 
 /// Whether the value of this variable opens something. Code that an agent wrote has no use for it.
-fn is_key(name: &str) -> bool {
+pub fn is_key(name: &str) -> bool {
     let name = name.to_uppercase();
     ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "PASSPHRASE", "CREDENTIAL", "_KEY", "APIKEY", "_PAT", "_PWD", "CONNECTION_STRING"].iter().any(|word| name.contains(word))
 }
