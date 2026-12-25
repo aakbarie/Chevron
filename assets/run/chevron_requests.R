@@ -100,7 +100,10 @@ local({
         if (same_person(ask$reviewer, rec$requester)) refuse("The person who asked for it can't review or approve it.")
         rec <- apply_review(rec, ask$decisions, trimws(ask$reviewer))
         if (isTRUE(ask$approve)) {
-          problems <- approval_problems(rec, ask$reviewer)
+          # Newer rules also look at what was agreed for earlier requests, and at the one that this follows.
+          known <- function(name) exists(name, envir = globalenv(), mode = "function")
+          problems <- if (known("earlier_list")) approval_problems(rec, ask$reviewer, earlier_list(cfg, rec)) else approval_problems(rec, ask$reviewer)
+          if (known("follow_problems")) problems <- c(problems, follow_problems(cfg, rec))
           if (length(problems)) refuse(paste(problems, collapse = " "))
           rec <- approve_request(rec, trimws(ask$reviewer), org)
         }

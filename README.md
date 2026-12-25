@@ -310,7 +310,9 @@ The questions and the rules for drafting and approving are not part of Chevron. 
 
 **What is approved stays as it is.** To change something, press **Ask for a Change**. That is a new request, which names the old one.
 
-**What agents see:** the name, the tasks, the approved and rejected requirements with their notes, and the open questions. They don't get the request itself. Chevron leaves out a summary that quotes or names the person who asked. A requirement stays word for word, though, and those of the fixed rules often quote the request. Reword them before you approve.
+**What was agreed on.** With a req_auto that has them, each requirement has checks: a question that a person answers before the release, or an example with its answer. **Done when** shows them. You can't change them here, only in the browser app of req_auto. An approval is refused if a requirement has no check, if it quotes or names the person who asked, or if an example contradicts one from an earlier request.
+
+**What agents see:** the name, the tasks, the approved and rejected requirements with their notes, and the open questions. They don't get the request itself, or an example that is meant to stay hidden from them. Chevron leaves out a summary, a rejected requirement, a note or a question that quotes or names the person who asked. An approved requirement stays word for word, though. With an older req_auto, nothing stops you from approving one that quotes somebody, so reword it before you approve.
 
 **Limits:**
 
@@ -319,7 +321,7 @@ The questions and the rules for drafting and approving are not part of Chevron. 
 - There is no lock on the files. If the browser and Chevron save the same request within the same moment, the later one wins.
 - Requests are files in the data folder of req_auto. Chevron doesn't send them to anyone and doesn't make copies.
 
-**How far this is tested:** with the R rules of req_auto on macOS 27, and with made-up requests. One of them was drafted and planned by a 9B model on the same Mac, which took about two and a half minutes. Nobody has used it for a real request yet, and it has not been tried on Windows or Linux.
+**How far this is tested:** with the R rules of req_auto on macOS 27, also those with checks, and with made-up requests. One of them was drafted and planned by a 9B model on the same Mac, which took about two and a half minutes. Nobody has used it for a real request yet, and it has not been tried on Windows or Linux.
 
 ## Board
 

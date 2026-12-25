@@ -197,6 +197,25 @@ pub fn shorten(text: &str, most: usize) -> String {
     format!("{}…", part[..end].trim_end_matches(|c: char| c.is_ascii_punctuation() || c == ' '))
 }
 
+/// A check that was agreed on: a question for a person, or an example with its answer.
+fn check(one: &Value) -> String {
+    if one["kind"] != "example" {
+        let who = text(&one["who"]);
+        return if who.is_empty() { text(&one["question"]) } else { format!("{} ({who} answers this)", text(&one["question"])) };
+    }
+    let value = |v: &Value| match v {
+        Value::String(s) => format!("“{s}”"),
+        Value::Null => "nothing".into(),
+        other => other.to_string(),
+    };
+    let plain = |name: &str| name.replace('_', " ");
+    let given: Vec<String> = one["inputs"].as_object().into_iter().flatten().map(|(name, v)| format!("{} {}", plain(name), value(v))).collect();
+    let given = if given.is_empty() { String::new() } else { format!("with {}, ", given.join(", ")) };
+    let about = one["tolerance"].as_f64().filter(|t| *t > 0.0).map_or(String::new(), |_| format!(", give or take {}", one["tolerance"]));
+    let secret = if one["shown"] == false { " Agents don't get to see this example." } else { "" };
+    format!("Example for {}: {given}the answer is {}{about}.{secret}", plain(&text(&one["function"])), value(&one["expect"]))
+}
+
 impl Request {
     /// Read a file. `None` if it is not a request.
     pub fn parse(bytes: &[u8]) -> Option<Self> {
@@ -213,7 +232,11 @@ impl Request {
             why: text(&r["rationale"]),
             words: many(&r["employee_words"]),
             flags: many(&r["flags"]),
-            checks: each(&r["acceptance"], |a| format!("Given {}, when {}, then {}.", text(&a["given"]), text(&a["when"]), text(&a["then"]).trim_end_matches('.'))),
+            // What was drafted first stays in the file, also when the business owner has agreed on something else.
+            checks: match r["checks"].as_array() {
+                Some(agreed) => agreed.iter().map(check).collect(),
+                None => each(&r["acceptance"], |a| format!("Given {}, when {}, then {}.", text(&a["given"]), text(&a["when"]), text(&a["then"]).trim_end_matches('.'))),
+            },
             decision: Decision::of(&text(&r["decision"])),
             note: text(&r["review_note"]),
         };

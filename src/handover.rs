@@ -46,6 +46,14 @@ fn quotes(request: &Request, text: &str) -> bool {
     marked.chain(runs).any(|some| said.iter().any(|all| has(all, &some)))
 }
 
+/// A text for agents, or `instead` if it has the words of the person who asked.
+fn unless_quoted(request: &Request, text: &str, instead: &str) -> String {
+    if quotes(request, text) { instead.into() } else { text.into() }
+}
+
+/// Stands for words that agents do not get.
+const ASK: &str = "(This repeats the words of the person who asked, so ask the user.)";
+
 /// What it is about, in one sentence. Agents see this, so it is empty if only the person's own words are there.
 pub fn about(request: &Request, plan: &Outline) -> String {
     let sentence = first_sentence(&plan.summary, 200);
@@ -75,9 +83,9 @@ pub fn ideas(request: &Request, plan: &Outline, name: &str) -> Vec<Idea> {
     asked.dedup();
     for (id, open) in asked.iter().filter_map(|n| question(*n)) {
         out.push(Idea {
-            id,
-            title: shorten(&format!("Decide: {}", open.question), TITLE),
-            text: [open.question.as_str(), &open.why, "Only a person can answer this. Work that depends on it waits until this is done."].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n"),
+            id: id.clone(),
+            title: shorten(&format!("Decide: {}", unless_quoted(request, &open.question, &format!("{id} of the request"))), TITLE),
+            text: [unless_quoted(request, &open.question, ASK).as_str(), &unless_quoted(request, &open.why, ""), "Only a person can answer this. Work that depends on it waits until this is done."].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n"),
             done_when: vec!["The answer is written here as a comment".into()],
             part_of: Some("epic".into()),
             who: Some(if open.owner.is_empty() { "Business owner".into() } else { open.owner.clone() }),
@@ -113,8 +121,11 @@ pub fn ideas(request: &Request, plan: &Outline, name: &str) -> Vec<Idea> {
 /// who asked had said in their own words.
 pub fn page(request: &Request, plan: &Outline, name: &str) -> String {
     let some = |decision: Decision| request.requirements.iter().filter(move |r| r.decision == decision);
-    let line = |r: &Requirement| format!("{}: {}{}", r.id, r.statement, if r.note.is_empty() { String::new() } else { format!(" Note: {}", r.note) });
-    let mut open: Vec<String> = request.open.iter().map(|o| if o.owner.is_empty() { o.question.clone() } else { format!("{} ({})", o.question, o.owner) }).collect();
+    let note = |r: &Requirement| Some(unless_quoted(request, &r.note, "")).filter(|n| !n.is_empty()).map_or(String::new(), |n| format!(" Note: {n}"));
+    let line = |r: &Requirement| format!("{}: {}{}", r.id, r.statement, note(r));
+    // Nobody has approved this wording, so it may still be that of the person who asked.
+    let rejected = |r: &Requirement| format!("{}: {}{}", r.id, unless_quoted(request, &r.statement, ASK), note(r));
+    let mut open: Vec<String> = request.open.iter().map(|o| (unless_quoted(request, &o.question, ASK), &o.owner)).map(|(q, owner)| if owner.is_empty() { q } else { format!("{q} ({owner})") }).collect();
     let (quoted, plain): (Vec<&String>, Vec<&String>) = plan.discovery.iter().partition(|d| quotes(request, d));
     open.extend(plain.iter().map(|d| format!("To find out first: {d}")));
     if !quoted.is_empty() {
@@ -126,7 +137,7 @@ pub fn page(request: &Request, plan: &Outline, name: &str) -> String {
     let answers = [
         format!("{}\n", summary.map_or("To meet the approved requirements below.", String::as_str)),
         format!("These requirements of request {} are approved. Their wording is binding.\n\n{}", request.id, list(some(Decision::Confirmed).map(line))),
-        or_nothing(list(some(Decision::Rejected).map(line))),
+        or_nothing(list(some(Decision::Rejected).map(rejected))),
         or_nothing(list(open)),
     ];
     let mut out = format!("# {}\n", shorten(name.trim(), TITLE));

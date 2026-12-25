@@ -207,6 +207,28 @@ fn choices_that_exclude_each_other() {
 }
 
 #[test]
+fn checks_are_those_that_were_agreed_on() {
+    let mut value = drafted(ID);
+    value["draft"]["requirements"][0]["checks"] = json!([
+        {"id": "A1", "kind": "person", "who": "Compliance", "question": "Is this so? Nothing is missing."},
+        {"id": "A2", "kind": "example", "function": "gross_pay", "inputs": {"hours": 45, "night_shift": true, "state": "CA", "bonus": null}, "expect": 2280, "tolerance": 0.005, "shown": true},
+        {"id": "A3", "kind": "example", "function": "gross_pay", "inputs": {"hours": 1}, "expect": "none", "shown": false},
+    ]);
+    value["draft"]["requirements"][1]["checks"] = json!([]);
+    let request = Request::parse(value.to_string().as_bytes()).unwrap();
+    assert_eq!(
+        request.requirements[0].checks,
+        [
+            "Is this so? Nothing is missing. (Compliance answers this)",
+            "Example for gross pay: with bonus nothing, hours 45, night shift true, state “CA”, the answer is 2280, give or take 0.005.",
+            "Example for gross pay: with hours 1, the answer is “none”. Agents don't get to see this example.",
+        ]
+    );
+    assert!(request.requirements[1].checks.is_empty(), "the owner took them away");
+    assert_eq!(request.requirements[2].checks.len(), 1, "older requests have only the first draft of them");
+}
+
+#[test]
 fn an_approved_request_becomes_an_epic_with_tasks() {
     let dir = TempDir::new();
     let root = dir.0.to_string_lossy().into_owned();
@@ -248,6 +270,22 @@ fn an_approved_request_becomes_an_epic_with_tasks() {
     let page = handover::page(&quoting, &plan, "x");
     assert!(page.contains("To meet the approved requirements below.\n") && page.contains("- To find out first: Which table has the languages\n") && page.contains("ask the user"), "{page}");
     assert!(!page.contains("no languages in it") && !page.contains("copies them") && !page.contains("Alex"), "{page}");
+
+    // Nobody has approved the wording of what was rejected, of notes and of open questions.
+    let mut quoting = request.clone();
+    quoting.requirements[2].statement = "Staff must be able to do this: “Somebody copies them every Monday”".into();
+    quoting.requirements[2].note = "Alex Morgan can wait".into();
+    quoting.requirements[0].note = "As in: our weekly report has no languages in it".into();
+    quoting.open[0].question = "Why has “our weekly report has no languages in it” never come up?".into();
+    let plan = quoting.plan.clone().unwrap();
+    let mut all = handover::page(&quoting, &plan, "x");
+    assert!(all.contains("- REQ-003: (This repeats the words of the person who asked, so ask the user.)\n") && all.contains("so ask the user.) (Requester)\n"), "{all}");
+    let ideas = handover::ideas(&quoting, &plan, "x");
+    assert_eq!(ideas[1].title, "Decide: question 1 of the request");
+    all.extend(ideas.iter().map(|i| format!("{} {}\n", i.title, i.text)));
+    for said in ["copies them", "no languages in it", "Alex"] {
+        assert!(!all.contains(said), "{said}: {all}");
+    }
 
     let twice = handover::place(&root, &request, "Again").unwrap_err();
     assert!(twice.contains(&keys[0]), "{twice}");
@@ -371,8 +409,24 @@ fn the_real_rules() {
     let request = read();
     assert!(request.status == Status::Drafted && !request.requirements.is_empty() && request.requirements.iter().all(|r| r.decision == Decision::Pending && !r.checks.is_empty()));
     assert_eq!(office.approver(&request).as_deref(), Some("Sam Rivera"));
-    let decisions: serde_json::Map<String, Value> = request.requirements.iter().enumerate().map(|(i, r)| (r.id.clone(), json!({"decision": if i == 1 { "rejected" } else { "confirmed" }, "statement": r.statement, "note": if i == 1 { "Not now — später" } else { "" }}))).collect();
+    // The second one is rejected. The first has an example that agents must not see.
+    let example = |answer: u32| json!({"kind": "example", "function": "calls_without_language", "inputs": {"calls": 73019}, "expect": answer, "shown": false});
+    let decide = |request: &Request, answer: u32, first: &str| -> Value {
+        let one = |(i, r): (usize, &Requirement)| {
+            let mut out = json!({"decision": if i == 1 { "rejected" } else { "confirmed" }, "statement": if i == 0 { first } else { &r.statement }, "note": if i == 1 { "Not now — später" } else { "" }});
+            if i == 0 {
+                out["checks"] = json!([example(answer)]);
+            }
+            (r.id.clone(), out)
+        };
+        Value::Object(request.requirements.iter().enumerate().map(one).collect())
+    };
+    let new = "The weekly report must show the language of each caller.";
+    let decisions = decide(&request, 58246, new);
     let review = |events: usize, who: &str| ask(&json!({"verb": "review", "id": id, "events": events, "reviewer": who, "decisions": decisions, "approve": true}));
+    let as_drafted = ask(&json!({"verb": "review", "id": id, "events": request.events.len(), "reviewer": "Sam Rivera", "decisions": decide(&request, 58246, &request.requirements[0].statement), "approve": true}));
+    assert!(as_drafted.unwrap_err().contains("still quotes or names the employee"));
+    assert_eq!(read().events.len(), request.events.len(), "nothing was saved");
     assert!(review(1, "Sam Rivera").unwrap_err().contains("Somebody else"));
     assert!(review(request.events.len(), "alex morgan").unwrap_err().contains("can't"));
     assert!(ask(&json!({"verb": "plan", "id": id})).is_err());
@@ -394,8 +448,25 @@ fn the_real_rules() {
     // The wording of a requirement is what somebody approved. Around it, nobody is quoted.
     let around: String = page.lines().filter(|l| !l.starts_with("- REQ-")).collect();
     assert!(!around.contains('“') && !around.contains("copies") && !around.contains("Alex"), "{page}");
+    assert!(request.requirements[0].checks[0].contains("58246"), "people see the example");
+    let mut left = vec![PathBuf::from(&project)];
+    while let Some(place) = left.pop() {
+        if place.is_dir() {
+            left.extend(fs::read_dir(&place).unwrap().map(|e| e.unwrap().path()));
+        } else {
+            let text = String::from_utf8_lossy(&fs::read(&place).unwrap()).into_owned();
+            assert!(!text.contains("73019") && !text.contains("58246"), "{} gives it away: {text}", place.display());
+        }
+    }
     ask(&json!({"verb": "note", "id": id, "event": PLACED, "who": "Sam Rivera", "detail": format!("{} in Project", keys[0])})).unwrap();
     assert_eq!(read().placed().count(), 1);
+    // A later request cannot be approved here with an answer that contradicts what was agreed before.
+    let later = text(&submit(&Form { follows: Some(id.clone()), ..form.clone() })["id"]);
+    ask(&json!({"verb": "draft", "id": later})).unwrap();
+    let again = Shelf::load(&office.data, &Shelf::default()).all.iter().find(|r| r.id == later).unwrap().clone();
+    let approve = |answer: u32| ask(&json!({"verb": "review", "id": later, "events": again.events.len(), "reviewer": "Sam Rivera", "decisions": decide(&again, answer, new), "approve": true}));
+    assert!(approve(1).unwrap_err().contains("different answers"));
+    approve(58246).unwrap();
     // Somebody changed what the person who asked had said.
     let file = Path::new(&office.data).join(format!("{id}.json"));
     fs::write(&file, fs::read_to_string(&file).unwrap().replace("every Monday", "every Friday")).unwrap();

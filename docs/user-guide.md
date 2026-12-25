@@ -108,7 +108,7 @@ To begin the work:
 
 Later, the page of the request shows how far the tasks for each requirement are. To change something that is approved, select **Ask for a Change**.
 
-Agents see the tasks and the requirements. If a requirement quotes somebody, reword it before you approve it.
+Agents see the tasks and the requirements. If a requirement quotes somebody, reword it before you approve it. Newer rules refuse the approval until you do.
 
 ## How to plan the work
 
