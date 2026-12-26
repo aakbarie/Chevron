@@ -106,6 +106,14 @@ To begin the work:
 2. On the left, select **Requests**, and then the request.
 3. Select the blue button with the name of your project. The board opens with the new tasks.
 
+What was approved is in the project now too, in the folder `delivery`. Leave that file as it is. Slipway checks the app against it before a release.
+
+To let Slipway know about the request, once the project has a file named `slipway.toml`:
+
+1. On the left, select **Requests**, and then the request.
+2. Look at **Before a Release**. It says what is still missing.
+3. Select **List It for Slipway**. If Slipway then says that it doesn't know `requests`, it is an older one and needs an update.
+
 Later, the page of the request shows how far the tasks for each requirement are. To change something that is approved, select **Ask for a Change**.
 
 Agents see the tasks and the requirements. If a requirement quotes somebody, reword it before you approve it. Newer rules refuse the approval until you do.

@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 
 use crate::agent::inside;
 use crate::board::{self, Board, Idea, Item, State};
+use crate::delivery;
 use crate::explorer::name_of;
 use crate::guide;
 use crate::machine::Machine;
@@ -459,6 +460,7 @@ impl Server {
 
     fn propose_edit(&self, to: &To, given: &Value) -> Said {
         let name = self.file(given)?;
+        may_change(&name)?;
         self.flow.may(to, self.name(), &name).map_err(|r| r.why)?;
         if dataflow::sort(&name) == Sort::Notebook {
             return Err("Notebooks can be read here, but not changed.".into());
@@ -640,8 +642,17 @@ pub fn file_in(root: &str, asked: &str) -> Result<String, String> {
     Ok(name)
 }
 
+/// What the business owner agreed to is not for an agent to change, and a user should not have to notice that it tries.
+fn may_change(name: &str) -> Result<(), String> {
+    if delivery::is_agreed(name) {
+        return Err(format!("{name} is about what the business owner agreed to, so it stays as it is. If it seems wrong, tell the user. A change needs a new request."));
+    }
+    Ok(())
+}
+
 /// Whether an agent may propose a whole file with this name. Returns whether there is one already.
 pub fn may_propose(flow: &Flow, to: &To, root: &str, name: &str) -> Result<bool, String> {
+    may_change(name)?;
     let there = Path::new(root).join(name).exists();
     if !there && !crate::agent::hidden(name).is_empty() {
         return Err("The name of a new file can't have characters that don't show.".into());
@@ -933,6 +944,29 @@ mod tests {
         let desk = Desk::new();
         let why = desk.tool("propose_file", json!({ "path": "scripts/lo\u{200b}ad.R", "text": "1\n", "why": "Test" })).unwrap_err();
         assert!(why.contains("characters that don't show") && desk.letters().is_empty(), "{why}");
+    }
+
+    #[test]
+    fn what_was_agreed_is_kept_from_agents_and_stays_as_it_is() {
+        const ID: &str = "RQ-20261225-101500-3fa9";
+        let desk = Desk::new();
+        let (file, tests) = (delivery::file_for(ID), delivery::tests_for(ID));
+        for (name, text) in [(&file, "{\"expect\": 3696}\n"), (&tests, "test_that('45 hours are 2160', 1)\n")] {
+            let path = desk.dir.0.join("Flu").join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        assert!(desk.tool("read_file", json!({ "path": tests })).unwrap()[0].contains("2160"), "these are for agents");
+        assert!(desk.tool("read_file", json!({ "path": file })).is_err());
+        for wanted in ["3696", "expect"] {
+            assert!(desk.tool("search_files", json!({ "text": wanted })).unwrap().concat().contains("Nothing was found"));
+        }
+        for name in [file, tests.clone(), delivery::file_for("RQ-20261226-101500-3fa9"), "Delivery/rq-20261225-101500-3fa9.json".into()] {
+            let why = desk.tool("propose_file", json!({ "path": name, "text": "x\n", "why": "Test" })).unwrap_err();
+            assert!(why.contains("stays as it is"), "{name}: {why}");
+        }
+        assert!(desk.tool("propose_edit", json!({ "path": tests, "old_text": "2160", "new_text": "2280", "why": "Test" })).unwrap_err().contains("new request"));
+        assert!(desk.letters().is_empty());
     }
 
     #[test]

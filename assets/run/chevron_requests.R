@@ -52,6 +52,8 @@ local({
       cfg$embed_model <- ""
     }
     progress <- function(id) function(stage, label) write_progress(cfg, id, stage, label)
+    # Older rules do not have everything.
+    known <- function(name) exists(name, envir = globalenv(), mode = "function")
 
     switch(ask$verb,
       about = {
@@ -101,7 +103,6 @@ local({
         rec <- apply_review(rec, ask$decisions, trimws(ask$reviewer))
         if (isTRUE(ask$approve)) {
           # Newer rules also look at what was agreed for earlier requests, and at the one that this follows.
-          known <- function(name) exists(name, envir = globalenv(), mode = "function")
           problems <- if (known("earlier_list")) approval_problems(rec, ask$reviewer, earlier_list(cfg, rec)) else approval_problems(rec, ask$reviewer)
           if (known("follow_problems")) problems <- c(problems, follow_problems(cfg, rec))
           if (length(problems)) refuse(paste(problems, collapse = " "))
@@ -124,6 +125,33 @@ local({
         }
         clear_progress(cfg, rec$id)
         list(id = rec$id)
+      },
+      # What was agreed for it, and for the earlier requests that it changes: files for the project of the app.
+      papers = {
+        rec <- open(cfg, ask$id)
+        if (!identical(rec$status, "approved")) refuse("Nothing is agreed before the request is approved.")
+        files <- lost <- list()
+        ended <- seen <- character(0)
+        while (known("has_handoff") && !is.null(rec)) {
+          seen <- c(seen, rec$id)
+          if (has_handoff(rec)) {
+            # An example that a later request has replaced would make a test fail for ever.
+            still <- rec
+            still$draft$requirements <- lapply(rec$draft$requirements, function(r) {
+              r$checks <- Filter(function(ch) !full_id(rec, r$id, ch$id) %in% ended, r[["checks"]] %||% list())
+              r
+            })
+            files <- c(files, list(list(id = rec$id, file = handoff_text(rec), seal = rec$approval$handoff_sha256, tests = tests_text(still))))
+          }
+          ended <- c(ended, chr(rec$replaces))
+          before <- rec$follows %||% ""
+          rec <- NULL
+          if (nzchar(before) && !before %in% seen) {
+            if (file.exists(request_path(cfg, before))) rec <- open(cfg, before) else lost <- c(lost, before)
+          }
+          if (!identical(rec$status, "approved")) rec <- NULL
+        }
+        list(id = ask$id, files = files, lost = lost)
       },
       # What happened to it outside, such as that it is on a board now.
       note = {

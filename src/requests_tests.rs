@@ -131,6 +131,15 @@ impl Pretend {
                 event(&mut file, "plan written", "a model", "");
                 self.put(&file);
             }
+            "papers" => {
+                let (mut files, mut next) = (Vec::new(), Some(id.to_owned()));
+                while let Some(id) = next {
+                    let file = self.file(&id);
+                    files.push(json!({"id": id, "file": file["approval"]["handoff"], "seal": file["approval"]["handoff_sha256"], "tests": "# 45 hours are 2280\n"}));
+                    next = file["follows"].as_str().map(str::to_owned);
+                }
+                return Ok(json!({"id": id, "files": files, "lost": []}));
+            }
             _ => {
                 let mut file = self.file(id);
                 let said = |name: &str| question[name].as_str().unwrap();
@@ -143,6 +152,19 @@ impl Pretend {
 }
 
 const ID: &str = "RQ-20261225-101500-3fa9";
+
+/// An approved request with two examples, one of which is kept from agents.
+pub fn agreed(id: &str, follows: Option<&str>) -> Value {
+    let mut file = drafted(id);
+    let example = |hours: u32, shown: bool| json!({"id": "A1", "kind": "example", "function": "pay", "inputs": {"hours": hours}, "expect": hours * 48, "shown": shown});
+    for one in file["draft"]["requirements"].as_array_mut().unwrap() {
+        (one["decision"], one["checks"]) = ("confirmed".into(), json!([example(45, true), example(77, false)]));
+    }
+    let handoff = json!({"request": id, "hidden": 77 * 48}).to_string();
+    (file["status"], file["follows"], file["plan"]) = ("approved".into(), follows.into(), plan());
+    file["approval"] = json!({"by": "Sam Rivera", "at": "2026-12-25T11:00:00-0800", "handoff_sha256": crate::delivery::seal(handoff.as_bytes()), "handoff": handoff});
+    file
+}
 
 fn approved() -> Request {
     let mut file = drafted(ID);
@@ -259,6 +281,14 @@ fn an_approved_request_becomes_an_epic_with_tasks() {
     assert!(spec::unanswered_of(page, &spec::QUESTIONS).is_empty());
     let brief = board.brief(show);
     assert!(brief.contains(&format!("Meets: {ID}/REQ-001, {ID}/REQ-002\n")) && brief.contains("REQ-002: The report must be complete every Monday at 8."), "{brief}");
+
+    // Agents learn about examples only if there are any, and about those that they do not get as well.
+    assert!(!page.contains("xamples"), "{page}");
+    let with = Request::parse(agreed(ID, None).to_string().as_bytes()).unwrap();
+    let page = handover::page(&with, with.plan.as_ref().unwrap(), "x");
+    assert!(page.contains(&format!("They are tests in tests/testthat/test-agreed-{ID}.R")) && page.contains("examples that agents don't get") && !page.contains("77") && !page.contains("3696"), "{page}");
+    let none = handover::page(&Request { kept: false, ..with.clone() }, with.plan.as_ref().unwrap(), "x");
+    assert!(none.contains("They are tests") && !none.contains("don't get"), "{none}");
 
     // Fixed rules sum up a request in the words of the person who asked, and so might a model.
     let mut quoting = request.clone();
@@ -409,18 +439,19 @@ fn the_real_rules() {
     let request = read();
     assert!(request.status == Status::Drafted && !request.requirements.is_empty() && request.requirements.iter().all(|r| r.decision == Decision::Pending && !r.checks.is_empty()));
     assert_eq!(office.approver(&request).as_deref(), Some("Sam Rivera"));
-    // The second one is rejected. The first has an example that agents must not see.
-    let example = |answer: u32| json!({"kind": "example", "function": "calls_without_language", "inputs": {"calls": 73019}, "expect": answer, "shown": false});
-    let decide = |request: &Request, answer: u32, first: &str| -> Value {
+    // The second one is rejected. The first has an example that agents must not see, and one that they may see.
+    let example = |calls: u32, answer: u32, shown: bool| json!({"kind": "example", "function": "calls_without_language", "inputs": {"calls": calls}, "expect": answer, "shown": shown});
+    let decide_with = |request: &Request, answer: u32, seen: u32, first: &str| -> Value {
         let one = |(i, r): (usize, &Requirement)| {
             let mut out = json!({"decision": if i == 1 { "rejected" } else { "confirmed" }, "statement": if i == 0 { first } else { &r.statement }, "note": if i == 1 { "Not now — später" } else { "" }});
             if i == 0 {
-                out["checks"] = json!([example(answer)]);
+                out["checks"] = json!([example(73019, answer, false), example(4100, seen, true)]);
             }
             (r.id.clone(), out)
         };
         Value::Object(request.requirements.iter().enumerate().map(one).collect())
     };
+    let decide = |request: &Request, answer: u32, first: &str| decide_with(request, answer, 3271, first);
     let new = "The weekly report must show the language of each caller.";
     let decisions = decide(&request, 58246, new);
     let review = |events: usize, who: &str| ask(&json!({"verb": "review", "id": id, "events": events, "reviewer": who, "decisions": decisions, "approve": true}));
@@ -449,11 +480,20 @@ fn the_real_rules() {
     let around: String = page.lines().filter(|l| !l.starts_with("- REQ-")).collect();
     assert!(!around.contains('“') && !around.contains("copies") && !around.contains("Alex"), "{page}");
     assert!(request.requirements[0].checks[0].contains("58246"), "people see the example");
+    // What was agreed arrives as it was approved, and only one file has what agents must not see.
+    let deliver = |id: &str| ask(&json!({"verb": "papers", "id": id})).and_then(|a| delivery::Papers::parse(&a)).and_then(|p| p.put(&project, false));
+    deliver(&id).unwrap();
+    let kept = Path::new(&project).join(delivery::file_for(&id));
+    let agreed: Value = serde_json::from_slice(&fs::read(&kept).unwrap()).unwrap();
+    assert_eq!(delivery::Delivery::load(&project).files.get(&id), request.seal.as_ref());
+    assert!(request.shown && request.kept && agreed["requirements"][0]["checks"][0]["expect"] == 58246, "{agreed}");
+    let tests = || fs::read_to_string(Path::new(&project).join(delivery::tests_for(&id))).unwrap();
+    assert!(tests().contains("calls_without_language(calls = 4100)") && tests().contains("3271") && page.contains(&delivery::tests_for(&id)) && page.contains("agents don't get"), "{}", tests());
     let mut left = vec![PathBuf::from(&project)];
     while let Some(place) = left.pop() {
         if place.is_dir() {
             left.extend(fs::read_dir(&place).unwrap().map(|e| e.unwrap().path()));
-        } else {
+        } else if place != kept {
             let text = String::from_utf8_lossy(&fs::read(&place).unwrap()).into_owned();
             assert!(!text.contains("73019") && !text.contains("58246"), "{} gives it away: {text}", place.display());
         }
@@ -466,7 +506,21 @@ fn the_real_rules() {
     let again = Shelf::load(&office.data, &Shelf::default()).all.iter().find(|r| r.id == later).unwrap().clone();
     let approve = |answer: u32| ask(&json!({"verb": "review", "id": later, "events": again.events.len(), "reviewer": "Sam Rivera", "decisions": decide(&again, answer, new), "approve": true}));
     assert!(approve(1).unwrap_err().contains("different answers"));
-    approve(58246).unwrap();
+    assert!(deliver(&later).unwrap_err().contains("Nothing is agreed"));
+    // It replaces the example that agents see. The browser app has a place to say so.
+    let file = Path::new(&office.data).join(format!("{later}.json"));
+    let mut changed: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    changed["replaces"] = json!([agreed["requirements"][0]["checks"][1]["id"]]);
+    fs::write(&file, changed.to_string()).unwrap();
+    ask(&json!({"verb": "review", "id": later, "events": again.events.len(), "reviewer": "Sam Rivera", "decisions": decide_with(&again, 58246, 3300, new), "approve": true})).unwrap();
+    deliver(&later).unwrap();
+    assert!(!tests().contains("3271") && fs::read_to_string(Path::new(&project).join(delivery::tests_for(&later))).unwrap().contains("3300"), "a replaced example would fail for ever");
+    fs::write(Path::new(&project).join(delivery::SETTINGS), "[app]\nname = \"calls\"\nmode = \"shiny\"\n").unwrap();
+    let shelf = Requests { shelf: Shelf::load(&office.data, &Shelf::default()), ..Default::default() };
+    let both: Vec<String> = shelf.agreed(&later).iter().map(|r| r.id.clone()).collect();
+    assert_eq!(both, [later.clone(), id.clone()]);
+    delivery::list(&project, &both).unwrap();
+    assert_eq!(delivery::Delivery::load(&project).files.len(), 2);
     // Somebody changed what the person who asked had said.
     let file = Path::new(&office.data).join(format!("{id}.json"));
     fs::write(&file, fs::read_to_string(&file).unwrap().replace("every Monday", "every Friday")).unwrap();

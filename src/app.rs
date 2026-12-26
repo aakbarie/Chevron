@@ -343,6 +343,9 @@ pub enum Event {
     /// What the rules answered.
     Requested { id: String, work: requests::Work, result: Result<serde_json::Value, String> },
     RequestPlaced { id: String, root: String, result: Result<Vec<String>, String> },
+    /// What was agreed for a request is in a project, or is listed for Slipway there.
+    Delivered { id: String, root: String, result: Result<(), String> },
+    ListedForSlipway { root: String, result: Result<(), String> },
     /// A task of any project is in another column now.
     Moved(Result<(), String>),
     Services(services::Happened),
@@ -692,6 +695,8 @@ impl App {
             Event::RequestsTouched => self.look_at_requests(ctx),
             Event::Requested { id, work, result } => self.finish_asking(ctx, id, work, result),
             Event::RequestPlaced { id, root, result } => self.finish_placing(ctx, id, root, result),
+            Event::Delivered { id, root, result } => self.finish_delivering_agreed(ctx, &id, &root, result),
+            Event::ListedForSlipway { root, result } => self.show_delivered(ctx, &root, result),
             Event::BoardsTouched => {}
             Event::Moved(result) => self.finish_moving(ctx, result),
             Event::Services(what) => self.service_answered(ctx, what),

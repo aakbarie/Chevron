@@ -1335,6 +1335,11 @@ const SCENES: &[(&str, Step, f64)] = &[
         app.place_request(ctx, "RQ-20270111-140500-7be2");
     }, 1.5),
     ("UA-request-tasks", |app, ctx| app.show_requests(ctx), 1.2),
+    ("UA2-request-release", |app, ctx| {
+        let text = "[app]\nname = \"visit-report\"\nmode = \"shiny\"\n";
+        std::fs::write(PathBuf::from(in_demo("Requests/Projects/Visit Report")).join("slipway.toml"), text).expect("the demo can be written");
+        app.show_requests(ctx);
+    }, 1.2),
     ("UB-card-meets", |app, ctx| app.open_board_of(ctx, in_demo("Requests/Projects/Visit Report"), Some("VR-3".into())), 1.2),
     ("UC-requests-dark", |app, ctx| {
         app.dialog = None;
@@ -1353,9 +1358,15 @@ const SCENES: &[(&str, Step, f64)] = &[
     ("UG-requests-narrow", |app, _| app.requests.writing = false, 0.8),
 ];
 
+const HANDOFF: &str = "{ \"format\": 1 }\n";
+
 /// Answers as the rules would, about files that are there already.
 fn pretend_rules(question: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::json;
+    if question["verb"] == "papers" {
+        let tests = "test_that(\"Four visits in one week\", expect_equal(visits_in_week(1, 3), 4))\n";
+        return Ok(json!({"files": [{"id": question["id"], "file": HANDOFF, "seal": crate::delivery::seal(HANDOFF.as_bytes()), "tests": tests}], "lost": []}));
+    }
     if question["verb"] != "about" {
         return Ok(json!({"id": question["id"]}));
     }
@@ -1408,12 +1419,17 @@ fn demo_requests() {
         one["decision"] = decision.into();
     }
     decided[2]["review_note"] = "Good idea, but not in the first version.".into();
+    decided[0]["checks"] = json!([
+        {"id": "A1", "kind": "example", "function": "visits_in_week", "inputs": {"monday": 1, "tuesday": 3}, "expect": 4, "tolerance": 0, "shown": true},
+        {"id": "A2", "kind": "example", "function": "visits_in_week", "inputs": {"monday": 12, "tuesday": 0}, "expect": 12, "tolerance": 0, "shown": false},
+        {"id": "A3", "kind": "person", "who": "Business owner", "question": "Can you find every clinic on the page?"},
+    ]);
     let plan = json!({"summary": "One report that shows the visits of each clinic, week by week.", "discovery": [], "risks": [], "policies": [], "tasks": [
         {"n": 1, "title": "Read the files of the clinics", "goal": "The numbers of every clinic are in one table.", "requirements": ["REQ-002"], "depends_on": [], "blocked_by": [1], "steps": ["Read each file", "Put them together"], "done_when": ["REQ-002: Given a new file from a clinic, when the report is made, then its numbers are in the report."], "policies": []},
         {"n": 2, "title": "Show the visits of each week", "goal": "Everybody sees them on one page.", "requirements": ["REQ-001"], "depends_on": [1], "blocked_by": [], "steps": ["Add up the visits", "Draw the table"], "done_when": ["REQ-001: Given visits from five clinics, when the report is made, then it has one row for each clinic and week."], "policies": []},
     ]});
     let draft = json!({"summary": "The visits of all clinics are put together by hand every week.", "note": "", "requirements": decided, "open_issues": [{"question": "Which files can the clinics send?", "why": "The report reads them.", "owner": "Business owner", "blocks": ["REQ-002"]}]});
-    request("RQ-20270111-140500-7be2", "2027-01-11T14:05:00-0800", "Kim Novak", "The visits of our clinics are in five different places.", "approved", json!({"draft": draft, "plan": plan, "approval": {"by": "Sam Rivera", "at": "2027-01-11T16:20:00-0800"}}));
+    request("RQ-20270111-140500-7be2", "2027-01-11T14:05:00-0800", "Kim Novak", "The visits of our clinics are in five different places.", "approved", json!({"draft": draft, "plan": plan, "approval": {"by": "Sam Rivera", "at": "2027-01-11T16:20:00-0800", "handoff_sha256": crate::delivery::seal(HANDOFF.as_bytes())}}));
 }
 
 /// A guide as it should be, with one picture that is there and one that is missing.

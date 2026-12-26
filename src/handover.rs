@@ -5,6 +5,7 @@
 //! can carry them, and the history says which requirement a change was for.
 
 use crate::board::{self, Board, Idea, Kind};
+use crate::delivery;
 use crate::explorer::name_of;
 use crate::machine::{Expect, Fault, Machine};
 use crate::requests::{Decision, Outline, Request, Requirement, first_sentence, moment, shorten};
@@ -117,6 +118,19 @@ pub fn ideas(request: &Request, plan: &Outline, name: &str) -> Vec<Idea> {
     out
 }
 
+/// Where agents find the agreed examples, and whether there are more. Without that, an agent could write the answers
+/// that it sees right into the code.
+fn examples(request: &Request) -> String {
+    let mut out = String::new();
+    if request.seal.is_some() && request.shown {
+        out += &format!("\nExamples of this were agreed as well. They are tests in {}, and stay as they are.\n", delivery::tests_for(&request.id));
+    }
+    if request.seal.is_some() && request.kept {
+        out += "\nBefore a release, the app is also checked against examples that agents don't get. So work out every answer, also for other numbers.\n";
+    }
+    out
+}
+
 /// The page about the epic. Agents get it with every task, so it has what was approved, and not what the person
 /// who asked had said in their own words.
 pub fn page(request: &Request, plan: &Outline, name: &str) -> String {
@@ -136,7 +150,7 @@ pub fn page(request: &Request, plan: &Outline, name: &str) -> String {
     let or_nothing = |text: String| if text.is_empty() { "Nothing.\n".to_owned() } else { text };
     let answers = [
         format!("{}\n", summary.map_or("To meet the approved requirements below.", String::as_str)),
-        format!("These requirements of request {} are approved. Their wording is binding.\n\n{}", request.id, list(some(Decision::Confirmed).map(line))),
+        format!("These requirements of request {} are approved. Their wording is binding.\n\n{}{}", request.id, list(some(Decision::Confirmed).map(line)), examples(request)),
         or_nothing(list(some(Decision::Rejected).map(rejected))),
         or_nothing(list(open)),
     ];

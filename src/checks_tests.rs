@@ -83,6 +83,8 @@ fn a_package_brings_its_own_data() {
         ("setup.cfg", false, Some(true)),
         ("id_rsa", true, None),
         ("tests/.env", true, None),
+        ("delivery/RQ-20261225-101500-3fa9.json", true, None),
+        ("tests/delivery/RQ-20261225-101500-3fa9.json", true, None),
     ] {
         assert_eq!(goes_along(name, package), goes, "{name} {package}");
     }

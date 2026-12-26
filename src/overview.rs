@@ -9,6 +9,7 @@ use eframe::egui::Context;
 
 use crate::app::{App, Event};
 use crate::board::{self, Board, Item, Kind, State};
+use crate::delivery::{self, Delivery};
 use crate::explorer::name_of;
 use crate::memory::same_path;
 use crate::planning::set_state;
@@ -71,11 +72,13 @@ pub struct Project {
     pub board: Arc<Board>,
     /// Changes that a service does not know yet.
     pub waiting: usize,
+    /// What was agreed for the app, as far as it is in here.
+    pub delivery: Delivery,
 }
 
 impl Project {
     pub fn new(root: String, board: Board) -> Self {
-        Self { waiting: count_waiting(&board), root, board: Arc::new(board) }
+        Self { waiting: count_waiting(&board), root, board: Arc::new(board), delivery: Delivery::default() }
     }
 
     pub fn name(&self) -> &str {
@@ -115,7 +118,7 @@ fn load(roots: Vec<String>, old: &[Project]) -> Vec<Project> {
     let nothing = Board::default();
     let one = |root: &String| {
         let known = old.iter().find(|p| p.root == *root).map_or(&nothing, |p| &*p.board);
-        Path::new(root).is_dir().then(|| Project::new(root.clone(), Board::load(root, known)))
+        Path::new(root).is_dir().then(|| Project { delivery: Delivery::load(root), ..Project::new(root.clone(), Board::load(root, known)) })
     };
     let mut out = Vec::new();
     // Some of them may be on a slow drive.
@@ -181,7 +184,7 @@ impl App {
         let mut seen = Vec::new();
         self.keep_looking(ctx, PAUSE, move || {
             let roots = watched.lock().unwrap().clone();
-            let now: Vec<_> = roots.into_iter().map(|r| (board::versions(&r), r)).collect();
+            let now: Vec<_> = roots.into_iter().map(|r| (board::versions(&r), delivery::version(&r), r)).collect();
             let changed = !now.is_empty() && !seen.is_empty() && seen != now;
             seen = now;
             changed.then_some(Event::BoardsTouched)

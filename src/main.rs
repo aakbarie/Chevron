@@ -13,6 +13,7 @@ mod bundle;
 mod connect;
 mod connect_view;
 mod debug;
+mod delivery;
 mod debug_view;
 mod deploy;
 mod deploy_view;

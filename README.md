@@ -308,20 +308,33 @@ The questions and the rules for drafting and approving are not part of Chevron. 
 
 **On the board**, the plan is an epic with its specification, and each step is a task. A question that work waits for becomes a task for a person, and agents can't take it. Each task names the requirements it is for, such as `RQ-20261225-101500-3fa9/REQ-003`. Agents are told to begin the names of their tests with the requirement, and the history says which requirement a change was for. The page of the request shows the tasks of each requirement, how far they are, and which requirements have none.
 
+**For the release**, what was approved goes into the project together with the tasks:
+
+| File | For | What is in it |
+| --- | --- | --- |
+| `delivery/<request>.json` | Slipway, which checks the app before a release | The approved requirements with all checks, byte for byte as they were approved |
+| `tests/testthat/test-agreed-<request>.R` | Agents and developers | The examples that agents may see, as tests |
+
+- If the request changes earlier ones, their files come along, because their checks still count. Examples that no longer count leave the tests.
+- The page of the request says whether the approved file is there and unchanged, and can put it back. If the project has a `slipway.toml`, **List It for Slipway** adds the request to it and leaves the rest as it is. Do that only if your Slipway knows the setting `requests`: an older one refuses the app because of it.
+- Slipway checks only Shiny and Plumber apps in this way. If `slipway.toml` names another kind of app, Chevron leaves the files out, because Slipway would refuse the app.
+- An older req_auto has no such file. Then only the tasks go into the project.
+
 **What is approved stays as it is.** To change something, press **Ask for a Change**. That is a new request, which names the old one.
 
-**What was agreed on.** With a req_auto that has them, each requirement has checks: a question that a person answers before the release, or an example with its answer. **Done when** shows them. You can't change them here, only in the browser app of req_auto. An approval is refused if a requirement has no check, if it quotes or names the person who asked, or if an example contradicts one from an earlier request.
+**What was agreed on.** With a req_auto that has them, each requirement has checks: a question that a person answers before the release, or an example with its answer. **Done when** shows them. You can't change them here, only in the browser app of req_auto. That is also where the owner says which checks of an earlier request no longer count. An approval is refused if a requirement has no check, if it quotes or names the person who asked, or if an example contradicts one from an earlier request.
 
-**What agents see:** the name, the tasks, the approved and rejected requirements with their notes, and the open questions. They don't get the request itself, or an example that is meant to stay hidden from them. Chevron leaves out a summary, a rejected requirement, a note or a question that quotes or names the person who asked. An approved requirement stays word for word, though. With an older req_auto, nothing stops you from approving one that quotes somebody, so reword it before you approve.
+**What agents see:** the name, the tasks, the approved and rejected requirements with their notes, and the open questions. They don't get the request itself, or an example that is meant to stay hidden from them. No agent in Chevron can read `delivery/<request>.json`, no test that Chevron starts for an agent gets a copy of it, and proposals to change it or the agreed tests are refused. Chevron leaves out a summary, a rejected requirement, a note or a question that quotes or names the person who asked. An approved requirement stays word for word, though. With an older req_auto, nothing stops you from approving one that quotes somebody, so reword it before you approve.
 
 **Limits:**
 
 - Names are typed and not checked. On one computer, one person could ask and approve under two names.
 - The rules run with your rights, like any other R code. Chevron doesn't let them use a model on another computer, but it can't see what else the code in that folder does.
+- Hidden examples are hidden by Chevron, and not by the file. An agent that works in a terminal can open it like any other file. So could a test that an agent wrote, because tests run with your rights. Look at what new tests read before you run them.
 - There is no lock on the files. If the browser and Chevron save the same request within the same moment, the later one wins.
 - Requests are files in the data folder of req_auto. Chevron doesn't send them to anyone and doesn't make copies.
 
-**How far this is tested:** with the R rules of req_auto on macOS 27, also those with checks, and with made-up requests. One of them was drafted and planned by a 9B model on the same Mac, which took about two and a half minutes. Nobody has used it for a real request yet, and it has not been tried on Windows or Linux.
+**How far this is tested:** with the R rules of req_auto on macOS 27, also those with checks, and with made-up requests. Slipway's own code read the files of such a request and accepted them, but no app has gone through a whole release with them yet. One of them was drafted and planned by a 9B model on the same Mac, which took about two and a half minutes. Nobody has used it for a real request yet, and it has not been tried on Windows or Linux.
 
 ## Board
 

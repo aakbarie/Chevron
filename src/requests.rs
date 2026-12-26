@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use crate::app::{App, Dialog, Event};
 use crate::board::Item;
 use crate::checks::is_key;
+use crate::delivery::{self, Papers};
 use crate::explorer::name_of;
 use crate::handover;
 use crate::machine::hidden;
@@ -153,6 +154,11 @@ pub struct Request {
     pub remark: String,
     /// Who approved it, and when.
     pub approval: Option<(String, String)>,
+    /// The checksum of the file with what was agreed. Requests from before there was one have none.
+    pub seal: Option<String>,
+    /// Whether there are agreed examples that agents may see, and others that are kept from them.
+    pub shown: bool,
+    pub kept: bool,
     pub plan: Option<Outline>,
     pub events: Vec<Happened>,
 }
@@ -240,6 +246,10 @@ impl Request {
             decision: Decision::of(&text(&r["decision"])),
             note: text(&r["review_note"]),
         };
+        let examples = |shown: bool| {
+            let confirmed = draft["requirements"].as_array().into_iter().flatten().filter(|r| r["decision"] == "confirmed");
+            confirmed.flat_map(|r| r["checks"].as_array().into_iter().flatten()).any(|c| c["kind"] == "example" && c["shown"] == shown)
+        };
         let policies: HashMap<String, String> = each(&plan["policies"], |p| {
             let page = text(&p["page"]);
             (text(&p["id"]), format!("{}{}", text(&p["label"]), if page.is_empty() { page } else { format!(", page {page}") }))
@@ -278,6 +288,9 @@ impl Request {
             open: each(&draft["open_issues"], |o| Open { question: text(&o["question"]), why: text(&o["why"]), owner: text(&o["owner"]) }),
             remark: text(&draft["note"]),
             approval: all["approval"].as_object().map(|a| (text(&a["by"]), text(&a["at"]))),
+            seal: Some(text(&all["approval"]["handoff_sha256"])).filter(|s| !s.is_empty()),
+            shown: examples(true),
+            kept: examples(false),
             plan: plan.as_object().map(|_| Outline {
                 summary: text(&plan["summary"]),
                 discovery: many(&plan["discovery"]),
@@ -700,6 +713,8 @@ pub enum Work {
     Approve,
     Plan,
     Note,
+    /// Put what was agreed into a project.
+    Deliver,
 }
 
 #[derive(Default)]
@@ -726,6 +741,8 @@ pub struct Requests {
     pub name: Option<String>,
     /// Put this one on the board as soon as the project that is being created is open.
     pub next: Option<String>,
+    /// The project that gets what was agreed, once the note about the board is in the file of the request.
+    receiver: Option<String>,
     /// Where to keep what is not finished. `None` keeps it in memory, which tests rely on.
     pub file: Option<PathBuf>,
     kept: Unfinished,
@@ -745,13 +762,25 @@ impl Requests {
         self.shelf.all.iter().find(|r| r.id == id)
     }
 
+    /// This request and the earlier ones that it changes, as far as something was agreed for them that Slipway can check.
+    pub fn agreed(&self, id: &str) -> Vec<&Arc<Request>> {
+        let mut out: Vec<&Arc<Request>> = Vec::new();
+        let mut next = self.get(id);
+        while let Some(one) = next.filter(|r| r.status == Status::Approved && !out.iter().any(|o| o.id == r.id)) {
+            out.push(one);
+            next = one.follows.as_ref().and_then(|id| self.get(id));
+        }
+        out.retain(|r| r.seal.is_some());
+        out
+    }
+
     pub fn does(&self, id: &str, work: Work) -> bool {
         self.working.iter().chain(&self.waiting).any(|(i, w)| i == id && *w == work)
     }
 
     /// Whether what the user has just clicked is still on its way.
     pub fn saves(&self) -> bool {
-        self.working.iter().any(|(_, w)| matches!(w, Work::Submit | Work::Review | Work::Approve | Work::Note))
+        self.working.iter().any(|(_, w)| matches!(w, Work::Submit | Work::Review | Work::Approve | Work::Note | Work::Deliver))
     }
 
     /// Read what was not finished the last time.
@@ -889,6 +918,7 @@ impl App {
             Work::Review | Work::Approve => "review",
             Work::Plan => "plan",
             Work::Note => "note",
+            Work::Deliver => "papers",
         }.into();
         if !id.is_empty() {
             question["id"] = id.clone().into();
@@ -925,6 +955,9 @@ impl App {
 
     pub fn finish_asking(&mut self, ctx: &Context, id: String, work: Work, result: Result<Value, String>) {
         self.requests.working.retain(|(i, w)| (i, w) != (&id, &work));
+        if work == Work::Note && let Some(root) = self.requests.receiver.take() {
+            self.deliver_agreed(ctx, &id, &root, false);
+        }
         let answer = match result {
             Ok(answer) => answer,
             Err(e) if work == Work::About => {
@@ -959,7 +992,7 @@ impl App {
                     self.call_the_user(ctx);
                 }
             }
-            Work::Note => {}
+            Work::Note | Work::Deliver => {}
         }
         self.look_at_requests(ctx);
         self.write_next(ctx);
@@ -1077,11 +1110,55 @@ impl App {
         self.finish_saving_board(ctx, said);
         let Ok(keys) = result else { return };
         let detail = format!("{} in {}", keys.first().cloned().unwrap_or_default(), name_of(&root));
+        self.requests.receiver = Some(root.clone()).filter(|_| !self.requests.agreed(&id).is_empty());
         self.ask_rules(ctx, id, Work::Note, json!({"event": PLACED, "who": self.my_name(), "detail": detail}));
         self.look_at_projects(ctx);
         if self.local_root().is_some_and(|r| same_path(&r, &root)) {
             self.show_board(ctx);
         }
+    }
+
+    // ---- What was agreed, for Slipway
+
+    /// Put what was agreed for a request into the project that it is built in. A file that says something else stays
+    /// there, unless the user wants the approved one `again`.
+    pub fn deliver_agreed(&mut self, ctx: &Context, id: &str, root: &str, again: bool) {
+        if self.requests.does(id, Work::Deliver) {
+            return;
+        }
+        let ask = match self.rules() {
+            Ok(ask) => ask,
+            Err(e) => return self.requests.trouble = Some(e),
+        };
+        self.requests.working.push((id.to_owned(), Work::Deliver));
+        let (id, root) = (id.to_owned(), root.to_owned());
+        self.quietly(ctx, move || {
+            let result = ask(&json!({"verb": "papers", "id": id})).and_then(|a| Papers::parse(&a)).and_then(|p| p.put(&root, again));
+            Event::Delivered { id, root, result }
+        });
+    }
+
+    pub fn finish_delivering_agreed(&mut self, ctx: &Context, id: &str, root: &str, result: Result<(), String>) {
+        self.requests.working.retain(|(i, w)| (i.as_str(), *w) != (id, Work::Deliver));
+        self.show_delivered(ctx, root, result);
+    }
+
+    /// List a request in the settings for Slipway, together with the earlier ones that it changes.
+    pub fn list_request(&mut self, ctx: &Context, id: &str, root: &str) {
+        let ids: Vec<String> = self.requests.agreed(id).iter().map(|r| r.id.clone()).collect();
+        let root = root.to_owned();
+        self.quietly(ctx, move || Event::ListedForSlipway { result: delivery::list(&root, &ids), root });
+    }
+
+    /// What is in the project now, on the page and among its files.
+    pub fn show_delivered(&mut self, ctx: &Context, root: &str, result: Result<(), String>) {
+        if let Err(e) = result {
+            self.fail(ctx, e);
+        }
+        if self.local_root().is_some_and(|r| same_path(&r, root)) {
+            self.refresh(ctx);
+        }
+        self.look_at_projects(ctx);
     }
 
     // ---- All the time

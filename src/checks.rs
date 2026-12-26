@@ -22,6 +22,7 @@ use eframe::egui::Context;
 use crate::agent::{Change, Kind, Task, Verdict, Who};
 use crate::app::{App, Event};
 use crate::chunks;
+use crate::delivery;
 use crate::document::file_name;
 use crate::explorer::name_of;
 use crate::machine::{Machine, hidden};
@@ -459,6 +460,10 @@ fn files(root: &str) -> impl Iterator<Item = (String, PathBuf)> {
 
 /// Whether a file goes along. `None` for one that never does.
 fn goes_along(name: &str, package: bool) -> Option<bool> {
+    // A test tells its name to the agent that wrote it, and a name can be made from what is in a file.
+    if delivery::is_kept(name) {
+        return None;
+    }
     let lower = name.to_lowercase();
     let (folders, file) = lower.rsplit_once('/').unwrap_or(("", &lower));
     let ending = file.rsplit_once('.').map_or("", |f| f.1);

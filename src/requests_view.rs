@@ -1,10 +1,11 @@
 //! The page with requests: all of them, and one with what was drafted, what was decided and what became of it.
 
-use eframe::egui::{Align, Align2, Color32, FontId, Frame, Id, Key, Label, Layout, Margin, Rect, RichText, Role, ScrollArea, Sense, Stroke, TextEdit, Ui, UiBuilder, WidgetInfo, pos2, vec2};
+use eframe::egui::{Align, Align2, Color32, Context, FontId, Frame, Id, Key, Label, Layout, Margin, Rect, RichText, Role, ScrollArea, Sense, Stroke, TextEdit, Ui, UiBuilder, WidgetInfo, pos2, vec2};
 
 use crate::app::{App, Pick};
 use crate::board::{Kind, State};
 use crate::board_view::{segments, tick};
+use crate::delivery::{self, Settings};
 use crate::deploy_view::small;
 use crate::explorer::name_of;
 use crate::handover;
@@ -655,6 +656,50 @@ fn planning(app: &App, ui: &mut Ui, look: &Look, request: &Request, actions: &mu
     }
 }
 
+/// Whether the project has what Slipway needs to check the app against what was agreed.
+fn for_release(app: &App, ui: &mut Ui, look: &Look, request: &Request, root: &str, actions: &mut Vec<Action>) {
+    let agreed = app.requests.agreed(&request.id);
+    let Some(project) = app.overview.projects.iter().find(|p| p.root == root).filter(|_| !agreed.is_empty()) else { return };
+    section(ui, look, "Before a Release");
+    let say = |ui: &mut Ui, text: &str| words(ui, text, theme::body(13.5), look.text);
+    if app.requests.does(&request.id, Work::Deliver) {
+        return words(ui, "The approved file is on its way into the project.", theme::body(13.5), look.soft);
+    }
+    let (there, name) = (&project.delivery, name_of(root));
+    let (id, root) = (request.id.clone(), root.to_owned());
+    let mut offer = |ui: &mut Ui, label: &str, act: fn(&mut App, &Context, &str, &str)| {
+        ui.add_space(12.0);
+        if button(ui, label, Style::Plain).clicked() {
+            let (id, root) = (id.clone(), root.clone());
+            actions.push(Box::new(move |app, ctx| act(app, ctx, &id, &root)));
+        }
+    };
+    if let Settings::Other(mode) = &there.settings {
+        return say(ui, &format!("Slipway can check what was approved only in Shiny and Plumber apps so far. In {}, {name} is of another kind: {mode}. So the approved file is not in the project.", delivery::SETTINGS));
+    }
+    if agreed.iter().any(|r| !there.files.contains_key(&r.id)) {
+        say(ui, &format!("The approved file is not in {name} yet, so Slipway can't check the app against it."));
+        return offer(ui, "Add the Approved File", |app, ctx, id, root| app.deliver_agreed(ctx, id, root, false));
+    }
+    if let Some(wrong) = agreed.iter().find(|r| there.files.get(&r.id) != r.seal.as_ref()) {
+        say(ui, &format!("{} is not the file that was approved any more. A release needs that one.", delivery::file_for(&wrong.id)));
+        return offer(ui, "Put the Approved File Back", |app, ctx, id, root| app.deliver_agreed(ctx, id, root, true));
+    }
+    match &there.settings {
+        Settings::None => say(ui, &format!("The approved file is in {name}. To release it with Slipway, the project needs a {}. Once there is one, this page can list the request in it.", delivery::SETTINGS)),
+        Settings::Broken(why) => say(ui, &format!("The approved file is in {name}, but {} can't be read: {why}.", delivery::SETTINGS)),
+        Settings::Lists(all) if agreed.iter().all(|r| all.contains(&r.id)) => {
+            say(ui, &format!("The approved file is in {name}, and {} lists the request. Slipway checks the app against it before a release.", delivery::SETTINGS));
+        }
+        _ => {
+            say(ui, &format!("The approved file is in {name}, but {} doesn't list the request yet. Slipway refuses the app until it does.", delivery::SETTINGS));
+            ui.add_space(6.0);
+            words(ui, "An older Slipway doesn't know this setting, and refuses the app because of it. Update Slipway first.", theme::body(12.5), look.soft);
+            offer(ui, "List It for Slipway", App::list_request);
+        }
+    }
+}
+
 fn on_the_board(app: &mut App, ui: &mut Ui, look: &Look, request: &Request, plan: &Outline, actions: &mut Vec<Action>) {
     section(ui, look, "Plan");
     let epic = app.work_for(&request.id).find(|(_, i)| i.kind == Kind::Epic).map(|(root, i)| (root.to_owned(), i.key.clone()));
@@ -663,9 +708,10 @@ fn on_the_board(app: &mut App, ui: &mut Ui, look: &Look, request: &Request, plan
         words(ui, &format!("This is on the board of {} as {key}. {}.", name_of(&root), standing(app, request).0), theme::body(13.5), look.text);
         ui.add_space(12.0);
         if button(ui, "Open Board", Style::Main).clicked() {
+            let root = root.clone();
             actions.push(Box::new(move |app, ctx| app.open_board_of(ctx, root, None)));
         }
-        return;
+        return for_release(app, ui, look, request, &root, actions);
     }
     if let Some(placed) = &placed {
         words(ui, &format!("Somebody put this on a board as {placed}, but it is in none of your projects."), theme::body(13.5), look.text);
@@ -687,6 +733,10 @@ fn on_the_board(app: &mut App, ui: &mut Ui, look: &Look, request: &Request, plan
     let named = !name.trim().is_empty();
     ui.add_space(8.0);
     words(ui, "Each step becomes a task, and a question that work waits for becomes one too. Agents read the name, these tasks and the approved requirements, but not this request itself.", theme::body(12.5), look.soft);
+    if !app.requests.agreed(&request.id).is_empty() {
+        ui.add_space(6.0);
+        words(ui, "What was approved also goes into the project as a file, so that Slipway can check the app before a release. Agents only get the examples that they may see.", theme::body(12.5), look.soft);
+    }
     ui.add_space(12.0);
     let here = app.local_root();
     let style = if placed.is_some() { Style::Plain } else { Style::Main };

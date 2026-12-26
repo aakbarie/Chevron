@@ -6788,6 +6788,64 @@ fn a_request_goes_all_the_way_to_the_board() {
 }
 
 #[test]
+fn what_was_agreed_goes_into_the_project() {
+    use crate::requests::tests::agreed;
+    const LATER: &str = "RQ-20261226-090000-00ab";
+    let (mut ui, rules) = Ui::with_requests();
+    rules.put(&agreed(ASKED, None));
+    ui.app.show_requests(&ui.ctx.clone());
+    ui.app.requests.open = Some(ASKED.into());
+    ui.settle();
+    assert!(ui.sees_part("Agents only get the examples that they may see."));
+    ui.app.requests.name = Some("Languages".into());
+    ui.click_below("Put on the Board of Weekly Report");
+    let file = format!("Projects/Weekly Report/delivery/{ASKED}.json");
+    let approved = rules.file(ASKED)["approval"]["handoff"].as_str().unwrap().to_owned();
+    assert_eq!((ui.disk(&file), ui.disk(&format!("Projects/Weekly Report/tests/testthat/test-agreed-{ASKED}.R"))), (approved.clone(), "# 45 hours are 2280\n".into()));
+    assert!(ui.app.notice.as_ref().is_none_or(|n| !n.error));
+
+    let look = |ui: &mut Ui, id: &str| {
+        ui.app.show_requests(&ui.ctx.clone());
+        ui.app.requests.open = Some(id.into());
+        ui.settle();
+    };
+    look(&mut ui, ASKED);
+    assert!(ui.sees_part("the project needs a slipway.toml"), "{:?}", ui.nodes);
+    ui.make("Projects/Weekly Report/slipway.toml", "# Ours\n[app]\nname = \"weekly\"\nmode = \"shiny\"\n");
+    look(&mut ui, ASKED);
+    assert!(ui.sees_part("slipway.toml doesn't list the request yet") && ui.sees_part("Update Slipway first."));
+    ui.click_below("List It for Slipway");
+    assert_eq!(ui.disk("Projects/Weekly Report/slipway.toml"), format!("# Ours\n[app]\nname = \"weekly\"\nmode = \"shiny\"\n\n[release]\nrequests = [\"{ASKED}\"]\n"));
+    assert!(ui.sees_part("slipway.toml lists the request") && !ui.sees("List It for Slipway"));
+
+    // Somebody changed it, and then somebody deleted it.
+    ui.make(&file, "{}");
+    look(&mut ui, ASKED);
+    assert!(ui.sees_part("is not the file that was approved any more"));
+    ui.click_below("Put the Approved File Back");
+    assert_eq!(ui.disk(&file), approved);
+    fs::remove_file(ui.dir.0.join(&file)).unwrap();
+    look(&mut ui, ASKED);
+    ui.click_below("Add the Approved File");
+    assert!(ui.disk(&file) == approved && ui.sees_part("slipway.toml lists the request"));
+
+    // A change to it needs the files of both, and Slipway has to know both.
+    rules.put(&agreed(LATER, Some(ASKED)));
+    look(&mut ui, LATER);
+    ui.app.requests.name = Some("Later".into());
+    ui.click_below("Put on the Board of Weekly Report");
+    look(&mut ui, LATER);
+    assert!(ui.disk(&format!("Projects/Weekly Report/delivery/{LATER}.json")).contains(LATER));
+    ui.click_below("List It for Slipway");
+    assert!(ui.disk("Projects/Weekly Report/slipway.toml").contains(&format!("requests = [\"{ASKED}\", \"{LATER}\"]")));
+
+    // Slipway would refuse an app of another kind because of the files.
+    ui.make("Projects/Weekly Report/slipway.toml", "[app]\nname = \"weekly\"\nmode = \"python\"\n");
+    look(&mut ui, ASKED);
+    assert!(ui.sees_part("only in Shiny and Plumber apps so far"));
+}
+
+#[test]
 fn nobody_approves_their_own_request() {
     let (mut ui, rules) = Ui::with_requests();
     rules.put_drafted(ASKED);
