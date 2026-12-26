@@ -303,7 +303,7 @@ The questions and the rules for drafting and approving are not part of Chevron. 
 
 1. **Ask.** There is one question on each page. **Finish Later** keeps what you wrote on this computer.
 2. **Draft.** A model on this computer writes the requirements. Without one, fixed rules do, and the page says so.
-3. **Decide.** Confirm or reject each requirement, and reword it if you like. One that nobody asked for says so, and needs a decision of its own. Whoever asked can't approve their own request. If somebody else changed the request meanwhile, nothing is saved before you have seen that.
+3. **Decide.** Confirm or reject each requirement, reword it if you like, and say how to tell that it is met. One that nobody asked for says so, and needs a decision of its own. Whoever asked can't approve their own request. If somebody else changed the request meanwhile, nothing is saved before you have seen that.
 4. **Plan.** After the approval, a plan is written. Put it on the board of the open project or of a new one.
 
 **On the board**, the plan is an epic with its specification, and each step is a task. A question that work waits for becomes a task for a person, and agents can't take it. Each task names the requirements it is for, such as `RQ-20261225-101500-3fa9/REQ-003`. Agents are told to begin the names of their tests with the requirement, and the history says which requirement a change was for. The page of the request shows the tasks of each requirement, how far they are, and which requirements have none.
@@ -322,7 +322,16 @@ The questions and the rules for drafting and approving are not part of Chevron. 
 
 **What is approved stays as it is.** To change something, press **Ask for a Change**. That is a new request, which names the old one.
 
-**What was agreed on.** With a req_auto that has them, each requirement has checks: a question that a person answers before the release, or an example with its answer. **Done when** shows them. You can't change them here, only in the browser app of req_auto. That is also where the owner says which checks of an earlier request no longer count. An approval is refused if a requirement has no check, if it quotes or names the person who asked, or if an example contradicts one from an earlier request.
+**How to tell that it is met.** Each requirement needs at least one check: an example with its right answer, or a question that a person answers before the release. **Done when** shows them, and **Change the Checks** opens them:
+
+- An example says what is worked out, from which values, what the right answer is, and how far it may be off. Values are typed like `Hours = 45`, one on each line. Make them up, and use nothing about real people.
+- **Agents may see this example** decides whether agents get it as a test. Without the tick, it is only used to check the finished app, so nobody can write the answer into the code. The page says when agents can see every example of a calculation.
+- The rules read what you typed, and not Chevron. If something isn't clear, nothing is saved, and the reason is next to that check. Changed checks have to be saved before the approval, so that you see how they were read.
+- **Earlier Requests** is where you choose the request that this one changes. All checks from there still count until you tick those that don't.
+- An approval is refused if a requirement has no check, if it quotes or names the person who asked, or if an example contradicts one that still counts. The reason stays on the page.
+- If somebody else changes a requirement while you work on it, Chevron keeps what you wrote and asks which of the two you want.
+
+An older req_auto has no checks. Then the page only shows what was drafted.
 
 **What agents see:** the name, the tasks, the approved and rejected requirements with their notes, and the open questions. They don't get the request itself, or an example that is meant to stay hidden from them. No agent in Chevron can read `delivery/<request>.json`, no test that Chevron starts for an agent gets a copy of it, and proposals to change it or the agreed tests are refused. Chevron leaves out a summary, a rejected requirement, a note or a question that quotes or names the person who asked. An approved requirement stays word for word, though. With an older req_auto, nothing stops you from approving one that quotes somebody, so reword it before you approve.
 
@@ -334,7 +343,7 @@ The questions and the rules for drafting and approving are not part of Chevron. 
 - There is no lock on the files. If the browser and Chevron save the same request within the same moment, the later one wins.
 - Requests are files in the data folder of req_auto. Chevron doesn't send them to anyone and doesn't make copies.
 
-**How far this is tested:** with the R rules of req_auto on macOS 27, also those with checks, and with made-up requests. Slipway's own code read the files of such a request and accepted them, but no app has gone through a whole release with them yet. One of them was drafted and planned by a 9B model on the same Mac, which took about two and a half minutes. Nobody has used it for a real request yet, and it has not been tried on Windows or Linux.
+**How far this is tested:** with the R rules of req_auto on macOS 27, also those with checks, and with made-up requests. The real rules read typed checks, and find the same earlier ones as Chevron. Slipway's own code read the files of such a request and accepted them, but no app has gone through a whole release with them yet. One of them was drafted and planned by a 9B model on the same Mac, which took about two and a half minutes. Nobody has used it for a real request yet, and it has not been tried on Windows or Linux.
 
 ## Board
 

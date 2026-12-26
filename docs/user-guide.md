@@ -97,8 +97,29 @@ To decide, which somebody else has to do:
 
    ![A request with three requirements, and buttons to confirm or reject each one](images/request.png)
 
-3. Type your name into the field below the requirements.
-4. Select **Approve Request**. A plan with steps appears after a while.
+3. Look at **Done when**. It says how somebody can tell that the requirement is met. You can add an example, as shown below.
+4. Type your name into the field below the requirements.
+5. Select **Approve Request**. A plan with steps appears after a while.
+
+To add an example, which the finished app then has to get right:
+
+1. Below the requirement, select **Change the Checks**.
+2. Select **Add an Example**.
+3. Type what is worked out, such as *Visits in a week*.
+4. Type the values that it starts from, one on each line, such as *Monday = 12*. Make them up, and don't use anything about real people.
+5. Type the right answer.
+6. Keep at least one example from agents: select **Agents may see this example** to remove the tick. Otherwise an agent could write the answers into the app instead of working them out.
+7. Select **Save Decisions**. If something is not clear, the page says so next to the example, and nothing is saved yet.
+8. Read the example again under **Done when**. If it says what you meant, go on with the approval.
+
+   ![An example for the visits in a week, with two values, the right answer and an empty box beside: Agents may see this example](images/example.png)
+
+Some things can't be worked out, such as whether a page is easy to read. For those, select **Add a Question** and choose who answers it.
+
+If the request changes something that was approved before:
+
+1. Look at **Earlier Requests**, and choose the request that this one changes.
+2. In the list below, tick each check that no longer counts. All others still count.
 
 To begin the work:
 

@@ -14,6 +14,7 @@ H4-copilot-works agent-works
 M2-tests-pass review
 B2-board board
 U6-request-decide request
+U7a-request-example example
 E2-integrations integrations
 93-deploy-files deploy
 62-clusters memory-alpha

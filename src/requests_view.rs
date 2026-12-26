@@ -1,7 +1,9 @@
 //! The page with requests: all of them, and one with what was drafted, what was decided and what became of it.
 
-use eframe::egui::{Align, Align2, Color32, Context, FontId, Frame, Id, Key, Label, Layout, Margin, Rect, RichText, Role, ScrollArea, Sense, Stroke, TextEdit, Ui, UiBuilder, WidgetInfo, pos2, vec2};
+use eframe::egui::{Align, Align2, Color32, Context, FontId, Frame, Id, Key, Label, Layout, Margin, Popup, Rect, RichText, Role, ScrollArea, Sense, Stroke, TextEdit, Ui, UiBuilder, WidgetInfo, pos2, vec2};
 
+use crate::agreed::Check;
+use crate::agreed_view;
 use crate::app::{App, Pick};
 use crate::board::{Kind, State};
 use crate::board_view::{segments, tick};
@@ -17,13 +19,14 @@ use crate::view::{Action, quiet, row};
 
 const ROW: f32 = 68.0;
 /// Lines that are longer than this are hard to follow.
-const WIDE: f32 = 760.0;
+pub const WIDE: f32 = 760.0;
 
 pub fn page(app: &mut App, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     let look = theme::look(&ctx);
     let mut actions: Vec<Action> = Vec::new();
     let writing = app.requests.writing && app.requests.office.is_some();
+    let listing = Popup::is_any_open(&ctx);
     // Every request, and every page of a new one, begins at its top.
     let place = (app.requests.open.clone(), app.requests.unfinished.form.as_ref().filter(|_| writing).map(|f| f.page));
     ScrollArea::vertical().id_salt(("requests", place)).auto_shrink(false).show(ui, |ui| {
@@ -46,8 +49,8 @@ pub fn page(app: &mut App, ui: &mut Ui) {
     for action in actions {
         action(app, &ctx);
     }
-    if app.requests.shown && app.palette.is_none() && app.dialog.is_none() && app.picker.is_none() && ctx.input(|i| i.key_pressed(Key::Escape)) {
-        // One step at a time. What is not finished stays.
+    if app.requests.shown && app.palette.is_none() && app.dialog.is_none() && app.picker.is_none() && !listing && ctx.input(|i| i.key_pressed(Key::Escape)) {
+        // One step at a time, and a list that is open closes by itself. What is not finished stays.
         if app.requests.setup.take().is_none() && !std::mem::take(&mut app.requests.writing) && app.requests.open.take().is_none() {
             app.back();
         }
@@ -68,7 +71,7 @@ fn beside(ui: &mut Ui, shift: f32, add: impl FnOnce(&mut Ui)) {
     add(&mut row(ui, place.with_min_x(place.left() - shift), Layout::left_to_right(Align::Center)));
 }
 
-fn section(ui: &mut Ui, look: &Look, title: &str) {
+pub fn section(ui: &mut Ui, look: &Look, title: &str) {
     ui.add_space(30.0);
     ui.label(RichText::new(title).font(theme::strong(15.0)).color(look.text));
     ui.add_space(8.0);
@@ -329,6 +332,8 @@ fn details(app: &mut App, ui: &mut Ui, look: &Look, office: &Office, request: &R
         (Status::Drafted, _) => {
             summary(ui, look, request);
             requirements(app, ui, look, request, actions);
+            let saving = app.requests.saves();
+            ui.add_enabled_ui(!saving, |ui| agreed_view::earlier(app, ui, look, request));
             approval(app, ui, look, office, request, actions);
             questions(ui, look, request);
         }
@@ -342,6 +347,7 @@ fn details(app: &mut App, ui: &mut Ui, look: &Look, office: &Office, request: &R
                 None => planning(app, ui, look, request, actions),
             }
             requirements(app, ui, look, request, actions);
+            agreed_view::ended(app, ui, look, request);
             questions(ui, look, request);
         }
     }
@@ -472,9 +478,13 @@ fn requirements(app: &mut App, ui: &mut Ui, look: &Look, request: &Request, acti
         }
         ui.add_space(6.0);
     }
-    for requirement in &request.requirements {
-        ui.push_id(&requirement.id, |ui| one(app, ui, look, request, requirement, open, actions));
-    }
+    // What is typed while the rules save would be gone when they are done.
+    let saving = app.requests.does(&request.id, Work::Review) || app.requests.does(&request.id, Work::Approve);
+    ui.add_enabled_ui(!saving, |ui| {
+        for requirement in &request.requirements {
+            ui.push_id(&requirement.id, |ui| one(app, ui, look, request, requirement, open, actions));
+        }
+    });
 }
 
 fn one(app: &mut App, ui: &mut Ui, look: &Look, request: &Request, requirement: &Requirement, open: bool, actions: &mut Vec<Action>) {
@@ -482,6 +492,10 @@ fn one(app: &mut App, ui: &mut Ui, look: &Look, request: &Request, requirement: 
     let before = review.of(requirement);
     let mut choice = before.clone();
     let editing = app.requests.editing.contains(&requirement.id);
+    let full = format!("{}/{}", request.id, requirement.id);
+    // Older rules know no checks, so there is nothing to agree on.
+    let checked = open && choice.decision != Decision::Rejected && app.requests.office.as_ref().is_some_and(|o| o.checks);
+    let checking = checked && app.requests.checking.contains(&full);
     let id = requirement.id.as_str();
     let width = ui.available_width().min(WIDE);
     let (line, _) = ui.allocate_exact_size(vec2(width, 1.0), Sense::hover());
@@ -525,6 +539,17 @@ fn one(app: &mut App, ui: &mut Ui, look: &Look, request: &Request, requirement: 
                 words(ui, &format!("Note: {}", choice.note), theme::body(13.0), look.text);
             }
         }
+        if open && review.outdated(requirement) {
+            ui.add_space(6.0);
+            words(ui, "Somebody else has changed this requirement since you worked on it. What you wrote is still here.", theme::body(13.0), look.text);
+            beside(ui, 7.0, |ui| {
+                for (label, keep) in [("Use Mine", true), ("Throw Mine Away", false)] {
+                    if quiet(ui, look, label).on_hover_text(id).clicked() {
+                        app.requests.unfinished.reviews.entry(request.id.clone()).or_default().renew(requirement, keep);
+                    }
+                }
+            });
+        }
         if choice.statement != requirement.original && !requirement.original.is_empty() {
             ui.add_space(4.0);
             words(ui, &format!("Before: {}", requirement.original), theme::body(12.5), look.soft);
@@ -539,12 +564,19 @@ fn one(app: &mut App, ui: &mut Ui, look: &Look, request: &Request, requirement: 
             ui.painter().circle_filled(pos2(at, top), 3.0, look.spark);
             Frame::new().inner_margin(Margin { left: 13, ..Margin::ZERO }).show(ui, |ui| words(ui, flag, theme::body(12.5), look.text));
         }
-        if !requirement.checks.is_empty() {
+        let checks: Vec<String> = choice.checks(requirement).iter().filter(|c| !c.is_blank()).map(Check::said).collect();
+        if checking {
+            agreed_view::editor(app, ui, look, &full, requirement, &mut choice);
+        } else if !checks.is_empty() || checked {
             ui.add_space(8.0);
             small(ui, "Done when", look.soft);
-            for check in &requirement.checks {
+            for check in &checks {
                 ui.add_space(2.0);
                 words(ui, check, theme::body(13.0), look.text);
+            }
+            if checks.is_empty() {
+                ui.add_space(2.0);
+                words(ui, "There is no check yet. Add an example, or a question for a person.", theme::body(13.0), look.text);
             }
         }
         for said in &requirement.words {
@@ -561,6 +593,13 @@ fn one(app: &mut App, ui: &mut Ui, look: &Look, request: &Request, requirement: 
                         false => app.requests.editing.push(id.to_owned()),
                     }
                 }
+                let label = if checking { "Close the Checks" } else { "Change the Checks" };
+                if checked && ui.push_id("checks", |ui| quiet(ui, look, label)).inner.on_hover_text(id).clicked() {
+                    match checking {
+                        true => app.requests.checking.retain(|i| *i != full),
+                        false => app.requests.checking.push(full.clone()),
+                    }
+                }
             });
         } else if requirement.decision == Decision::Confirmed {
             work(app, ui, look, request, requirement, actions);
@@ -572,7 +611,7 @@ fn one(app: &mut App, ui: &mut Ui, look: &Look, request: &Request, requirement: 
     }
 }
 
-fn field<'a>(look: &Look, text: &'a mut String, hint: &str, rows: usize, size: f32) -> TextEdit<'a> {
+pub fn field<'a>(look: &Look, text: &'a mut String, hint: &str, rows: usize, size: f32) -> TextEdit<'a> {
     let hint = RichText::new(hint.to_owned()).color(look.soft).font(theme::body(size));
     TextEdit::multiline(text).desired_rows(rows).hint_text(hint).font(theme::body(size)).margin(Margin::symmetric(12, 8)).desired_width(f32::INFINITY)
 }
@@ -618,24 +657,36 @@ fn approval(app: &mut App, ui: &mut Ui, look: &Look, office: &Office, request: &
     }
     ui.add_space(6.0);
     let review = app.requests.unfinished.reviews.get(&request.id).cloned().unwrap_or_default();
-    let problem = review.problem(request, &name);
+    let problem = review.problem(request, &name, office.checks);
     let named = office.approver(request).filter(|n| !name.trim().is_empty() && !same_person(n, &name));
     match (&problem, named) {
         (Some(problem), _) => words(ui, problem, theme::body(13.0), look.text),
         (None, Some(named)) => words(ui, &format!("{} named {named} to approve this. It is recorded under your own name.", request.requester), theme::body(12.5), look.soft),
         (None, None) => words(ui, "Approved requirements cannot be changed any more. The plan is written next.", theme::body(12.5), look.soft),
     }
+    // What the rules had to say the last time. The line at the bottom of the window is too short for it.
+    if let Some((_, why)) = app.requests.refused.as_ref().filter(|(id, _)| *id == request.id) {
+        ui.add_space(8.0);
+        words(ui, why, theme::body(13.0), look.danger);
+    }
+    for hint in app.requests.hints.iter().filter(|(id, _)| *id == request.id).flat_map(|(_, hints)| hints) {
+        ui.add_space(8.0);
+        let (at, top) = (ui.cursor().left() + 3.0, ui.cursor().top() + 8.0);
+        ui.painter().circle_filled(pos2(at, top), 3.0, look.spark);
+        Frame::new().inner_margin(Margin { left: 13, ..Margin::ZERO }).show(ui, |ui| words(ui, hint, theme::body(12.5), look.text));
+    }
     ui.add_space(12.0);
     let busy = app.requests.saves();
     let may_save = name.trim().chars().count() > 1 && !same_person(&name, &request.requester);
+    // Checks have to be saved before they can be approved, so then that is the next step.
+    let (first, second) = if review.has_typed(request) { (Style::Plain, Style::Main) } else { (Style::Main, Style::Plain) };
     ui.horizontal_wrapped(|ui| {
         let id = request.id.clone();
-        if ui.add_enabled_ui(problem.is_none() && !busy, |ui| button(ui, "Approve Request", Style::Main)).inner.clicked() {
+        if ui.add_enabled_ui(problem.is_none() && !busy, |ui| button(ui, "Approve Request", first)).inner.clicked() {
             let id = id.clone();
             actions.push(Box::new(move |app, ctx| app.save_review(ctx, &id, true)));
         }
-        let changed = !review.changes(request).is_empty();
-        if changed && ui.add_enabled_ui(may_save && !busy, |ui| button(ui, "Save Decisions", Style::Plain)).inner.on_hover_text("Others see them then, and you can go on later").clicked() {
+        if review.is_new(request) && ui.add_enabled_ui(may_save && !busy, |ui| button(ui, "Save Decisions", second)).inner.on_hover_text("Others see them then, and you can go on later").clicked() {
             actions.push(Box::new(move |app, ctx| app.save_review(ctx, &id, false)));
         }
     });

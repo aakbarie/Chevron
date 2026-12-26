@@ -59,6 +59,7 @@ local({
       about = {
         model <- if (away) "elsewhere" else check_model(cfg)$state
         list(name = org$name, data = normalizePath(cfg$data_dir, winslash = "/", mustWork = FALSE), model = cfg$llm_model, state = model,
+             checks = known("typed_example") && known("set_replaces"), roles = as.list(get0("OWNER_ROLES", envir = globalenv(), ifnotfound = character(0))),
              questions = lapply(org$questions, function(q) {
                for (k in c("options", "detail_options")) q[[k]] <- as.list(q[[k]])
                q
@@ -100,7 +101,29 @@ local({
         if (length(rec$events) != ask$events) refuse("Somebody else has changed this request. Look at it again, and then decide.")
         if (nchar(trimws(ask$reviewer %||% "")) < 2) refuse("Enter your name.")
         if (same_person(ask$reviewer, rec$requester)) refuse("The person who asked for it can't review or approve it.")
+        # Checks arrive as somebody typed them. What is not clear goes back with its place, and then nothing is saved.
+        wrong <- list()
+        for (id in names(ask$decisions)) {
+          typed <- ask$decisions[[id]]$checks
+          if (is.null(typed)) next
+          old <- Find(function(r) identical(r$id, id), rec$draft$requirements)[["checks"]]
+          read <- lapply(seq_along(typed), function(k) {
+            ch <- typed[[k]]
+            if (isTRUE(ch$keep)) return(Find(function(was) identical(was$id, ch$id), old))
+            tryCatch({
+              if (identical(ch$kind, "example")) typed_example(ch$name, ch$inputs, ch$expect, ch$tolerance, isTRUE(ch$shown), ch$id)
+              else clean_check(person_check(ch$question, ch$who, ch$id))
+            }, error = function(e) {
+              wrong <<- c(wrong, list(list(requirement = id, check = k, why = conditionMessage(e))))
+              NULL
+            })
+          })
+          ask$decisions[[id]]$checks <- Filter(Negate(is.null), read)
+        }
+        if (length(wrong)) return(list(wrong = wrong))
         rec <- apply_review(rec, ask$decisions, trimws(ask$reviewer))
+        if (!is.null(ask$follows)) rec <- set_follows(rec, ask$follows, trimws(ask$reviewer), cfg)
+        if (!is.null(ask$replaces)) rec <- set_replaces(rec, ask$replaces, trimws(ask$reviewer), cfg)
         if (isTRUE(ask$approve)) {
           # Newer rules also look at what was agreed for earlier requests, and at the one that this follows.
           problems <- if (known("earlier_list")) approval_problems(rec, ask$reviewer, earlier_list(cfg, rec)) else approval_problems(rec, ask$reviewer)
@@ -109,7 +132,7 @@ local({
           rec <- approve_request(rec, trimws(ask$reviewer), org)
         }
         save_request(rec, cfg)
-        list(id = rec$id)
+        list(id = rec$id, hints = as.list(if (known("agreement_hints")) agreement_hints(rec)))
       },
       plan = {
         rec <- open(cfg, ask$id)

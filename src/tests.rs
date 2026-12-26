@@ -6846,6 +6846,110 @@ fn what_was_agreed_goes_into_the_project() {
 }
 
 #[test]
+fn the_owner_says_how_to_tell_that_it_is_right() {
+    let (mut ui, rules) = Ui::with_requests();
+    rules.put_drafted(ASKED);
+    ui.app.show_requests(&ui.ctx.clone());
+    ui.app.requests.open = Some(ASKED.into());
+    ui.settle();
+    ui.click("Confirm the 2 That Come from the Request");
+    ui.click_below("Reject REQ-003");
+    ui.app.requests.checking.push(format!("{ASKED}/REQ-001"));
+    ui.click_below("Add an Example");
+    assert!(ui.sees("New example") && ui.sees("Question A1") && ui.sees("Who answers: Business owner"), "{:?}", ui.nodes);
+    // The first field is ready to type in.
+    ui.typing("Pay");
+    ui.click_below("Agents may see this example");
+    let typed = |ui: &mut Ui| ui.app.requests.unfinished.reviews.get_mut(ASKED).unwrap().choices.get_mut("REQ-001").unwrap().checks.as_mut().unwrap()[1].clone();
+    assert_eq!((typed(&mut ui).name.as_str(), typed(&mut ui).shown), ("Pay", false));
+    let change = |ui: &mut Ui, answer: &str| {
+        let review = ui.app.requests.unfinished.reviews.get_mut(ASKED).unwrap();
+        let check = &mut review.choices.get_mut("REQ-001").unwrap().checks.as_mut().unwrap()[1];
+        (check.inputs, check.answer) = ("Hours = 45\nNight rate = 48".into(), answer.into());
+        ui.settle();
+    };
+    change(&mut ui, " ");
+    assert!(ui.sees_part("Save your decisions first"), "nobody agrees on what was not read yet");
+    ui.click_below("Approve Request");
+    assert_eq!(rules.file(ASKED)["status"], "drafted");
+    ui.click_below("Save Decisions");
+    assert!(ui.sees("The answer is empty. If there should be nothing, write: nothing.") && ui.app.notice.as_ref().unwrap().text.contains("REQ-001"));
+    assert_eq!(rules.file(ASKED)["draft"]["requirements"][0]["decision"], "pending", "nothing was saved");
+    change(&mut ui, "2160");
+    ui.click_below("Save Decisions");
+    let saved = rules.file(ASKED)["draft"]["requirements"][0]["checks"].clone();
+    assert_eq!((&saved[0]["id"], &saved[1]["inputs"], &saved[1]["expect"], &saved[1]["shown"]), (&"A1".into(), &serde_json::json!({"hours": 45.0, "night_rate": 48.0}), &2160.0.into(), &false.into()), "{saved}");
+    assert!(ui.sees("Example for pay: with hours 45, night rate 48, the answer is 2160. Agents don't get to see this example."), "{:?}", ui.nodes);
+    assert!(ui.sees_part("Agents can see every example of Pay.") && !ui.sees_part("Save your decisions first"));
+
+    // Without a check, nobody could tell. A removed one is gone once it is saved.
+    ui.app.requests.checking = vec![format!("{ASKED}/REQ-002")];
+    ui.click_below("Remove question A1 of REQ-002");
+    assert!(ui.sees("REQ-002 has no check yet. Add an example, or a question for a person."));
+    ui.click_below("Add a Question");
+    ui.typing("Is it there at 8?");
+    ui.click_below("Save Decisions");
+    let saved = rules.file(ASKED)["draft"]["requirements"][1]["checks"].clone();
+    assert!(saved.as_array().unwrap().len() == 1 && saved[0]["question"] == "Is it there at 8?" && saved[0]["who"] == "Business owner", "{saved}");
+
+    // Why the rules refuse something stays on the page.
+    ui.app.requests.unfinished.reviews.entry(ASKED.into()).or_default().reviewer = Some("Refused".into());
+    ui.click_below("Approve Request");
+    assert!(ui.sees("REQ-001 still quotes or names the employee."));
+    ui.app.requests.unfinished.reviews.clear();
+    // Somebody else was faster, and nothing that was typed is lost.
+    ui.app.requests.checking = vec![format!("{ASKED}/REQ-002")];
+    ui.click_below("Add a Question");
+    ui.typing("Mine");
+    let mut file = rules.file(ASKED);
+    file["draft"]["requirements"][1]["checks"][0]["question"] = "Theirs".into();
+    rules.put(&file);
+    ui.app.look_at_requests(&ui.ctx.clone());
+    ui.settle();
+    assert!(ui.sees_part("What you wrote is still here.") && ui.sees("Theirs"), "{:?}", ui.nodes);
+    ui.click_below("Use Mine");
+    assert!(ui.sees("Mine") && !ui.sees("Theirs"));
+    ui.app.requests.unfinished.reviews.clear();
+    ui.click_below("Approve Request");
+    assert!(rules.file(ASKED)["status"] == "approved" && !ui.sees_part("still quotes") && !ui.sees("Change the Checks"));
+}
+
+#[test]
+fn a_change_says_which_earlier_checks_no_longer_count() {
+    use crate::requests::tests::agreed;
+    const LATER: &str = "RQ-20261226-090000-00ab";
+    let (mut ui, rules) = Ui::with_requests();
+    rules.put(&agreed(ASKED, None));
+    rules.put_drafted(LATER);
+    ui.app.show_requests(&ui.ctx.clone());
+    ui.app.requests.open = Some(LATER.into());
+    ui.settle();
+    assert!(ui.sees("The request that this one changes: No, this is new") && !ui.sees_part("Tick what no longer counts."));
+    // Escape closes the list, and not the request.
+    ui.size = vec2(1280.0, 3000.0);
+    ui.settle();
+    ui.click("The request that this one changes: No, this is new");
+    let item = format!("  ·  {ASKED}");
+    assert!(ui.sees_part(&item), "{:?}", ui.nodes);
+    ui.press(Modifiers::NONE, Key::Escape);
+    assert!(ui.app.requests.open.is_some() && !ui.sees_part(&item));
+    ui.click("The request that this one changes: No, this is new");
+    let found = ui.nodes.iter().find(|n| n.0.ends_with(&item)).unwrap().0.clone();
+    ui.click(&found);
+    assert!(ui.sees_part("Tick what no longer counts."));
+    let first = "Example for pay: with hours 45, the answer is 2160.";
+    ui.click_below(&format!("{first} {ASKED}/REQ-001/A1"));
+    ui.click_below("Save Decisions");
+    let file = rules.file(LATER);
+    assert_eq!((&file["follows"], &file["replaces"]), (&ASKED.into(), &serde_json::json!([format!("{ASKED}/REQ-001/A1")])));
+    assert!(ui.app.requests.unfinished.reviews.is_empty() && !ui.sees("Save Decisions"));
+    ui.click("Confirm the 2 That Come from the Request");
+    ui.click_below("Confirm REQ-003");
+    ui.click_below("Approve Request");
+    assert!(ui.sees("No Longer Counts") && ui.sees(first) && ui.sees(&format!("{ASKED}/REQ-001/A1")), "{:?}", ui.nodes);
+}
+
+#[test]
 fn nobody_approves_their_own_request() {
     let (mut ui, rules) = Ui::with_requests();
     rules.put_drafted(ASKED);
@@ -7052,6 +7156,8 @@ fn smoke_requests_at_every_size() {
         for i in 0..5 {
             ui.app.requests.open = Some(format!("RQ-2026122{i}-101500-3fa9"));
             ui.app.requests.editing = vec!["REQ-001".into()];
+            ui.app.requests.checking = ["REQ-001", "REQ-002"].map(|r| format!("RQ-2026122{i}-101500-3fa9/{r}")).to_vec();
+            ui.app.requests.refused = ui.app.requests.open.clone().map(|id| (id, long.clone()));
             ui.settle();
         }
         ui.app.write_request();

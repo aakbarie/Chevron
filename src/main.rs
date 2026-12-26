@@ -3,6 +3,8 @@
 mod a2a;
 mod agent;
 mod agent_view;
+mod agreed;
+mod agreed_view;
 mod app;
 mod azure;
 mod board;

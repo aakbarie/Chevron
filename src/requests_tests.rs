@@ -44,6 +44,25 @@ fn plan() -> Value {
     })
 }
 
+/// Read a check as the rules do, but only what these tests type.
+fn understood(typed: &Value, old: &Value, new: usize) -> Result<Value, &'static str> {
+    if typed["keep"] == true {
+        return Ok(old.as_array().unwrap().iter().find(|o| o["id"] == typed["id"]).unwrap().clone());
+    }
+    let said = |name: &str| typed[name].as_str().unwrap().trim().to_owned();
+    let id = if said("id").is_empty() { format!("A{new}") } else { said("id") };
+    if typed["kind"] == "person" {
+        return Ok(json!({"id": id, "kind": "person", "who": said("who"), "question": said("question")}));
+    }
+    let number = |text: &str| text.trim().parse::<f64>().map_or_else(|_| json!(text.trim()), |n| json!(n));
+    let name = |text: &str| text.trim().to_lowercase().replace(' ', "_");
+    if said("expect").is_empty() {
+        return Err("the answer is empty. If there should be nothing, write: nothing");
+    }
+    let inputs: serde_json::Map<String, Value> = said("inputs").lines().filter_map(|l| l.split_once('=')).map(|(n, v)| (name(n), number(v))).collect();
+    Ok(json!({"id": id, "kind": "example", "function": name(&said("name")), "inputs": inputs, "expect": number(&said("expect")), "tolerance": said("tolerance").parse().unwrap_or(0.0), "shown": typed["shown"]}))
+}
+
 /// Rules that are not written in R. They change the same files in the same way, and write down what they were asked.
 pub struct Pretend {
     pub data: PathBuf,
@@ -86,7 +105,7 @@ impl Pretend {
                     one("Q3", "rules", "text", &[], false),
                     one("Q4", "approver", "name", &[], true),
                 ];
-                return Ok(json!({"name": "pretend", "data": self.data, "model": "small:9b", "state": "ready", "questions": questions}));
+                return Ok(json!({"name": "pretend", "data": self.data, "model": "small:9b", "state": "ready", "questions": questions, "checks": true, "roles": ["Requester", "Business owner", "QA"]}));
             }
             "submit" => {
                 if question["answers"]["Q4"]["value"][0] == "Nobody" {
@@ -111,11 +130,29 @@ impl Pretend {
                 if file["events"].as_array().unwrap().len() as u64 != question["events"].as_u64().unwrap() {
                     return Err("Somebody else has changed this request. Look at it again, and then decide.".into());
                 }
+                let mut hints = Vec::new();
                 for one in file["draft"]["requirements"].as_array_mut().unwrap() {
                     let choice = &question["decisions"][one["id"].as_str().unwrap()];
                     if choice.is_object() {
                         (one["decision"], one["statement"], one["review_note"]) = (choice["decision"].clone(), choice["statement"].clone(), choice["note"].clone());
                     }
+                    if let Some(typed) = choice["checks"].as_array() {
+                        if one["checks"].is_null() {
+                            one["checks"] = json!([{"id": "A1", "kind": "person", "who": "Business owner", "question": "Can it be seen?"}]);
+                        }
+                        let read: Vec<_> = typed.iter().enumerate().map(|(i, c)| understood(c, &one["checks"], i + 1)).collect();
+                        if let Some((i, why)) = read.iter().enumerate().find_map(|(i, c)| Some((i, c.clone().err()?))) {
+                            return Ok(json!({"wrong": [{"requirement": one["id"], "check": i + 1, "why": why}]}));
+                        }
+                        one["checks"] = read.into_iter().flatten().collect();
+                        hints = vec!["Agents can see every example of Pay. Add one that they can't see."];
+                    }
+                }
+                if question["reviewer"] == "Refused" {
+                    return Err("REQ-001 still quotes or names the employee.".into());
+                }
+                for name in ["follows", "replaces"].into_iter().filter(|n| !question[n].is_null()) {
+                    file[name] = question[name].clone();
                 }
                 let who = question["reviewer"].as_str().unwrap();
                 event(&mut file, "review_saved", who, "");
@@ -124,6 +161,7 @@ impl Pretend {
                     event(&mut file, "approved", who, "");
                 }
                 self.put(&file);
+                return Ok(json!({"id": id, "hints": hints}));
             }
             "plan" => {
                 let mut file = self.file(id);
@@ -156,9 +194,9 @@ const ID: &str = "RQ-20261225-101500-3fa9";
 /// An approved request with two examples, one of which is kept from agents.
 pub fn agreed(id: &str, follows: Option<&str>) -> Value {
     let mut file = drafted(id);
-    let example = |hours: u32, shown: bool| json!({"id": "A1", "kind": "example", "function": "pay", "inputs": {"hours": hours}, "expect": hours * 48, "shown": shown});
+    let example = |id: &str, hours: u32, shown: bool| json!({"id": id, "kind": "example", "function": "pay", "inputs": {"hours": hours}, "expect": hours * 48, "shown": shown});
     for one in file["draft"]["requirements"].as_array_mut().unwrap() {
-        (one["decision"], one["checks"]) = ("confirmed".into(), json!([example(45, true), example(77, false)]));
+        (one["decision"], one["checks"]) = ("confirmed".into(), json!([example("A1", 45, true), example("A2", 77, false)]));
     }
     let handoff = json!({"request": id, "hidden": 77 * 48}).to_string();
     (file["status"], file["follows"], file["plan"]) = ("approved".into(), follows.into(), plan());
@@ -182,7 +220,7 @@ fn a_file_of_the_rules_is_read() {
     assert_eq!((request.title.as_str(), request.level.as_str(), request.status), ("Our weekly report has no languages in it.", "Level 4, small change", Status::Approved));
     // One thing alone and a list with one thing are the same to R.
     assert_eq!((&request.answers["Q1"].value, request.answers["Q2"].said()), (&vec!["Member Services".to_owned()], "Email, Spreadsheets".into()));
-    assert_eq!(request.requirements[0].checks, ["Given a finished week, when the report is made, then REQ-001 can be seen."]);
+    assert_eq!(said(&request.requirements[0]), ["Given a finished week, when the report is made, then REQ-001 can be seen."]);
     let plan = request.plan.as_ref().unwrap();
     assert_eq!((&plan.steps[0].waits_for, &plan.steps[1].after, &plan.steps[1].policies), (&vec![1], &vec![1], &vec!["Reporting policy, page 4".to_owned()]));
     for wrong in ["", "{", "[]", "{}", r#"{"id": "RQ-1", "narrative": {}}"#, r#"{"id": "../../x", "narrative": {"problem": "x"}}"#] {
@@ -228,6 +266,83 @@ fn choices_that_exclude_each_other() {
     assert!(answer.value.is_empty());
 }
 
+fn said(requirement: &Requirement) -> Vec<String> {
+    requirement.checks.iter().map(Check::said).collect()
+}
+
+#[test]
+fn a_check_can_be_typed_again_as_it_was() {
+    let agreed = json!({"id": "A2", "kind": "example", "function": "gross_pay", "inputs": {"hours": 1e5, "state": "12"}, "expect": null, "tolerance": 0, "shown": false});
+    let check = Check::of(&agreed);
+    assert_eq!((check.name.as_str(), check.inputs.as_str(), check.answer.as_str(), check.within.as_str(), check.shown), ("Gross pay", "Hours = 100000\nState = \"12\"", "nothing", "", false));
+    let saved = [check.clone()];
+    assert_eq!(check.sent(&saved), json!({"id": "A2", "keep": true}), "what nobody touched stays as it is");
+    let changed = Check { answer: "2,280".into(), ..check };
+    assert_eq!(changed.sent(&saved), json!({"id": "A2", "kind": "example", "name": "Gross pay", "inputs": "Hours = 100000\nState = \"12\"", "expect": "2,280", "tolerance": "", "shown": false}));
+    assert_eq!(Check::new(false).sent(&saved), json!({"id": "", "kind": "person", "question": "", "who": "Business owner"}));
+    assert!(Check::new(true).is_blank() && Check::new(false).is_blank() && !changed.is_blank());
+}
+
+#[test]
+fn changed_checks_belong_to_what_they_were_changed_from() {
+    let mut request = Request::parse(drafted(ID).to_string().as_bytes()).unwrap();
+    let mut review = Review::default();
+    let first = request.requirements[0].clone();
+    let mut choice = review.of(&first);
+    choice.checks = Some(first.checks.clone());
+    review.set(&first, choice.clone());
+    assert!(!review.is_new(&request), "nothing is different");
+    choice.checks.as_mut().unwrap().push(Check::new(true));
+    review.set(&first, choice);
+    assert!(review.is_new(&request) && review.has_typed(&request));
+    for one in &request.requirements {
+        review.set(one, Choice { decision: Decision::Confirmed, ..review.of(one) });
+    }
+    assert!(review.problem(&request, "Sam", true).unwrap().starts_with("Save your decisions first"));
+    review.set(&first, Choice { checks: Some(vec![Check::new(true)]), ..review.of(&first) });
+    assert_eq!(review.problem(&request, "Sam", true).unwrap(), "REQ-001 has no check yet. Add an example, or a question for a person.");
+    // Somebody else changed them in the browser meanwhile.
+    request.requirements[0].checks.clear();
+    let now = request.requirements[0].clone();
+    assert!(!review.has_typed(&request) && review.of(&now).decision == Decision::Pending && review.outdated(&now));
+    let mut other = review.clone();
+    other.renew(&now, false);
+    assert!(!other.outdated(&now) && other.of(&now).decision == Decision::Pending);
+    review.renew(&now, true);
+    assert!(!review.outdated(&now) && review.has_typed(&request) && review.of(&now).decision == Decision::Confirmed);
+}
+
+#[test]
+fn earlier_checks_count_until_a_later_request_ends_them() {
+    const IDS: [&str; 4] = ["RQ-20261225-101500-0001", "RQ-20261225-101500-0002", "RQ-20261225-101500-0003", "RQ-20261225-101500-0004"];
+    let mut page = Requests::default();
+    let mut second = agreed(IDS[1], Some(IDS[0]));
+    second["replaces"] = json!([format!("{}/REQ-002/A1", IDS[0])]);
+    let mut last = drafted(IDS[3]);
+    last["follows"] = IDS[1].into();
+    for file in [last, agreed(IDS[2], None), second, agreed(IDS[0], None)] {
+        page.shelf.all.push(Arc::new(Request::parse(file.to_string().as_bytes()).unwrap()));
+    }
+    let request = page.shelf.all[0].clone();
+    assert_eq!(page.before(&request).iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), [IDS[2], IDS[1]], "the first one is a part of the second");
+    let still: Vec<String> = page.still_counts(IDS[1]).into_iter().map(|(name, _)| name).collect();
+    assert!(still.len() == 11 && still.contains(&format!("{}/REQ-002/A2", IDS[0])) && still.contains(&format!("{}/REQ-001/A1", IDS[0])) && !still.contains(&format!("{}/REQ-002/A1", IDS[0])), "{still:?}");
+    assert!(page.check(&format!("{}/REQ-002/A1", IDS[0])).is_some() && page.check("REQ-002/A1").is_none());
+
+    let mut review = Review::default();
+    review.end(&request, &still[0]);
+    assert_eq!((review.replaces(&request), review.is_new(&request)), (&still[..1], true));
+    review.end(&request, &still[0]);
+    assert!(!review.is_new(&request), "taken back");
+    review.end(&request, &still[0]);
+    review.follow(&request, IDS[2]);
+    assert_eq!((review.follows(&request), review.replaces(&request).len()), (Some(IDS[2]), 0));
+    review.follow(&request, "");
+    assert_eq!((review.follows(&request), review.is_new(&request)), (None, true));
+    review.follow(&request, IDS[1]);
+    assert!(!review.is_new(&request) && review.follows(&request) == Some(IDS[1]));
+}
+
 #[test]
 fn checks_are_those_that_were_agreed_on() {
     let mut value = drafted(ID);
@@ -239,7 +354,7 @@ fn checks_are_those_that_were_agreed_on() {
     value["draft"]["requirements"][1]["checks"] = json!([]);
     let request = Request::parse(value.to_string().as_bytes()).unwrap();
     assert_eq!(
-        request.requirements[0].checks,
+        said(&request.requirements[0]),
         [
             "Is this so? Nothing is missing. (Compliance answers this)",
             "Example for gross pay: with bonus nothing, hours 45, night shift true, state “CA”, the answer is 2280, give or take 0.005.",
@@ -332,12 +447,12 @@ fn a_choice_about_other_words_does_not_count() {
         choice.decision = Decision::Confirmed;
         review.set(one, choice);
     }
-    assert_eq!(review.problem(&request, "Alex  morgan").unwrap(), "Alex Morgan asked for this, so somebody else has to approve it.");
-    assert_eq!(review.problem(&request, " ").unwrap(), "Enter your name.");
-    assert_eq!(review.problem(&request, "Sam"), None);
+    assert_eq!(review.problem(&request, "Alex  morgan", true).unwrap(), "Alex Morgan asked for this, so somebody else has to approve it.");
+    assert_eq!(review.problem(&request, " ", true).unwrap(), "Enter your name.");
+    assert_eq!(review.problem(&request, "Sam", true), None);
     request.requirements[1].statement = "Something else.".into();
     assert_eq!((review.changes(&request).len(), review.of(&request.requirements[1]).decision), (2, Decision::Pending));
-    assert_eq!(review.problem(&request, "Sam").unwrap(), "One requirement still needs a decision.");
+    assert_eq!(review.problem(&request, "Sam", true).unwrap(), "One requirement still needs a decision.");
 }
 
 #[test]
@@ -376,7 +491,7 @@ fn what_is_not_finished_survives() {
     let mut page = Requests::default();
     page.remember(Some(file.clone()));
     page.unfinished.form = Some(Form { problem: "Each Monday…".into(), page: 1, told: true, ..Default::default() });
-    page.unfinished.reviews.insert(ID.into(), Review { reviewer: Some("Sam".into()), choices: BTreeMap::from([("REQ-001".into(), Choice { decision: Decision::Rejected, ..Default::default() })]) });
+    page.unfinished.reviews.insert(ID.into(), Review { reviewer: Some("Sam".into()), choices: BTreeMap::from([("REQ-001".into(), Choice { decision: Decision::Rejected, checks: Some(vec![Check::new(true)]), ..Default::default() })]), ..Default::default() });
     page.keep().unwrap();
     let mut next = Requests::default();
     next.remember(Some(file.clone()));
@@ -440,12 +555,13 @@ fn the_real_rules() {
     assert!(request.status == Status::Drafted && !request.requirements.is_empty() && request.requirements.iter().all(|r| r.decision == Decision::Pending && !r.checks.is_empty()));
     assert_eq!(office.approver(&request).as_deref(), Some("Sam Rivera"));
     // The second one is rejected. The first has an example that agents must not see, and one that they may see.
-    let example = |calls: u32, answer: u32, shown: bool| json!({"kind": "example", "function": "calls_without_language", "inputs": {"calls": calls}, "expect": answer, "shown": shown});
+    let example = |calls: &str, answer: &str, shown: bool| Check { name: "Calls without language".into(), inputs: format!("Calls = {calls}"), answer: answer.into(), shown, ..Check::new(true) };
+    assert!(office.checks && office.roles.iter().any(|r| r == "Business owner"));
     let decide_with = |request: &Request, answer: u32, seen: u32, first: &str| -> Value {
         let one = |(i, r): (usize, &Requirement)| {
             let mut out = json!({"decision": if i == 1 { "rejected" } else { "confirmed" }, "statement": if i == 0 { first } else { &r.statement }, "note": if i == 1 { "Not now — später" } else { "" }});
             if i == 0 {
-                out["checks"] = json!([example(73019, answer, false), example(4100, seen, true)]);
+                out["checks"] = json!([example("73,019", &answer.to_string(), false).sent(&r.checks), example("4100", &seen.to_string(), true).sent(&r.checks)]);
             }
             (r.id.clone(), out)
         };
@@ -461,6 +577,29 @@ fn the_real_rules() {
     assert!(review(1, "Sam Rivera").unwrap_err().contains("Somebody else"));
     assert!(review(request.events.len(), "alex morgan").unwrap_err().contains("can't"));
     assert!(ask(&json!({"verb": "plan", "id": id})).is_err());
+    // What somebody typed is read by the rules, and comes back in the way that they understood it.
+    let first = request.requirements[0].id.clone();
+    let save = |request: &Request, checks: Value| ask(&json!({"verb": "review", "id": id, "events": request.events.len(), "reviewer": "Sam Rivera", "decisions": {first.clone(): {"checks": checks}}, "approve": false}));
+    let old = request.requirements[0].checks.clone();
+    let unclear = save(&request, json!([old[0].sent(&old), example("many", "", true).sent(&old), Check::new(true).sent(&old), example("4100", "$3", true).sent(&old)])).unwrap();
+    let places: Vec<(String, String)> = each(&unclear["wrong"], |w| (text(&w["requirement"]), text(&w["check"])));
+    assert_eq!(places, [(first.clone(), "2".into()), (first.clone(), "4".into())], "{unclear}");
+    assert!(unclear["wrong"][0]["why"].as_str().unwrap().contains("is empty") && read().events.len() == request.events.len());
+    let seen = Check { within: "0.5".into(), ..example("4,100", "3271", true) };
+    let answer = save(&request, json!([old[0].sent(&old), seen.sent(&old), Check { question: "Is it\nthere?".into(), who: "QA".into(), ..Check::new(false) }.sent(&old)])).unwrap();
+    assert!(answer["hints"][0].as_str().unwrap().contains("Add one that they can't see"), "{answer}");
+    let saved = read();
+    let now = &saved.requirements[0].checks;
+    assert_eq!((now.len(), &now[0], now[1].id.is_empty(), now[1].inputs.as_str(), now[1].within.as_str()), (3, &old[0], false, "Calls = 4100", "0.5"));
+    assert_eq!(now[2].said(), "Is it there? (QA answers this)");
+    // Typed again as it was read, nothing changes, and neither does what was only passed on.
+    let again: Vec<Value> = now.iter().map(|c| c.sent(&[])).collect();
+    save(&saved, json!(again)).unwrap();
+    save(&read(), now.iter().map(|c| c.sent(now)).collect()).unwrap();
+    assert_eq!(&read().requirements[0].checks, now);
+    let raw: Value = serde_json::from_slice(&fs::read(Path::new(&office.data).join(format!("{id}.json"))).unwrap()).unwrap();
+    assert_eq!(raw["draft"]["requirements"][0]["history"].as_array().unwrap().len(), 1, "it was changed once");
+    let request = read();
     review(request.events.len(), "Sam Rivera").unwrap();
     assert!(ask(&json!({"verb": "draft", "id": id})).unwrap_err().contains("approved already"));
     ask(&json!({"verb": "plan", "id": id})).unwrap();
@@ -479,7 +618,7 @@ fn the_real_rules() {
     // The wording of a requirement is what somebody approved. Around it, nobody is quoted.
     let around: String = page.lines().filter(|l| !l.starts_with("- REQ-")).collect();
     assert!(!around.contains('“') && !around.contains("copies") && !around.contains("Alex"), "{page}");
-    assert!(request.requirements[0].checks[0].contains("58246"), "people see the example");
+    assert!(said(&request.requirements[0])[0].contains("58246"), "people see the example");
     // What was agreed arrives as it was approved, and only one file has what agents must not see.
     let deliver = |id: &str| ask(&json!({"verb": "papers", "id": id})).and_then(|a| delivery::Papers::parse(&a)).and_then(|p| p.put(&project, false));
     deliver(&id).unwrap();
@@ -507,12 +646,21 @@ fn the_real_rules() {
     let approve = |answer: u32| ask(&json!({"verb": "review", "id": later, "events": again.events.len(), "reviewer": "Sam Rivera", "decisions": decide(&again, answer, new), "approve": true}));
     assert!(approve(1).unwrap_err().contains("different answers"));
     assert!(deliver(&later).unwrap_err().contains("Nothing is agreed"));
-    // It replaces the example that agents see. The browser app has a place to say so.
-    let file = Path::new(&office.data).join(format!("{later}.json"));
-    let mut changed: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-    changed["replaces"] = json!([agreed["requirements"][0]["checks"][1]["id"]]);
-    fs::write(&file, changed.to_string()).unwrap();
-    ask(&json!({"verb": "review", "id": later, "events": again.events.len(), "reviewer": "Sam Rivera", "decisions": decide_with(&again, 58246, 3300, new), "approve": true})).unwrap();
+    // It replaces the example that agents see. Chevron lists the same earlier requests and checks as the rules.
+    let page = Requests { shelf: Shelf::load(&office.data, &Shelf::default()), ..Default::default() };
+    assert_eq!(page.before(&again).iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), [id.as_str()]);
+    let still = page.still_counts(&id);
+    let ended = still.iter().find(|(_, c)| c.shown && c.example).unwrap().0.clone();
+    assert_eq!(ended, agreed["requirements"][0]["checks"][1]["id"].as_str().unwrap());
+    let decide_later = |more: Value| {
+        let mut question = json!({"verb": "review", "id": later, "events": again.events.len(), "reviewer": "Sam Rivera", "decisions": decide_with(&again, 58246, 3300, new), "approve": true});
+        question.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        ask(&question)
+    };
+    assert!(decide_later(json!({"replaces": ["RQ-1/REQ-001/A9"]})).unwrap_err().contains("No earlier check has this ID"));
+    assert!(decide_later(json!({"follows": later})).unwrap_err().contains("can't be the request that this one changes"));
+    decide_later(json!({"replaces": [ended]})).unwrap();
+    assert_eq!(Shelf::load(&office.data, &Shelf::default()).all.iter().find(|r| r.id == later).unwrap().replaces, [ended]);
     deliver(&later).unwrap();
     assert!(!tests().contains("3271") && fs::read_to_string(Path::new(&project).join(delivery::tests_for(&later))).unwrap().contains("3300"), "a replaced example would fail for ever");
     fs::write(Path::new(&project).join(delivery::SETTINGS), "[app]\nname = \"calls\"\nmode = \"shiny\"\n").unwrap();

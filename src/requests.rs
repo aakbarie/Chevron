@@ -18,6 +18,7 @@ use eframe::egui::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::agreed::Check;
 use crate::app::{App, Dialog, Event};
 use crate::board::Item;
 use crate::checks::is_key;
@@ -84,7 +85,7 @@ pub struct Requirement {
     /// What somebody should look at twice.
     pub flags: Vec<String>,
     /// How to tell that it is met.
-    pub checks: Vec<String>,
+    pub checks: Vec<Check>,
     pub decision: Decision,
     pub note: String,
 }
@@ -144,6 +145,8 @@ pub struct Request {
     pub priority: String,
     /// The request that this one wants to change.
     pub follows: Option<String>,
+    /// The checks of earlier requests that no longer count, each with its full name.
+    pub replaces: Vec<String>,
     pub problem: String,
     pub wishlist: String,
     pub answers: BTreeMap<String, Answer>,
@@ -163,7 +166,7 @@ pub struct Request {
     pub events: Vec<Happened>,
 }
 
-fn text(value: &Value) -> String {
+pub fn text(value: &Value) -> String {
     match value {
         Value::String(text) => text.trim().to_owned(),
         Value::Number(n) => n.to_string(),
@@ -203,25 +206,6 @@ pub fn shorten(text: &str, most: usize) -> String {
     format!("{}…", part[..end].trim_end_matches(|c: char| c.is_ascii_punctuation() || c == ' '))
 }
 
-/// A check that was agreed on: a question for a person, or an example with its answer.
-fn check(one: &Value) -> String {
-    if one["kind"] != "example" {
-        let who = text(&one["who"]);
-        return if who.is_empty() { text(&one["question"]) } else { format!("{} ({who} answers this)", text(&one["question"])) };
-    }
-    let value = |v: &Value| match v {
-        Value::String(s) => format!("“{s}”"),
-        Value::Null => "nothing".into(),
-        other => other.to_string(),
-    };
-    let plain = |name: &str| name.replace('_', " ");
-    let given: Vec<String> = one["inputs"].as_object().into_iter().flatten().map(|(name, v)| format!("{} {}", plain(name), value(v))).collect();
-    let given = if given.is_empty() { String::new() } else { format!("with {}, ", given.join(", ")) };
-    let about = one["tolerance"].as_f64().filter(|t| *t > 0.0).map_or(String::new(), |_| format!(", give or take {}", one["tolerance"]));
-    let secret = if one["shown"] == false { " Agents don't get to see this example." } else { "" };
-    format!("Example for {}: {given}the answer is {}{about}.{secret}", plain(&text(&one["function"])), value(&one["expect"]))
-}
-
 impl Request {
     /// Read a file. `None` if it is not a request.
     pub fn parse(bytes: &[u8]) -> Option<Self> {
@@ -240,8 +224,8 @@ impl Request {
             flags: many(&r["flags"]),
             // What was drafted first stays in the file, also when the business owner has agreed on something else.
             checks: match r["checks"].as_array() {
-                Some(agreed) => agreed.iter().map(check).collect(),
-                None => each(&r["acceptance"], |a| format!("Given {}, when {}, then {}.", text(&a["given"]), text(&a["when"]), text(&a["then"]).trim_end_matches('.'))),
+                Some(agreed) => agreed.iter().map(Check::of).collect(),
+                None => r["acceptance"].as_array().into_iter().flatten().enumerate().map(|(i, one)| Check::first(i, one)).collect(),
             },
             decision: Decision::of(&text(&r["decision"])),
             note: text(&r["review_note"]),
@@ -280,6 +264,7 @@ impl Request {
             level: if level[0].is_empty() { String::new() } else { format!("Level {}, {}", level[0], level[1].to_lowercase()) },
             priority: text(&about["priority"]),
             follows: Some(text(&all["follows"])).filter(|id| is_id(id)),
+            replaces: many(&all["replaces"]),
             problem: text(&words["problem"]),
             wishlist: text(&words["wishlist"]),
             answers: all["answers"].as_object().into_iter().flatten().map(|(q, a)| (q.clone(), Answer { value: many(&a["value"]), detail: text(&a["detail"]) })).collect(),
@@ -333,6 +318,9 @@ pub struct Office {
     /// The folder with the requests.
     pub data: String,
     pub questions: Vec<Question>,
+    /// The rules know checks, and these can answer the questions among them.
+    pub checks: bool,
+    pub roles: Vec<String>,
     model: String,
     state: String,
 }
@@ -395,7 +383,7 @@ impl Office {
             detail_for: many(&q["detail_options"]),
             detail: text(&q["detail_label"]),
         };
-        Self { name: text(&all["name"]), data: text(&all["data"]), questions: each(&all["questions"], question), model: text(&all["model"]), state: text(&all["state"]) }
+        Self { name: text(&all["name"]), data: text(&all["data"]), questions: each(&all["questions"], question), checks: all["checks"] == true, roles: many(&all["roles"]), model: text(&all["model"]), state: text(&all["state"]) }
     }
 
     /// Who drafts, in words.
@@ -529,8 +517,23 @@ pub struct Choice {
     pub decision: Decision,
     pub statement: String,
     pub note: String,
-    /// What the requirement said when this was chosen. If somebody else has changed it since, this does not count.
+    /// The checks, if the user has changed them.
+    pub checks: Option<Vec<Check>>,
+    /// What the requirement and its checks said when this was chosen. If somebody else has changed them since, this
+    /// does not count.
     pub about: String,
+    pub before: Vec<Check>,
+}
+
+impl Choice {
+    fn fits(&self, requirement: &Requirement) -> bool {
+        self.about == requirement.statement && (self.checks.is_none() || self.before == requirement.checks)
+    }
+
+    /// The checks as they are on the page.
+    pub fn checks<'a>(&'a self, requirement: &'a Requirement) -> &'a [Check] {
+        self.checks.as_ref().unwrap_or(&requirement.checks)
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
@@ -538,31 +541,91 @@ pub struct Choice {
 pub struct Review {
     pub reviewer: Option<String>,
     pub choices: BTreeMap<String, Choice>,
+    /// The earlier request that this one changes, if the user chose another one, or an empty text for none.
+    pub follows: Option<String>,
+    /// The earlier checks that no longer count, if the user has changed that.
+    pub replaces: Option<Vec<String>>,
 }
 
 impl Review {
     /// How things stand for a requirement, with what is not saved yet.
     pub fn of(&self, requirement: &Requirement) -> Choice {
-        let new = || Choice { decision: requirement.decision, statement: requirement.statement.clone(), note: requirement.note.clone(), about: requirement.statement.clone() };
-        self.choices.get(&requirement.id).filter(|c| c.about == requirement.statement).cloned().unwrap_or_else(new)
+        let new = || Choice { decision: requirement.decision, statement: requirement.statement.clone(), note: requirement.note.clone(), about: requirement.statement.clone(), ..Default::default() };
+        self.choices.get(&requirement.id).filter(|c| c.fits(requirement)).cloned().unwrap_or_else(new)
     }
 
-    pub fn set(&mut self, requirement: &Requirement, choice: Choice) {
-        if (choice.decision, &choice.statement, &choice.note) == (requirement.decision, &requirement.statement, &requirement.note) {
+    pub fn set(&mut self, requirement: &Requirement, mut choice: Choice) {
+        choice.checks.take_if(|c| *c == requirement.checks);
+        choice.before = if choice.checks.is_some() { requirement.checks.clone() } else { Vec::new() };
+        if (choice.decision, &choice.statement, &choice.note) == (requirement.decision, &requirement.statement, &requirement.note) && choice.checks.is_none() {
             self.choices.remove(&requirement.id);
         } else {
             self.choices.insert(requirement.id.clone(), choice);
         }
     }
 
+    /// What was chosen for a requirement that somebody else has changed since.
+    pub fn outdated(&self, requirement: &Requirement) -> bool {
+        self.choices.get(&requirement.id).is_some_and(|c| !c.fits(requirement))
+    }
+
+    /// Choose it again for the requirement as it is now, or forget it.
+    pub fn renew(&mut self, requirement: &Requirement, keep: bool) {
+        if let Some(mut choice) = self.choices.remove(&requirement.id).filter(|_| keep) {
+            choice.about.clone_from(&requirement.statement);
+            self.set(requirement, choice);
+        }
+    }
+
     /// What is different from the file.
     pub fn changes(&self, request: &Request) -> Vec<(String, Choice)> {
-        let new = |r: &Requirement| Some((r.id.clone(), self.choices.get(&r.id).filter(|c| c.about == r.statement)?.clone()));
+        let new = |r: &Requirement| Some((r.id.clone(), self.choices.get(&r.id).filter(|c| c.fits(r))?.clone()));
         request.requirements.iter().filter_map(new).collect()
     }
 
-    /// What stands in the way of approving it, in the order in which to deal with it.
-    pub fn problem(&self, request: &Request, reviewer: &str) -> Option<String> {
+    /// The earlier request that it changes, with what is not saved yet.
+    pub fn follows<'a>(&'a self, request: &'a Request) -> Option<&'a str> {
+        self.follows.as_ref().or(request.follows.as_ref()).map(String::as_str).filter(|id| !id.is_empty())
+    }
+
+    /// The earlier checks that no longer count.
+    pub fn replaces<'a>(&'a self, request: &'a Request) -> &'a [String] {
+        self.replaces.as_ref().unwrap_or(&request.replaces)
+    }
+
+    /// Choose the earlier request that this one changes. What ended with another one does not end with this one.
+    pub fn follow(&mut self, request: &Request, id: &str) {
+        if self.follows(request).unwrap_or_default() == id {
+            return;
+        }
+        let same = request.follows.as_deref().unwrap_or_default() == id;
+        (self.follows, self.replaces) = if same { (None, None) } else { (Some(id.to_owned()), Some(Vec::new())) };
+    }
+
+    /// Say that an earlier check no longer counts, or that it does after all.
+    pub fn end(&mut self, request: &Request, name: &str) {
+        let mut all = self.replaces(request).to_vec();
+        match all.iter().position(|n| n == name) {
+            Some(i) => _ = all.remove(i),
+            None => all.push(name.to_owned()),
+        }
+        let same = self.follows.is_none() && all.len() == request.replaces.len() && all.iter().all(|n| request.replaces.contains(n));
+        self.replaces = Some(all).filter(|_| !same);
+    }
+
+    /// Whether there is something to save.
+    pub fn is_new(&self, request: &Request) -> bool {
+        self.follows.is_some() || self.replaces.is_some() || !self.changes(request).is_empty()
+    }
+
+    /// Whether checks were typed that the rules have not read yet.
+    pub fn has_typed(&self, request: &Request) -> bool {
+        self.changes(request).iter().any(|(_, c)| c.checks.is_some())
+    }
+
+    /// What stands in the way of approving it, in the order in which to deal with it. `checked` is whether the rules
+    /// want to know how to tell that a requirement is met.
+    pub fn problem(&self, request: &Request, reviewer: &str, checked: bool) -> Option<String> {
         let all: Vec<Decision> = request.requirements.iter().map(|r| self.of(r).decision).collect();
         let pending = all.iter().filter(|d| **d == Decision::Pending).count();
         if pending > 0 {
@@ -571,10 +634,21 @@ impl Review {
         if !all.contains(&Decision::Confirmed) {
             return Some("Confirm at least one requirement.".into());
         }
+        let bare = |r: &&Requirement| {
+            let choice = self.of(r);
+            choice.decision == Decision::Confirmed && choice.checks(r).iter().all(Check::is_blank)
+        };
+        if let Some(bare) = request.requirements.iter().find(bare).filter(|_| checked) {
+            return Some(format!("{} has no check yet. Add an example, or a question for a person.", bare.id));
+        }
         if reviewer.trim().chars().count() < 2 {
             return Some("Enter your name.".into());
         }
-        same_person(reviewer, &request.requester).then(|| format!("{} asked for this, so somebody else has to approve it.", request.requester))
+        if same_person(reviewer, &request.requester) {
+            return Some(format!("{} asked for this, so somebody else has to approve it.", request.requester));
+        }
+        // Nobody should agree on a number that was read in another way than it was meant.
+        self.has_typed(request).then(|| "Save your decisions first, and look at how the checks were read. Once approved, they cannot be changed any more.".into())
     }
 }
 
@@ -737,6 +811,14 @@ pub struct Requests {
     pub unfinished: Unfinished,
     /// The requirements that the user is rewording or commenting on.
     pub editing: Vec<String>,
+    /// Those whose checks are being changed, each with its full name, such as `RQ-20261225-101500-3fa9/REQ-003`.
+    pub checking: Vec<String>,
+    /// What is not clear about a check, by the full name of its requirement and its place there.
+    pub unclear: BTreeMap<(String, usize), String>,
+    /// What the rules think is worth knowing before an approval, and for which request.
+    pub hints: Option<(String, Vec<String>)>,
+    /// Why the rules did not save or approve something, and for which request.
+    pub refused: Option<(String, String)>,
     /// What to call the request on the board.
     pub name: Option<String>,
     /// Put this one on the board as soon as the project that is being created is open.
@@ -965,6 +1047,9 @@ impl App {
                 return;
             }
             Err(e) => {
+                if matches!(work, Work::Review | Work::Approve) {
+                    self.requests.refused = Some((id, e.clone()));
+                }
                 self.fail(ctx, e);
                 self.look_at_requests(ctx);
                 return self.write_next(ctx);
@@ -975,14 +1060,14 @@ impl App {
                 (self.requests.office, self.requests.trouble) = (Some(Arc::new(Office::parse(&answer))), None);
             }
             Work::Submit => self.finish_submitting(ctx, &answer),
+            Work::Review | Work::Approve if answer["wrong"].as_array().is_some_and(|w| !w.is_empty()) => self.show_unclear(ctx, &id, &answer["wrong"]),
             Work::Review => {
-                self.requests.unfinished.reviews.remove(&id);
-                self.requests.editing.clear();
+                self.finish_deciding(&id);
+                self.requests.hints = Some((id, many(&answer["hints"]))).filter(|(_, hints)| !hints.is_empty());
                 self.tell(ctx, "Your decisions are saved");
             }
             Work::Approve => {
-                self.requests.unfinished.reviews.remove(&id);
-                self.requests.editing.clear();
+                self.finish_deciding(&id);
                 self.tell(ctx, "Approved. Now the plan is being written.");
                 self.plan_request(ctx, &id);
             }
@@ -996,6 +1081,29 @@ impl App {
         }
         self.look_at_requests(ctx);
         self.write_next(ctx);
+    }
+
+    fn finish_deciding(&mut self, id: &str) {
+        let page = &mut self.requests;
+        page.unfinished.reviews.remove(id);
+        page.editing.clear();
+        page.checking.retain(|c| !c.starts_with(id));
+        page.hints = None;
+    }
+
+    /// The rules could not make sense of some checks, so nothing was saved. Say so where they were typed.
+    fn show_unclear(&mut self, ctx: &Context, id: &str, wrong: &Value) {
+        let place = |w: &Value| Some(((format!("{id}/{}", text(&w["requirement"])), text(&w["check"]).parse::<usize>().ok()?.checked_sub(1)?), text(&w["why"])));
+        let unclear: BTreeMap<_, _> = wrong.as_array().into_iter().flatten().filter_map(place).collect();
+        for (requirement, _) in unclear.keys() {
+            if !self.requests.checking.contains(requirement) {
+                self.requests.checking.push(requirement.clone());
+            }
+        }
+        let mut where_to: Vec<&str> = unclear.keys().map(|(requirement, _)| &requirement[id.len() + 1..]).collect();
+        where_to.dedup();
+        self.fail(ctx, format!("Nothing is saved yet. Look at the checks of {} again.", where_to.join(", ")));
+        self.requests.unclear = unclear;
     }
 
     // ---- A new request
@@ -1054,9 +1162,24 @@ impl App {
     pub fn save_review(&mut self, ctx: &Context, id: &str, approve: bool) {
         let Some(request) = self.requests.get(id).cloned() else { return };
         let review = self.requests.unfinished.reviews.get(id).cloned().unwrap_or_default();
-        let changes = review.changes(&request).into_iter();
-        let decisions: serde_json::Map<String, Value> = changes.map(|(id, c)| (id, json!({"decision": c.decision, "statement": c.statement, "note": c.note}))).collect();
-        let question = json!({"events": request.events.len(), "reviewer": self.reviewer(&request), "decisions": decisions, "approve": approve});
+        let decision = |(id, c): (String, Choice)| {
+            let mut out = json!({"decision": c.decision, "statement": c.statement, "note": c.note});
+            if let Some(checks) = &c.checks {
+                out["checks"] = checks.iter().map(|one| one.sent(&c.before)).collect();
+            }
+            (id, out)
+        };
+        let decisions: serde_json::Map<String, Value> = review.changes(&request).into_iter().map(decision).collect();
+        let mut question = json!({"events": request.events.len(), "reviewer": self.reviewer(&request), "decisions": decisions, "approve": approve});
+        // Older rules know nothing about these two.
+        if let Some(follows) = &review.follows {
+            question["follows"] = follows.clone().into();
+        }
+        if let Some(replaces) = &review.replaces {
+            question["replaces"] = replaces.clone().into();
+        }
+        self.requests.unclear.clear();
+        self.requests.refused = None;
         self.ask_rules(ctx, id.to_owned(), if approve { Work::Approve } else { Work::Review }, question);
     }
 

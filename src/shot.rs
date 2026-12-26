@@ -1326,7 +1326,59 @@ const SCENES: &[(&str, Step, f64)] = &[
         ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1100.0, 1700.0)));
         app.requests.editing = vec!["REQ-003".into()];
     }, 1.0),
-    ("U8-request-plan", |app, _| {
+    ("U7a-request-example", |app, ctx| {
+        use crate::agreed::Check;
+        app.requests.editing.clear();
+        app.requests.checking = vec!["RQ-20270112-091200-51c0/REQ-001".into()];
+        let request = app.requests.get("RQ-20270112-091200-51c0").expect("the demo has it").clone();
+        let review = app.requests.unfinished.reviews.entry(request.id.clone()).or_default();
+        let first = &request.requirements[0];
+        let example = Check { name: "Visits in a week".into(), inputs: "Monday = 12\nTuesday = 9".into(), answer: "21".into(), shown: false, ..Check::new(true) };
+        review.set(first, crate::requests::Choice { checks: Some(vec![first.checks[0].clone(), example]), ..review.of(first) });
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1100.0, 990.0)));
+    }, 1.0),
+    ("U7b-request-checks", |app, ctx| {
+        use crate::agreed::Check;
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1100.0, 1700.0)));
+        app.requests.checking = vec!["RQ-20270112-091200-51c0/REQ-001".into()];
+        let request = app.requests.get("RQ-20270112-091200-51c0").expect("the demo has it").clone();
+        let review = app.requests.unfinished.reviews.entry(request.id.clone()).or_default();
+        let first = &request.requirements[0];
+        let mut choice = review.of(first);
+        let example = Check { name: "Visits in a week".into(), inputs: "Monday = 12\nTuesday = 9".into(), answer: "21".into(), ..Check::new(true) };
+        choice.checks = Some(vec![first.checks[0].clone(), example.clone(), Check { inputs: "Monday = 40\nTuesday".into(), answer: "40".into(), shown: false, ..example }]);
+        review.set(first, choice);
+        app.requests.unclear.insert(("RQ-20270112-091200-51c0/REQ-001".into(), 2), "“Tuesday” needs a name and a value, such as: Hours = 45".into());
+    }, 1.0),
+    ("U7c-request-earlier", |app, ctx| {
+        app.requests.checking.clear();
+        app.requests.unclear.clear();
+        let review = app.requests.unfinished.reviews.entry("RQ-20270112-091200-51c0".into()).or_default();
+        review.follows = Some("RQ-20270111-140500-7be2".into());
+        review.replaces = Some(vec!["RQ-20270111-140500-7be2/REQ-001/A1".into()]);
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1100.0, 1800.0)));
+    }, 1.0),
+    ("U7d-request-refused", |app, _| {
+        let id = "RQ-20270112-091200-51c0";
+        let review = app.requests.unfinished.reviews.get_mut(id).expect("it was changed");
+        (review.follows, review.replaces) = (None, None);
+        app.requests.refused = Some((id.into(), "REQ-001 still quotes or names the employee. Say what is needed in neutral words: agents read the approved wording.".into()));
+        app.requests.hints = Some((id.into(), vec!["Agents can see every example of Visits in a week. Add one that they can't see. Otherwise the answers could simply be written into the code.".into()]));
+        let request = app.requests.get(id).expect("the demo has it").clone();
+        for one in &request.requirements {
+            let review = app.requests.unfinished.reviews.get_mut(id).expect("it was changed");
+            review.set(one, crate::requests::Choice { decision: crate::requests::Decision::Confirmed, ..review.of(one) });
+        }
+        app.requests.unfinished.reviews.get_mut(id).expect("it was changed").reviewer = Some("Sam Rivera".into());
+    }, 1.0),
+    ("U7e-request-checks-narrow", |app, ctx| {
+        (app.requests.refused, app.requests.hints) = (None, None);
+        app.requests.checking = vec!["RQ-20270112-091200-51c0/REQ-001".into()];
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(560.0, 1500.0)));
+    }, 1.0),
+    ("U8-request-plan", |app, ctx| {
+        app.requests.checking.clear();
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1100.0, 1280.0)));
         app.requests.editing.clear();
         app.requests.open = Some("RQ-20270111-140500-7be2".into());
     }, 1.0),
@@ -1371,7 +1423,7 @@ fn pretend_rules(question: &serde_json::Value) -> Result<serde_json::Value, Stri
         return Ok(json!({"id": question["id"]}));
     }
     let one = |id: &str, about: &str, section: &str, text: &str, help: &str, sort: &str, options: &[&str]| json!({"qid": id, "key": about, "section": section, "text": text, "help": help, "type": sort, "options": options, "required": true, "detail_options": [], "detail_label": ""});
-    Ok(json!({"name": "pretend", "data": in_demo("Requests/Files"), "model": "small:9b", "state": "ready", "questions": [
+    Ok(json!({"name": "pretend", "data": in_demo("Requests/Files"), "model": "small:9b", "state": "ready", "checks": true, "roles": ["Requester", "Business owner", "Business analyst", "QA"], "questions": [
         one("Q1", "often", "How it is done today", "How often do you do this work?", "", "single", &["Several times a day", "Every day", "Every week", "Every month", "Not sure"]),
         one("Q2", "systems", "How it is done today", "Where is the information that you need?", "Think of everything that you open while you do it.", "multi", &["Email", "Spreadsheets", "The patient record", "Paper", "Not sure"]),
         one("Q3", "steps", "How it is done today", "What do you do, step by step?", "Write it down as you would for somebody who does it for you next week.", "text", &[]),
