@@ -65,6 +65,8 @@ pub struct Settings {
     pub code_help: bool,
     pub show_files: bool,
     pub show_agents: bool,
+    /// Code, a terminal and the agents side by side, each in a place that stays.
+    pub split: bool,
     /// The variables beside the results.
     pub show_variables: bool,
     /// The name of the shell for new terminals, if it is not the usual one.
@@ -127,6 +129,7 @@ impl Default for Settings {
             code_help: true,
             show_files: true,
             show_agents: true,
+            split: false,
             show_variables: true,
             shell: None,
             appearance: Appearance::System,

@@ -11,6 +11,7 @@ use crate::deploy_view::{Reaction, body, buttons, heading};
 use crate::guide::{self, Picturing, Which};
 use crate::machine::Machine;
 use crate::markdown::{self, Block, Mark, Placed, Span};
+use crate::rooms_view;
 use crate::theme::{self, Kind, Look, button};
 use crate::view::{Action, quiet, row};
 
@@ -31,7 +32,7 @@ pub fn page(app: &mut App, ui: &mut Ui) {
     let ui = &mut whole;
     top(app, ui, look, left, width, &mut actions);
     if app.guide.loaded {
-        ScrollArea::vertical().id_salt(("guide", app.guide.which as usize)).auto_shrink(false).show(ui, |ui| {
+        ScrollArea::vertical().id_salt((rooms_view::own(app, "guide"), app.guide.which as usize)).auto_shrink(false).show(ui, |ui| {
             let column = Rect::from_min_size(pos2(left, ui.cursor().top()), vec2(width, ui.available_height()));
             ui.scope_builder(UiBuilder::new().max_rect(column).layout(Layout::top_down(Align::Min)), |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;

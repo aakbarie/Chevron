@@ -157,6 +157,13 @@ pub struct Search {
     pub working: bool,
 }
 
+impl Search {
+    /// What is known about files is the same for every project.
+    pub fn share_with(&mut self, other: &Self) {
+        self.skips = other.skips.clone();
+    }
+}
+
 /// A project that was searched.
 #[derive(Debug, PartialEq)]
 pub struct Home {
@@ -313,7 +320,7 @@ impl App {
         let (latest, skips) = (self.search.latest.clone(), self.search.skips.clone());
         let stale = move || latest.load(Ordering::Relaxed) != ticket;
         if self.search.everywhere && let Some(finder) = &finder {
-            let unsaved = self.docs.iter().filter(|d| d.dirty && d.machine.is_local());
+            let unsaved = self.all_docs().filter(|d| d.dirty && d.machine.is_local());
             let open: Vec<(String, String)> = unsaved.filter_map(|d| Some((d.path.clone()?, d.text.clone()))).collect();
             let (projects, post, finder) = (self.searched_projects(), self.posting(ctx), finder.clone());
             return self.job(ctx, move || {
@@ -328,7 +335,7 @@ impl App {
             return;
         };
         // What is on the page counts, also if it is not saved yet.
-        let open: HashMap<String, String> = self.docs.iter().filter(|d| d.dirty && d.machine.same(&machine)).filter_map(|d| Some((machine.relative(&root, d.path.as_ref()?)?, d.text.clone()))).collect();
+        let open: HashMap<String, String> = self.all_docs().filter(|d| d.dirty && d.machine.same(&machine)).filter_map(|d| Some((machine.relative(&root, d.path.as_ref()?)?, d.text.clone()))).collect();
         self.job(ctx, move || {
             let place = Place { machine: &machine, root: &root, without: &[] };
             let (found, limited) = look_through(&skips, &place, &finder, &query, &open, MOST, &stale);

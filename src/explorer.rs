@@ -107,6 +107,8 @@ pub enum Preview {
 /// Asks the user for a file or folder.
 pub struct Picker {
     pub pick: Pick,
+    /// The project that it is for. Another one may come to the front in the meantime.
+    pub room: u64,
     pub explorer: Explorer,
     /// The name to save as.
     pub name: String,
@@ -684,8 +686,8 @@ impl App {
 
     pub fn work(&mut self, ctx: &Context, which: Which, work: Work) {
         if let Work::Bin(paths) = &work {
-            let open = self.workspace.as_ref().filter(|w| w.machine.is_local()).map(|w| w.root.clone());
-            if open.is_some_and(|root| paths.iter().any(|p| within(p, &root))) {
+            let open = self.all_workspaces().filter(|w| w.machine.is_local()).any(|w| paths.iter().any(|p| within(p, &w.root)));
+            if open {
                 return self.fail(ctx, "This project is open. Close it before you move it to the bin.".replace("the bin", &format!("the {BIN}")));
             }
         }
@@ -778,7 +780,8 @@ impl App {
     pub fn finish_leaving(&mut self, ctx: &Context) {
         if self.working == 0 && std::mem::take(&mut self.leaving) {
             if self.has_unsaved() {
-                self.dialog = Some(Dialog::Quit);
+                // Where the user sees it, whichever project the files were for.
+                self.within(self.rooms.front(), |app| app.dialog = Some(Dialog::Quit));
             } else {
                 self.quit(ctx);
             }
@@ -787,19 +790,23 @@ impl App {
 
     /// Everything that knows a path learns the new one: open files, the open project and the settings.
     fn follow_move(&mut self, ctx: &Context, from: &str, to: &str) {
-        for doc in self.docs.iter_mut().filter(|d| d.machine.is_local()) {
-            if let Some(new) = doc.path.as_ref().and_then(|p| moved(p, from, to)) {
-                doc.path = Some(new);
-                doc.version += 1;
-            }
-        }
         if self.settings.follow_move(from, to) {
             self.save_settings(ctx);
         }
-        let root = self.workspace.as_ref().filter(|w| w.machine.is_local()).and_then(|w| moved(&w.root, from, to));
-        if let Some(root) = root {
-            self.open_folder(ctx, root);
-        }
+        self.keeper.follow_move(from, to);
+        self.in_every_project(|app| {
+            for doc in app.docs.iter_mut().filter(|d| d.machine.is_local()) {
+                if let Some(new) = doc.path.as_ref().and_then(|p| moved(p, from, to)) {
+                    doc.path = Some(new);
+                    doc.version += 1;
+                }
+            }
+            let root = app.workspace.as_ref().filter(|w| w.machine.is_local()).and_then(|w| moved(&w.root, from, to));
+            if let Some(root) = root {
+                app.change_root(ctx, root);
+            }
+        });
+        self.remember_projects();
     }
 
     // ---- Asking for a file or folder
@@ -826,7 +833,7 @@ impl App {
             _ => String::new(),
         };
         // The folder may not exist yet, but one above it does.
-        self.picker = Some(Picker { pick, explorer: Explorer { folder: start.unwrap_or(home), climb: true, ..Default::default() }, name });
+        self.picker = Some(Picker { pick, room: self.rooms.here(), explorer: Explorer { folder: start.unwrap_or(home), climb: true, ..Default::default() }, name });
         self.find_places(ctx);
         self.look_again(ctx, Which::Sheet);
     }
@@ -855,13 +862,14 @@ impl App {
     pub fn finish_picking(&mut self, ctx: &Context) {
         let (path, replace) = (self.picked(), self.would_replace());
         if path.is_some() && let Some(picker) = self.picker.take() {
+            self.go_to(ctx, picker.room);
             self.use_pick(ctx, picker.pick, path, replace);
         }
     }
 
     pub fn cancel_picking(&mut self, ctx: &Context) {
         if let Some(picker) = self.picker.take() {
-            self.use_pick(ctx, picker.pick, None, false);
+            self.within(picker.room, |app| app.use_pick(ctx, picker.pick, None, false));
         }
     }
 

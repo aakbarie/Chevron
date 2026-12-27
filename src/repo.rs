@@ -287,7 +287,7 @@ impl App {
         let Some(top) = self.status().map(|s| s.top.clone()) else { return true };
         // Git may write the way to the same folder differently.
         let inside = |d: &&crate::document::Document| d.dirty && d.path.as_ref().is_some_and(|p| [&top, &self.repo.root].iter().any(|r| d.machine.relative(r, p).is_some()));
-        let names: Vec<String> = self.docs.iter().filter(inside).map(|d| d.title()).collect();
+        let names: Vec<String> = self.all_docs().filter(inside).map(|d| d.title()).collect();
         if !names.is_empty() {
             let names: Vec<&str> = names.iter().map(String::as_str).collect();
             self.repo.trouble = Some(format!("Save {} first.", together(&names)));

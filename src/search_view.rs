@@ -7,6 +7,7 @@ use crate::app::App;
 use crate::board_view::{segments, tick};
 use crate::document::file_name;
 use crate::memory_view::plural;
+use crate::rooms_view;
 use crate::search::{Home, InFile, Line, Query};
 use crate::theme::{self, Icon, Kind, Look, button, describe};
 use crate::view::{Action, quiet, row};
@@ -171,7 +172,7 @@ fn list(app: &App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) {
             }
         }
     }
-    ScrollArea::vertical().id_salt("search results").auto_shrink(false).show_viewport(ui, |ui, view| {
+    ScrollArea::vertical().id_salt(rooms_view::own(app, "search results")).auto_shrink(false).show_viewport(ui, |ui, view| {
         ui.set_height(y + 24.0);
         let origin = ui.max_rect().min;
         let width = ui.available_width();
@@ -276,8 +277,9 @@ fn line_row(app: &App, ui: &mut Ui, look: &Look, rect: Rect, file: &InFile, line
     if response.clicked() {
         let (elsewhere, key, line, cols) = (file.home.is_some(), file.key(), line.line, line.cols.clone());
         actions.push(Box::new(move |app, ctx| {
-            let path = if elsewhere { Some(key) } else { app.workspace.as_ref().map(|w| w.machine.join(&w.root, &key)) };
-            if let Some(path) = path {
+            if elsewhere {
+                app.open_there(ctx, crate::machine::Machine::Local, key, line, cols);
+            } else if let Some(path) = app.workspace.as_ref().map(|w| w.machine.join(&w.root, &key)) {
                 app.open_to(ctx, path, line, cols);
             }
         }));

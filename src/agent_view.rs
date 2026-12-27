@@ -7,8 +7,10 @@ use eframe::egui::{
     vec2,
 };
 
+use crate::explorer::name_of;
 use crate::agent::{self, Change, Entry, Task, Verdict, Who};
 use crate::app::{App, Command};
+use crate::cloud::{self, Talk};
 use crate::checks_view;
 use crate::connect::State;
 use crate::connect_view;
@@ -16,7 +18,7 @@ use crate::memory::Source;
 use crate::document::file_name;
 use crate::help::{Piece, pieces};
 use crate::theme::{self, Icon, Kind, Look, button, describe, icon_button};
-use crate::view::{Action, TOP, quiet, row, tip};
+use crate::view::{Action, TOP, Tab, marked_tab, quiet, row, tip};
 
 const PAD: f32 = 18.0;
 
@@ -25,7 +27,7 @@ fn plural(n: usize, what: &str) -> String {
 }
 
 /// What a task is up to, in a word or two.
-fn state(task: &Task) -> String {
+pub fn state(task: &Task) -> String {
     match task.waiting() {
         _ if task.working => "Working".into(),
         _ if task.asks => "Waits for your answer".into(),
@@ -38,7 +40,15 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     let look = theme::look(&ctx);
     let mut actions: Vec<Action> = Vec::new();
-    let panel = Panel::right("agents").default_size(348.0).size_range(300.0..=560.0).show_separator_line(false);
+    let split = app.split();
+    let panel = if split {
+        // Half of what the files leave, and the code keeps enough to be read.
+        let room = ui.available_width();
+        Panel::right("agents side").default_size((room * 0.46).round()).size_range(300.0..=(room - 400.0).max(300.0))
+    } else {
+        Panel::right("agents").default_size(348.0).size_range(300.0..=560.0)
+    };
+    let panel = panel.show_separator_line(false);
     panel.frame(Frame::NONE.fill(look.side)).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         let (header, _) = ui.allocate_exact_size(vec2(ui.available_width(), TOP), Sense::hover());
@@ -47,35 +57,54 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
         if icon_button(&mut icons, Icon::Agents, "Hide Agents").on_hover_text(tip(Command::ToggleAgents)).clicked() {
             actions.push(Box::new(|app, ctx| app.run(ctx, Command::ToggleAgents)));
         }
+        if split {
+            put_away(app, &mut icons, &mut actions);
+        }
         if app.agents.current.is_some() && !app.agents.connected.is_empty() && icon_button(&mut icons, Icon::Add, "New Task").on_hover_text("New Task").clicked() {
             actions.push(Box::new(|app, _| {
                 app.agents.current = None;
                 app.agents.focus = true;
             }));
         }
-        theme::write(ui.painter(), header.left_center() + vec2(PAD, 0.0), "Agents", theme::title(22.0), look.text, 200.0);
+        if split && !app.agents.tasks.is_empty() {
+            let rest = Rect::from_min_max(header.min + vec2(12.0, 0.0), pos2(icons.min_rect().left() - 8.0, header.bottom()));
+            tabs(app, &mut row(ui, rest, Layout::top_down(Align::Min)), look, &mut actions);
+        } else {
+            theme::write(ui.painter(), header.left_center() + vec2(PAD, 0.0), "Agents", theme::title(22.0), look.text, 200.0);
+        }
 
         if app.agents.connected.is_empty() && app.agents.tasks.is_empty() {
             introduction(app, ui, look, &mut actions);
             return;
         }
-        let current = app.agents.current.and_then(|id| app.agents.tasks.iter().find(|t| t.id == id));
-        let can_write = match current.map(|t| &t.who) {
-            None | Some(Who::Inside(_)) => !app.agents.connected.is_empty(),
-            Some(Who::Elsewhere(_)) => true,
-            Some(Who::Outside(_)) => false,
-        };
-        if can_write {
+        let can_ask = app.can_ask();
+        if can_ask {
             composer(app, ui, look, &mut actions);
         }
-        tasks(app, ui, look, &mut actions);
-        if let Some(task) = app.agents.current.and_then(|id| app.agents.tasks.iter().find(|t| t.id == id)) {
-            conversation(ui, look, task, app.memory_is_on(), app.review == Some(task.id), &mut actions);
+        // Tabs take the place of the list, unless there is nothing else to show.
+        if !split || !can_ask && app.agents.current.is_none() {
+            tasks(app, ui, look, &mut actions);
+        }
+        let moves = app.settings.animations;
+        match app.agents.current.and_then(|id| app.agents.tasks.iter().find(|t| t.id == id)) {
+            Some(task) => {
+                if can_ask {
+                    voice(ui, look, task, moves, &mut actions);
+                }
+                conversation(ui, look, task, Around { can_keep: app.memory_is_on(), reviewing: app.review == Some(task.id), has_cloud: can_ask }, &mut actions);
+            }
+            None if can_ask => nobody_yet(app, ui, look, moves),
+            None => {}
         }
     });
     for action in actions {
         action(app, &ctx);
     }
+}
+
+/// The box for writing to an agent.
+pub fn ask_id() -> Id {
+    Id::unique("ask box")
 }
 
 fn column(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
@@ -124,7 +153,10 @@ fn tasks(app: &App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) {
         return;
     }
     ScrollArea::vertical().id_salt("tasks").max_height(ui.available_height() * 0.36).auto_shrink([false, true]).show(ui, |ui| {
-        for task in app.agents.tasks.iter().rev() {
+        // Those of the project in front come first. The others say where they are.
+        let all = app.agents.tasks.iter().rev().map(|t| (t, app.elsewhere(t)));
+        let (mine, others): (Vec<_>, Vec<_>) = all.partition(|(_, place)| place.is_none());
+        for (task, place) in mine.into_iter().chain(others) {
             let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
             let selected = app.agents.current == Some(task.id);
             describe(&response, selected, &task.title);
@@ -141,22 +173,164 @@ fn tasks(app: &App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) {
                 p.circle_filled(pos2(x + 3.5, rect.center().y + 9.5), 3.0, if task.working { look.working } else { look.spark });
                 at += 13.0;
             }
-            let line = format!("{}  ·  {}", task.who.name(), state(task));
+            let line = match place {
+                None => format!("{}  ·  {}", task.who.name(), state(task)),
+                Some(_) => format!("{}  ·  {}  ·  {}", name_of(&task.root), task.who.name(), state(task)),
+            };
             theme::write(p, pos2(at, rect.center().y + 9.5), &line, theme::body(12.0), look.soft, shape.right() - at - 10.0);
             if response.clicked() {
                 let id = task.id;
-                actions.push(Box::new(move |app, _| {
-                    app.agents.current = Some(id);
-                    // Keep showing the changes that belong to the conversation.
-                    app.review = app.review.map(|_| id);
-                }));
+                actions.push(Box::new(move |app, ctx| app.go_to_task(ctx, Some(id))));
             }
         }
     });
     ui.add_space(8.0);
 }
 
-fn conversation(ui: &mut Ui, look: &Look, task: &Task, can_keep: bool, reviewing: bool, actions: &mut Vec<Action>) {
+// ---- The split screen
+
+/// A tab for each conversation, the newest last.
+fn tabs(app: &App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) {
+    let current = app.agents.current;
+    let room = ui.available_width() as i32;
+    ScrollArea::horizontal().id_salt("conversations").auto_shrink([false, true]).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for task in app.task_tabs() {
+                let id = task.id;
+                let dot = task.is_open().then_some(if task.working && !task.asks { look.working } else { look.spark });
+                let name = if task.is_open() { format!("{}, {}", task.title, state(task)) } else { task.title.clone() };
+                let (tab, close) = marked_tab(ui, look, Tab { title: &task.title, name: &name, active: current == Some(id), dot, closes: !task.is_open(), width: 150.0 });
+                if current == Some(id) && theme::changed(ui.ctx(), "conversation in view", (id, room)) {
+                    ui.scroll_to_rect(tab.rect, None);
+                }
+                if close.is_some_and(|c| c.clicked()) || tab.middle_clicked() {
+                    actions.push(Box::new(move |app, ctx| app.put_away(ctx, id)));
+                } else if tab.clicked() {
+                    actions.push(Box::new(move |app, ctx| app.go_to_task(ctx, Some(id))));
+                }
+                let place = app.elsewhere(task).map(|_| name_of(&task.root).to_owned());
+                let about = [place, Some(task.who.name().to_owned()), Some(state(task))].into_iter().flatten().collect::<Vec<_>>().join("  ·  ");
+                tab.on_hover_text(format!("{}\n{about}", task.title));
+            }
+            if current.is_none() && !app.agents.connected.is_empty() {
+                let (tab, _) = marked_tab(ui, look, Tab { title: "New Task", name: "New Task", active: true, dot: None, closes: false, width: 150.0 });
+                if theme::changed(ui.ctx(), "conversation in view", (0_u64, room)) {
+                    ui.scroll_to_rect(tab.rect, None);
+                }
+            }
+        });
+    });
+}
+
+/// The list of conversations without a tab.
+fn put_away(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
+    let shown: Vec<u64> = app.task_tabs().iter().map(|t| t.id).collect();
+    let mut rest = app.agents.tasks.iter().rev().filter(|t| !shown.contains(&t.id)).peekable();
+    if rest.peek().is_none() {
+        return;
+    }
+    let button = icon_button(ui, Icon::Down, "Other Conversations");
+    Popup::menu(&button).show(|ui| {
+        ui.set_min_width(210.0);
+        ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+            for task in rest {
+                let id = task.id;
+                let place = app.elsewhere(task).map(|_| format!("{}  ·  ", name_of(&task.root))).unwrap_or_default();
+                if ui.button(&task.title).on_hover_text(format!("{place}{}  ·  {}", task.who.name(), state(task))).clicked() {
+                    actions.push(Box::new(move |app, ctx| app.go_to_task(ctx, Some(id))));
+                }
+            }
+        });
+    });
+    button.on_hover_text("Other Conversations");
+}
+
+// ---- The cloud
+
+/// Where the agent talks: right under its newest words, and above the box for the answer.
+fn voice(ui: &mut Ui, look: &Look, task: &Task, moves: bool, actions: &mut Vec<Action>) {
+    let room = ui.available_size();
+    let large = room.x >= 420.0 && room.y >= 520.0;
+    let (high, radius) = if large { (168.0, 52.0) } else { (70.0, 22.0) };
+    if room.y < high + 90.0 {
+        // The words matter more than the cloud.
+        if task.is_busy() {
+            Panel::bottom("voice line").exact_size(28.0).show_separator_line(false).frame(Frame::NONE).show(ui, |ui| {
+                let line = ui.max_rect();
+                let ui = &mut row(ui, line.shrink2(vec2(PAD, 0.0)), Layout::left_to_right(Align::Center));
+                busy(ui, look, task, false, actions);
+            });
+        }
+        return;
+    }
+    let letters = task.entries.iter().map(|e| if let Entry::Agent(text) = e { text.len() } else { 0 }).sum();
+    let talk = Talk { task: Some(task.id), letters, works: task.working && !task.asks, waits: task.asks || task.waiting() > 0 };
+    Panel::bottom(if large { "voice" } else { "small voice" }).exact_size(high).show_separator_line(false).frame(Frame::NONE).show(ui, |ui| {
+        let area = ui.max_rect();
+        let centre = if large { pos2(area.center().x, area.top() + 80.0) } else { pos2(area.left() + PAD + radius, area.center().y + 3.0) };
+        let writes = cloud::show(ui, centre, radius, look, look.side, talk, moves);
+        let line = if large {
+            // The words and the button are in the middle together.
+            let id = Id::unique("width of the voice");
+            let width: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(180.0);
+            let line = Rect::from_center_size(pos2(centre.x, area.bottom() - 16.0), vec2(width, 26.0));
+            let mut line = row(ui, line, Layout::left_to_right(Align::Center));
+            busy(&mut line, look, task, writes, actions);
+            let now = line.min_rect().width();
+            if (now - width).abs() > 0.5 {
+                ui.data_mut(|d| d.insert_temp(id, now));
+                ui.ctx().request_repaint();
+            }
+            return;
+        } else {
+            Rect::from_min_max(pos2(centre.x + radius + 14.0, centre.y - 13.0), pos2(area.right() - PAD, centre.y + 13.0))
+        };
+        busy(&mut row(ui, line, Layout::left_to_right(Align::Center)), look, task, writes, actions);
+    });
+}
+
+/// What the agent is doing, and the way to stop it. One that has finished is only named.
+fn busy(ui: &mut Ui, look: &Look, task: &Task, writes: bool, actions: &mut Vec<Action>) {
+    let id = task.id;
+    let name = task.who.name();
+    let text = match () {
+        () if task.asks => format!("{name} waits for your answer"),
+        () if writes => format!("{name} is writing"),
+        () if task.working => format!("{name} is working"),
+        () => name.to_owned(),
+    };
+    ui.label(RichText::new(text).font(theme::body(12.5)).color(look.soft));
+    if task.is_busy() && quiet(ui, look, "Stop").clicked() {
+        actions.push(Box::new(move |app, _| app.stop(id)));
+    }
+}
+
+/// Before the first word: the cloud rests, and says who will answer.
+fn nobody_yet(app: &App, ui: &mut Ui, look: &Look, moves: bool) {
+    let area = ui.available_rect_before_wrap();
+    if area.height() < 190.0 {
+        return;
+    }
+    let radius = (area.width().min(area.height()) * 0.17).clamp(36.0, 76.0);
+    let centre = area.center() - vec2(0.0, radius * 0.3);
+    cloud::show(ui, centre, radius, look, look.side, Talk::default(), moves);
+    if let Some(agent) = app.agents.connected.get(app.agents.chosen) {
+        ui.painter().text(centre + vec2(0.0, radius + 26.0), Align2::CENTER_CENTER, agent.name(), theme::body(12.5), look.soft);
+    }
+}
+
+/// What else is there around a conversation.
+#[derive(Clone, Copy)]
+struct Around {
+    /// Answers can become notes.
+    can_keep: bool,
+    /// The changes are on show already.
+    reviewing: bool,
+    has_cloud: bool,
+}
+
+fn conversation(ui: &mut Ui, look: &Look, task: &Task, Around { can_keep, reviewing, has_cloud }: Around, actions: &mut Vec<Action>) {
     let id = task.id;
     ScrollArea::vertical().id_salt(("conversation", id)).auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
         column(ui, |ui| {
@@ -218,15 +392,12 @@ fn conversation(ui: &mut Ui, look: &Look, task: &Task, can_keep: bool, reviewing
                 }
                 ui.add_space(14.0);
             }
-            if task.working || task.asks {
+            // The cloud says this too. Those that nobody can answer have none.
+            if task.is_busy() && !has_cloud {
                 ui.horizontal(|ui| {
                     let (dot, _) = ui.allocate_exact_size(vec2(8.0, 20.0), Sense::hover());
                     ui.painter().circle_filled(dot.center(), 3.0, if task.asks { look.spark } else { look.working });
-                    let text = if task.asks { "waits for your answer" } else { "is working" };
-                    ui.label(RichText::new(format!("{} {text}", task.who.name())).font(theme::body(12.5)).color(look.soft));
-                    if quiet(ui, look, "Stop").clicked() {
-                        actions.push(Box::new(move |app, _| app.stop(id)));
-                    }
+                    busy(ui, look, task, false, actions);
                 });
             }
             ui.add_space(12.0);
@@ -354,7 +525,7 @@ fn composer(app: &mut App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) 
     Panel::bottom("composer").show_separator_line(false).frame(Frame::NONE.inner_margin(12.0)).show(ui, |ui| {
         let frame = Frame::NONE.fill(look.page).stroke(egui::Stroke::new(1.0, look.line)).corner_radius(14.0).inner_margin(12.0);
         frame.show(ui, |ui| {
-            let id = Id::unique("ask box");
+            let id = ask_id();
             let has_focus = ui.memory(|m| m.has_focus(id));
             // Enter sends. Shift+Enter starts a new line.
             let mut send = has_focus

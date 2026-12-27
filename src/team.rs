@@ -50,17 +50,21 @@ pub struct Team {
     pub projects: Vec<String>,
     /// The folder could not be reached the last time.
     pub away: bool,
-    /// The others in this project.
-    pub people: Vec<Person>,
     /// The name of our own note. Every window has its own.
     pub key: String,
+    looking: bool,
+    /// Share the open project as soon as there is a folder for it.
+    pub sharing_next: bool,
+}
+
+/// Who else is in a project, and what they know about us.
+#[derive(Default)]
+pub struct Near {
+    pub people: Vec<Person>,
     here: Option<Here>,
     said: Option<Person>,
     looked: Option<f64>,
     glancing: bool,
-    looking: bool,
-    /// Share the open project as soon as there is a folder for it.
-    pub sharing_next: bool,
 }
 
 impl Default for Team {
@@ -70,12 +74,7 @@ impl Default for Team {
         Self {
             projects: Vec::new(),
             away: false,
-            people: Vec::new(),
             key,
-            here: None,
-            said: None,
-            looked: None,
-            glancing: false,
             looking: false,
             sharing_next: false,
         }
@@ -436,8 +435,8 @@ impl App {
     /// Called every frame. While a shared project is open, looks around every few seconds.
     pub fn look_around(&mut self, ctx: &Context) {
         let Some(root) = self.shared_root().map(str::to_owned) else {
-            self.team.here = None;
-            self.team.people.clear();
+            self.near.here = None;
+            self.near.people.clear();
             return;
         };
         let now = ctx.input(|i| i.time);
@@ -446,23 +445,23 @@ impl App {
         let file = doc.and_then(|d| Machine::Local.relative(&root, d.path.as_ref()?));
         let me = Person { name: self.my_name(), editing: file.is_some() && doc.is_some_and(|d| d.dirty), file };
         // The others learn at once which file we are in.
-        let wait = if self.team.said.as_ref() == Some(&me) { LOOK } else { 0.5 };
-        let left = self.team.looked.filter(|_| self.team.here.as_ref().is_some_and(|h| h.root == root)).map_or(0.0, |t| wait - (now - t));
-        if self.team.glancing {
+        let wait = if self.near.said.as_ref() == Some(&me) { LOOK } else { 0.5 };
+        let left = self.near.looked.filter(|_| self.near.here.as_ref().is_some_and(|h| h.root == root)).map_or(0.0, |t| wait - (now - t));
+        if self.near.glancing {
             return;
         }
         if left > 0.0 {
             return ctx.request_repaint_after(Duration::from_secs_f64(left));
         }
         let key = self.team.key.clone();
-        if self.team.here.as_ref().is_none_or(|h| h.root != root) {
+        if self.near.here.as_ref().is_none_or(|h| h.root != root) {
             let note = Path::new(&root).join(NOTES).join("people").join(format!("{key}.json"));
-            self.team.here = Some(Here { root: root.clone(), note });
-            self.team.people.clear();
+            self.near.here = Some(Here { root: root.clone(), note });
+            self.near.people.clear();
         }
-        self.team.said = Some(me.clone());
-        self.team.looked = Some(now);
-        self.team.glancing = true;
+        self.near.said = Some(me.clone());
+        self.near.looked = Some(now);
+        self.near.glancing = true;
         let docs = self.docs.iter().filter(|d| !d.saving && d.machine.is_local());
         let docs: Vec<_> = docs.filter_map(|d| Some((d.id, d.path.clone()?, d.stamp.clone()))).filter(|(_, path, _)| within(&root, path)).collect();
         let folders = self.workspace.as_ref().map(|w| w.expanded.iter().cloned().collect()).unwrap_or_default();
@@ -470,14 +469,14 @@ impl App {
     }
 
     pub fn finish_glance(&mut self, ctx: &Context, root: String, glance: Glance) {
-        self.team.glancing = false;
+        self.near.glancing = false;
         let Some(w) = self.workspace.as_mut().filter(|w| w.root == root) else { return };
         for (folder, list) in glance.folders {
             if w.expanded.contains(&folder) {
                 w.entries.insert(folder, list);
             }
         }
-        self.team.people = glance.people;
+        self.near.people = glance.people;
         // Files without changes of our own simply follow. The others are combined when they are saved.
         for id in glance.changed {
             self.follow_disk(ctx, id);
@@ -486,11 +485,11 @@ impl App {
 
     /// Who else has this file open, and whether they are changing it.
     pub fn others_in(&self, path: &str) -> Vec<&Person> {
-        if self.team.people.is_empty() {
+        if self.near.people.is_empty() {
             return Vec::new();
         }
         let Some(name) = self.shared_root().and_then(|root| Machine::Local.relative(root, path)) else { return Vec::new() };
-        self.team.people.iter().filter(|p| p.file.as_ref() == Some(&name)).collect()
+        self.near.people.iter().filter(|p| p.file.as_ref() == Some(&name)).collect()
     }
 
     /// One line about the others in this file.
@@ -590,7 +589,7 @@ impl App {
 
     #[cfg(test)]
     pub fn team_is_busy(&self) -> bool {
-        self.team.glancing || self.team.looking
+        self.near.glancing || self.team.looking
     }
 }
 

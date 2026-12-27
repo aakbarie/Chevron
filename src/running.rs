@@ -24,6 +24,8 @@ pub struct Results {
     pub language: Option<Language>,
     /// The terminal on show, in place of any results.
     pub terminal: Option<u64>,
+    /// This project has been seen in the split screen, and got its terminal there.
+    pub laid: bool,
     /// What is typed at the prompt.
     pub prompt: String,
     /// How far back in earlier code the prompt is.

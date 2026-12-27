@@ -1,6 +1,6 @@
 # Chevron
 
-A code editor written in Rust, designed for working with AI agents. Files are on the left, the page is in the middle, and agents are on the right.
+A code editor written in Rust, designed for working with AI agents. Files are on the left, the page is in the middle, and agents are on the right. In the [split screen](#split-screen), code, a terminal and agents each have a place of their own. [Several projects](#several-projects-at-once) can be open at once, each with its own files, programs and agents.
 
 ![A change that an agent proposes, with its reason, the tests that pass with it, and buttons to accept or reject it](docs/images/review.png)
 
@@ -8,7 +8,7 @@ The [user guide](docs/user-guide.md) shows how to use it, step by step and with 
 
 Type does most of the work: Garamond for titles and prose, Inter for the interface, Geist Mono for code. Keywords are set in a heavier weight instead of a colour, and Markdown is set like a page. Light and dark follow the system.
 
-Three details come from television. A ring dials when you open a folder, a red light glides along the top edge while something is working, and an amber dot means an agent is waiting for you.
+Four details come from television. A ring dials when you open a folder, a [cloud](#the-cloud) drifts in that ring while an agent talks, a red light glides along the top edge while something is working, and an amber dot means that something is waiting for you.
 
 Colours are soft, and only as strong as what they say matters: mistakes are stronger than hints, and code stays quiet. The rules, with the studies behind them, are at the top of `src/theme.rs`, and the tests hold the colours to them.
 
@@ -71,6 +71,8 @@ The keys on Windows and Linux:
 | F5, F9 | Debug the file, set or remove a breakpoint. [More](#finding-mistakes-step-by-step) |
 | Ctrl+B, Ctrl+J, Ctrl+` | Show or hide files, agents, or results |
 | Ctrl+Shift+` | Go to the terminal |
+| Ctrl+Shift+J | Turn the split screen on or off |
+| F6, Shift+F6 | Go to the next or the previous pane: page, terminal or results, agents |
 | Ctrl+L | Ask an agent |
 | Ctrl+R | Review the changes or the plan an agent proposes |
 | Ctrl+Shift+K | Show or hide all projects |
@@ -82,8 +84,59 @@ The keys on Windows and Linux:
 | Ctrl+Shift+B | Show or hide Memory Alpha |
 | Ctrl+Shift+D | Deploy to Posit Connect |
 | Ctrl+Shift+I | Show or hide integrations |
+| Ctrl+1 to Ctrl+9 | Go to an open project, by the place of its tab |
+| Ctrl+Shift+Page Up, Ctrl+Shift+Page Down | Go to the previous or the next open project |
+| Ctrl+Shift+W | Close the project |
 | Ctrl+Shift+N | New note |
 | Alt+Enter, Ctrl+click | Open the link or tag at the cursor. In code, Ctrl+click goes to the definition. |
+
+## Several projects at once
+
+Open a second project, and both get a tab at the top of the window. Each one keeps its files, unsaved work, R and Python sessions, terminals, board, Git page and agents. All of it goes on while you look at another project.
+
+![Four open projects as tabs with coloured dots, and the agents of all of them on the right](docs/images/projects.png)
+
+| Dot on a tab | What it means |
+|---|---|
+| Amber | It needs you: a change or a plan to review, a question, code that is paused, or a terminal that rang its bell |
+| Red | An agent, code or a program in a terminal is working |
+| Grey | Work that took more than five seconds was finished while you were elsewhere |
+
+Point at a tab to read who is working there, what is waiting and what isn't saved.
+
+- **To open one more**, use the + at the end of the tabs, the project's name above the files, or **Open Folder…**. A project that is open already comes to the front instead.
+- **Agents** are listed for all projects. Those of the project in front come first, and the others show their project's name. Click one to go there. Ctrl+R also takes you to the project of the next change that waits.
+- **A change is always saved in its own project**, also when you accept it from another one, and also when the file has unsaved work there.
+- **Each file is open once.** If you open one that belongs to another open project, Chevron goes to that project.
+- **Coding agents in a terminal** count as working while they print something. Their tab turns amber when they ring the terminal's bell. Some only do that if their own settings say so.
+- **Closing a project** ends its sessions and terminals. Chevron asks first if something is unsaved or still running. Agents in the window finish their task, and what they propose still arrives. The only project leaves its files and terminals in the window.
+- **The next start** brings all tabs back. The project in front opens at once, and the others when you go to them. Projects on a drive that isn't connected come back together with it. Folders on a server don't come back by themselves. If two windows were open, the tabs are those of the one that changed last.
+- **To save memory**, the language servers of a project end after it has been in the background for ten minutes. They start again when you return. R and Python sessions and terminals stay.
+
+All tabs share one window, so two projects can't be beside each other on two screens. For that, start Chevron a second time. On a Mac, `open -n -a Chevron` in a terminal does that.
+
+**How far this is tested:** with pretend agents and sessions, up to twelve projects, and one real shell that rings its bell. It has not been used for a whole day of work yet, and nobody has measured how much memory many busy projects need.
+
+## Split screen
+
+Ctrl+Shift+J, or the button with three panes at the top right of the page, gives code, a terminal and agents a place each. They stay there until you turn it off, also after the next start.
+
+![Code above a terminal on the left, and on the right two conversations with agents as tabs, with a cloud in a ring](docs/images/split.png)
+
+| Pane | Its tabs |
+|---|---|
+| Code | Your files and tables, and pages such as the board or Git |
+| Terminal | Each terminal, and the results of R and Python |
+| Agents | Each conversation about this project, the newest last |
+
+- **Each project has its own.** The first time that you see a project in the split screen, Chevron starts a terminal in its folder. On a server it waits until you select **Terminal**, as it may need your password.
+- **The terminal stays** when you open the board or another page above it. Without the split screen, such a page has the whole height.
+- **A dot on a conversation** has the same colours as one on a project. You can close the tab of a conversation that is over. It isn't deleted: the arrow beside the tabs, **Other Conversations**, brings it back. That list also has those of other projects.
+- **To make a pane larger**, drag the edge between two. Ctrl+J and Ctrl+` hide the agents and the terminal, and show them again. The sizes are not kept for the next start.
+- **F6** goes from pane to pane, also out of a terminal. While you write to an agent, Ctrl+Tab goes to the next conversation.
+- **In a window that is narrower than 980 points**, there is no room for files and agents at the same time, so one of them is hidden.
+
+**How far this is tested:** with pretend terminals and agents, and once with the real zsh in two projects on a Mac. The cloud has followed made-up answers so far, and not yet those of a real agent.
 
 ## Editing
 
@@ -176,7 +229,7 @@ Quarto (`.qmd`), R Markdown (`.Rmd`) and Jupyter (`.ipynb`) files open as pages,
 
 Ctrl+Shift+` opens a terminal in the project's folder. **New Terminal** offers the shells on your computer: PowerShell, the Command Prompt and Git Bash on Windows, or your own shell on a Mac and on Linux.
 
-- Programs that use the whole screen work, such as `vim`, `less` or a coding agent. They get every key except those with Ctrl+Shift and Ctrl+`, which stay with Chevron.
+- Programs that use the whole screen work, such as `vim`, `less` or a coding agent. They get every key except those with Ctrl+Shift and Ctrl+`, which stay with Chevron. While several projects are open, that is also true for Ctrl+1 to Ctrl+9, and in the split screen for F6.
 - Ctrl+C copies what is selected. If nothing is, it stops the program. Ctrl+V pastes. If you paste several lines into a shell that would run them at once, Chevron shows them first.
 - Hold Ctrl and click a file name to open it, at its line if there is one.
 - On a Mac, Cmd+C copies and Cmd+V pastes, and Ctrl+C always stops the program. Every shortcut with Cmd stays with Chevron. Option types letters such as @ and [, as it does elsewhere.
@@ -190,7 +243,7 @@ A terminal does not get your keys from [Integrations](#integrations), because an
 
 **Open Folder on a Server…** works with folders on a Linux server, over SSH. Enter the server and the folder. Names from your `~/.ssh/config` are offered.
 
-- Chevron uses the SSH program of your computer, so your keys, your settings and the servers you know already apply. If a server asks for a password or is new to you, Chevron asks you in the window. A password is never saved. If you like, Chevron remembers it until you close the folder.
+- Chevron uses the SSH program of your computer, so your keys, your settings and the servers you know already apply. If a server asks for a password or is new to you, Chevron asks you in the window. A password is never saved. If you like, Chevron remembers it until no folder on a server is open any more.
 - Files, search and saving work like they do here. If somebody else changed a file in the meantime, Chevron tells you before it saves.
 - R and Python run on the server, next to the data, and you see results, plots, variables and tables here. Chevron asks before it starts a program there. Your keys from Integrations stay on this computer.
 - A new terminal is one on the server.
@@ -216,6 +269,19 @@ GitHub Copilot and Claude Code can work here. They have to be installed, and the
 Chevron talks with Copilot over the Agent Client Protocol (`copilot --acp`), and with Claude Code in its own format. Each task has a program of its own, started in an empty folder. It gets the tools below and no others: commands, files, web pages and other MCP servers are switched off.
 
 Claude Code uses the account and the model from your own settings, but Chevron switches off your hooks and those of your plugins. Hooks are programs that Claude Code starts by itself, and they would see what is said here. Two kinds still run: hooks that your organisation has set for Claude Code, and your personal hooks for Copilot, which has no switch for them.
+
+#### The cloud
+
+The ring above the box where you write shows how the agent in this conversation is doing. Its words appear right above it.
+
+| What you see | What it means |
+|---|---|
+| A grey cloud that stands still | It has nothing to do |
+| A blue cloud that turns slowly | It is thinking, reading or changing something |
+| Lights that flicker in the cloud | It is writing. Only words that really arrive make it flicker |
+| The mark on the ring is amber | It waits for you: a question, or a change to review |
+
+The lights are soft, and the brightness of the whole cloud stays nearly the same, because quick flashes hurt some people. **Turn Animations On or Off** in the list of commands stops all movement. The words beside the ring say the same either way. Agents outside the window have no cloud, as Chevron doesn't hear them talk. The cloud has no voice: nothing is read aloud.
 
 **With a Copilot licence from your organisation**, two of its policies have to be on: “Copilot CLI” and “MCP servers in Copilot”. If an agent works without Chevron's tools, Chevron tells you.
 
@@ -473,7 +539,7 @@ A Python project also gets a `requirements.txt`.
 
 Projects go into `Projects` in Chevron's own folder. That is the folder the program is in, or this folder while you build it from source. If Chevron is installed where programs usually go, such as `Program Files` or `/usr`, or if it is an app on a Mac, it uses `Chevron` in your home folder instead. **Change…** in the New Project window picks another folder.
 
-The project's name at the top of the files opens a list of all projects.
+The project's name at the top of the files opens a list of all projects. The one you choose gets a tab [beside those that are open](#several-projects-at-once).
 
 ## README and user guide
 

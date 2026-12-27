@@ -38,6 +38,7 @@ use crate::planning::{Card, Planning};
 use crate::repo::{self, Happened, Repo};
 use crate::project::{Draft, app_folder};
 use crate::recall::{Asked, Memory};
+use crate::rooms::Rooms;
 use crate::running::{Results, Starting};
 use crate::session::{Language, Session, Step};
 use crate::search::{self, Query, Search};
@@ -49,7 +50,7 @@ use crate::requests::{self, Requests};
 use crate::server::{self, Door, Servers};
 use crate::services::{self, Adding, Sending, Services};
 use crate::table::{self, Told, Viewer};
-use crate::team::{Glance, Sharing, Team, merge, save_together, together};
+use crate::team::{Glance, Near, Sharing, Team, merge, save_together, together};
 use crate::theme::Appearance;
 
 pub struct App {
@@ -57,6 +58,8 @@ pub struct App {
     /// Decides what may leave this computer.
     pub flow: Flow,
     pub syntaxes: Syntaxes,
+    /// The other open projects. What this one has for itself is listed there.
+    pub rooms: Rooms,
     pub workspace: Option<Workspace>,
     pub docs: Vec<Document>,
     pub active: Option<u64>,
@@ -129,6 +132,7 @@ pub struct App {
     /// The window was minimized or covered since it was last drawn.
     pub unseen: bool,
     pub team: Team,
+    pub near: Near,
     pub deploy: Option<Deploy>,
     /// Open the page for scripts, as soon as the project was looked at.
     pub automating_next: bool,
@@ -139,8 +143,16 @@ pub struct App {
     closing: HashSet<u64>,
     quitting: bool,
     pub may_quit: bool,
-    /// Results of background work, and whether that work counts as `busy`.
-    events: (Sender<(bool, Event)>, Receiver<(bool, Event)>),
+    /// Results of background work.
+    events: (Sender<News>, Receiver<News>),
+}
+
+struct News {
+    /// The project that it was started for.
+    room: u64,
+    /// Whether the work counts as `busy`.
+    counts: bool,
+    event: Event,
 }
 
 pub struct Workspace {
@@ -237,6 +249,8 @@ pub enum Dialog {
     EndTerminal(u64),
     /// The same, for the whole window.
     EndTerminals,
+    /// A project closes, and something in it is not saved or still running.
+    CloseProject,
     /// Several lines that a shell would run at once.
     PasteLines(String),
     /// Opens a folder on a server.
@@ -330,8 +344,8 @@ pub enum Event {
     Checked(checks::Happened),
     Links(Vec<Link>),
     Board { root: String, version: u64, board: Board },
-    /// Its files are different now.
-    BoardTouched,
+    /// The boards of these projects have different files now.
+    BoardTouched(Vec<String>),
     /// The boards of all projects.
     Boards { projects: Vec<Project>, version: u64 },
     BoardsTouched,
@@ -361,6 +375,19 @@ pub enum Event {
     /// One of our own changes is saved, and what to say about it.
     BoardSaved(Result<Option<String>, String>),
     Linked { client: Client, result: Result<(), String>, links: Vec<Link> },
+}
+
+impl Event {
+    /// Whether it is about the window or every project, and not only about the one that it was started for.
+    fn is_about_all(&self) -> bool {
+        matches!(
+            self,
+            Self::Places(_) | Self::Browsed { .. } | Self::Previewed { .. } | Self::Worked { .. } | Self::Team { .. } | Self::Past(_) | Self::WrittenDown(_) | Self::Mail(_)
+                | Self::Opened { .. } | Self::Checked(_) | Self::Links(_) | Self::Linked { .. } | Self::BoardTouched(_) | Self::Boards { .. } | Self::BoardsTouched | Self::RulesFound(_)
+                | Self::RulesChosen(_) | Self::RequestsRead(_) | Self::RequestsTouched | Self::Requested { .. } | Self::Delivered { .. } | Self::ListedForSlipway { .. } | Self::Moved(_)
+                | Self::Services(_) | Self::Keys(_) | Self::Errand(_) | Self::Server(_) | Self::Learned { .. } | Self::Projects(_) | Self::Searched { .. }
+        )
+    }
 }
 
 pub enum Purpose {
@@ -423,9 +450,12 @@ commands! {
     NewFile "New File" key(CTRL, Key::N);
     SaveAs "Save As…" key(CTRL_SHIFT, Key::S);
     Save "Save" key(CTRL, Key::S);
+    CloseFolder "Close Folder" key(CTRL_SHIFT, Key::W);
     CloseTab "Close Tab" key(CTRL, Key::W);
     PreviousTab "Show Previous Tab" key(REAL_CTRL.plus(Modifiers::SHIFT), Key::Tab);
     NextTab "Show Next Tab" key(REAL_CTRL, Key::Tab);
+    PreviousProject "Show Previous Project" key(CTRL_SHIFT, Key::PageUp);
+    NextProject "Show Next Project" key(CTRL_SHIFT, Key::PageDown);
     FindPrevious "Find Previous" key(Modifiers::SHIFT, Key::F3);
     FindNext "Find Next" key(Modifiers::NONE, Key::F3);
     SearchProject "Search in Project…" key(CTRL_SHIFT, Key::F);
@@ -477,7 +507,10 @@ commands! {
     ShowIntegrations "Show or Hide Integrations" key(CTRL_SHIFT, Key::I);
     AskAgent "Ask an Agent…" key(CTRL, Key::L);
     ReviewChanges "Review Changes" key(CTRL, Key::R);
+    SplitScreen "Split Screen: On or Off" key(CTRL_SHIFT, Key::J);
     ToggleAgents "Show or Hide Agents" key(CTRL, Key::J);
+    PreviousPane "Go to Previous Pane" key(Modifiers::SHIFT, Key::F6);
+    NextPane "Go to Next Pane" key(Modifiers::NONE, Key::F6);
     ShowGuide "Show or Hide Guide" key(CTRL_SHIFT, Key::U);
     ShowBoard "Show or Hide Board" key(CTRL, Key::K);
     NewTask "New Task…" key(CTRL, Key::T);
@@ -490,7 +523,6 @@ commands! {
     FollowLink "Open Link at Cursor" key(Modifiers::ALT, Key::Enter);
     ToggleFiles "Show or Hide Files" key(CTRL, Key::B);
     RefreshFiles "Refresh Files" key(Modifiers::NONE, Key::F5);
-    CloseFolder "Close Folder" None;
     LargerText "Make Text Larger" key(CTRL, Key::Equals);
     SmallerText "Make Text Smaller" key(CTRL, Key::Minus);
     LightAppearance "Use Light Appearance" None;
@@ -506,6 +538,7 @@ impl App {
             settings,
             flow: Flow::default(),
             syntaxes: Syntaxes::load(),
+            rooms: Rooms::default(),
             workspace: None,
             docs: Vec::new(),
             active: None,
@@ -558,6 +591,7 @@ impl App {
             leaving: false,
             unseen: false,
             team: Team::default(),
+            near: Near::default(),
             deploy: None,
             automating_next: false,
             busy: 0,
@@ -582,18 +616,18 @@ impl App {
     }
 
     fn in_background(&mut self, ctx: &Context, counts: bool, work: impl FnOnce() -> Event + Send + 'static) {
-        let (tx, ctx) = (self.events.0.clone(), ctx.clone());
+        let (tx, ctx, room) = (self.events.0.clone(), ctx.clone(), self.rooms.here());
         thread::spawn(move || {
-            let _ = tx.send((counts, work()));
+            let _ = tx.send(News { room, counts, event: work() });
             ctx.request_repaint();
         });
     }
 
     /// A way to send news from a thread that keeps running. It says whether anybody still listens.
     pub fn posting(&self, ctx: &Context) -> impl Fn(Event) -> bool + Send + 'static {
-        let (tx, ctx) = (self.events.0.clone(), ctx.clone());
+        let (tx, ctx, room) = (self.events.0.clone(), ctx.clone(), self.rooms.here());
         move |event| {
-            let sent = tx.send((false, event)).is_ok();
+            let sent = tx.send(News { room, counts: false, event }).is_ok();
             ctx.request_repaint();
             sent
         }
@@ -601,10 +635,10 @@ impl App {
 
     /// Look at something again and again, for as long as the window is open.
     pub fn keep_looking(&self, ctx: &Context, pause: Duration, mut look: impl FnMut() -> Option<Event> + Send + 'static) {
-        let (tx, ctx) = (self.events.0.clone(), ctx.clone());
+        let (tx, ctx, room) = (self.events.0.clone(), ctx.clone(), self.rooms.here());
         thread::spawn(move || loop {
             if let Some(event) = look() {
-                if tx.send((false, event)).is_err() {
+                if tx.send(News { room, counts: false, event }).is_err() {
                     return;
                 }
                 ctx.request_repaint();
@@ -615,16 +649,32 @@ impl App {
 
     /// Handle everything that finished since the last frame.
     pub fn poll(&mut self, ctx: &Context) {
-        while let Ok((counts, event)) = self.events.1.try_recv() {
+        while let Ok(News { room, counts, event }) = self.events.1.try_recv() {
             self.busy -= counts as usize;
-            self.handle(ctx, event);
+            if event.is_about_all() {
+                self.handle(ctx, event);
+            } else if let Event::Folder { .. } = event {
+                // What to show first there goes along, as another project may be in front by now.
+                let next = self.within(room, |app| (std::mem::take(&mut app.planning.next), app.planning.next_card.take()));
+                (self.planning.next, self.planning.next_card) = next;
+                self.handle(ctx, event);
+            } else {
+                self.within(room, |app| app.handle(ctx, event));
+            }
         }
-        self.follow_deploy(ctx);
         self.follow_help(ctx);
         self.follow_agents(ctx);
         self.follow_errands(ctx);
         self.follow_checks(ctx);
         self.follow_requests(ctx);
+        self.lay_split(ctx);
+        self.follow_project(ctx);
+        self.follow_others(ctx);
+    }
+
+    /// What goes on in one project, whether it is in front or not.
+    pub fn follow_project(&mut self, ctx: &Context) {
+        self.follow_deploy(ctx);
         for session in &mut self.sessions {
             if session.poll() {
                 ctx.request_repaint();
@@ -686,7 +736,7 @@ impl App {
             Event::Search(what) => self.search_happened(ctx, what),
             Event::Help(what) => self.help_happened(ctx, what),
             Event::Again { desk, files } => self.finish_laying_out(desk, files),
-            Event::BoardTouched => self.look_at_board(ctx),
+            Event::BoardTouched(roots) => self.look_at_boards(ctx, &roots),
             Event::Boards { projects, version } => self.finish_looking_at_projects(ctx, projects, version),
             Event::BoardsTouched if self.overview.shown || self.requests.shown => self.look_at_projects(ctx),
             Event::RulesFound(found) => self.finish_looking_for_rules(found),
@@ -735,6 +785,13 @@ impl App {
         }
     }
 
+    /// Nobody gave a name. That also cancels what was waiting for it.
+    pub fn save_no_more(&mut self, id: u64) {
+        self.quitting = false;
+        self.stay_in_project();
+        self.closing.remove(&id);
+    }
+
     /// The user chose a file or folder, or changed their mind. `replace` is their yes to replacing a file.
     pub fn use_pick(&mut self, ctx: &Context, pick: Pick, path: Option<String>, replace: bool) {
         match (pick, path) {
@@ -742,9 +799,7 @@ impl App {
             (Pick::Folder, Some(path)) => self.open_folder(ctx, path),
             (Pick::SaveAs(id), Some(path)) => self.write(ctx, id, Some((Machine::Local, path)), if replace { Expect::Anything } else { Expect::New }),
             (Pick::SaveAs(id), None) => {
-                // Changing one's mind also cancels what was waiting for it.
-                self.quitting = false;
-                self.closing.remove(&id);
+                self.save_no_more(id);
             }
             (Pick::WebPage, Some(path)) => self.export_guide(ctx, path, replace),
             (Pick::Picture, path) => self.use_picture(ctx, path),
@@ -763,7 +818,16 @@ impl App {
     }
 
     pub fn tell(&mut self, ctx: &Context, text: impl Into<String>) {
-        self.notice = Some(Notice { text: text.into(), error: false, since: ctx.input(|i| i.time) });
+        let text = self.say_where(text.into());
+        self.notice = Some(Notice { text, error: false, since: ctx.input(|i| i.time) });
+    }
+
+    /// News from a project that is not in front says which one it is about.
+    fn say_where(&self, text: String) -> String {
+        match self.name_behind() {
+            Some(name) => format!("{name}: {text}"),
+            None => text,
+        }
     }
 
     pub fn fail(&mut self, ctx: &Context, mut text: String) {
@@ -771,6 +835,7 @@ impl App {
         if let Some(at) = text.find(" (os error ") {
             text.truncate(at);
         }
+        let text = self.say_where(text);
         self.notice = Some(Notice { text, error: true, since: ctx.input(|i| i.time) });
     }
 
@@ -786,32 +851,48 @@ impl App {
         self.job(ctx, move || Event::Folder { result: Machine::Local.folder(&path), machine: Machine::Local });
     }
 
+    /// Open a folder. The project that is open already goes on in its own tab.
     pub fn enter(&mut self, ctx: &Context, machine: Machine, root: String) {
-        self.leave_desk();
+        let next = (std::mem::take(&mut self.planning.next), self.planning.next_card.take());
+        match self.room_of(&machine, &root) {
+            Some(room) if room != self.rooms.front() => self.go_to(ctx, room),
+            known => {
+                self.leave_desk();
+                if known.is_none() && self.workspace.is_some() && self.rooms.has_place() {
+                    self.add_room(ctx);
+                }
+                if self.settings.animations {
+                    let name = root.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(&root).to_owned();
+                    self.dial = Some(Dial { name, since: None });
+                }
+                self.settle_in(ctx, machine, root);
+                self.remember_projects();
+            }
+        }
+        if next.0 {
+            self.planning.next_card = next.1;
+            self.show_board(ctx);
+        }
+        if let Some(id) = self.requests.next.take() {
+            self.place_request(ctx, &id);
+        }
+    }
+
+    /// Lay out a project in the place of the one that is in the window.
+    pub fn settle_in(&mut self, ctx: &Context, machine: Machine, root: String) {
         if machine.is_local() {
-            self.forget_passwords();
             self.settings.remember(&root);
             // A new project changes what belongs to the ones around it.
             let new = self.memory_is_on() && self.settings.know(&root);
             self.learn(ctx, (!new).then(|| root.clone()));
             self.save_settings(ctx);
         }
-        if self.settings.animations {
-            let name = root.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(&root).to_owned();
-            self.dial = Some(Dial { name, since: None });
-        }
         self.settings.show_files = true;
         if self.sessions.iter().any(|s| s.folder != root || s.host() != machine.host()) {
             self.end_sessions();
         }
-        self.workspace = Some(Workspace {
-            machine,
-            entries: HashMap::new(),
-            expanded: HashSet::from([root.clone()]),
-            files: Vec::new(),
-            apps: Vec::new(),
-            root: root.clone(),
-        });
+        self.workspace = Some(Workspace::new(machine, root.clone()));
+        self.forget_passwords();
         self.front();
         self.search_in(false);
         self.search.found.clear();
@@ -824,14 +905,6 @@ impl App {
         self.look_at_board(ctx);
         self.look_at_git(ctx);
         self.keep_files_listed(ctx);
-        if std::mem::take(&mut self.planning.next) {
-            self.show_board(ctx);
-        } else {
-            self.planning.next_card = None;
-        }
-        if let Some(id) = self.requests.next.take() {
-            self.place_request(ctx, &id);
-        }
     }
 
     /// Read the visible folders again.
@@ -908,6 +981,10 @@ impl App {
 
     /// Tables and pictures are not opened as text, unless somebody wants a certain line of them.
     fn open_on(&mut self, ctx: &Context, machine: Machine, path: String) {
+        // Whoever goes to a certain place in it has gone to its project already.
+        if self.arrive.is_none() {
+            self.go_where(ctx, &machine, &path);
+        }
         if machine.is_local() && self.arrive.is_none() && self.showing(&machine, &path).is_none() {
             if table::is_table(&path) {
                 return self.open_table(ctx, path);
@@ -967,29 +1044,45 @@ impl App {
     /// Go back to the documents.
     pub fn front(&mut self) {
         self.review = None;
-        self.memory.shown = false;
-        self.exploring = false;
         self.planning.shown = false;
         self.guide.shown = false;
+        self.repo.shown = false;
+        self.search.shown = false;
+        self.table = None;
+        // What happens in a project behind this one closes nothing that the user is looking at.
+        if !self.rooms.is_behind() {
+            self.hide_shared_pages();
+        }
+    }
+
+    /// The pages that are not about one project.
+    pub fn hide_shared_pages(&mut self) {
+        self.memory.shown = false;
+        self.exploring = false;
         self.hide_overview();
         self.hide_requests();
-        self.repo.shown = false;
         self.integrations.shown = false;
-        self.search.shown = false;
         self.past.shown = false;
-        self.table = None;
     }
 
     /// Open a file from anywhere on this computer, at a line counted from 0.
     pub fn open_at(&mut self, ctx: &Context, path: String, line: Option<usize>) {
+        self.go_where(ctx, &Machine::Local, &path);
         self.arrive = line.map(|line| (path.clone(), line, 0..0));
         self.read(ctx, Machine::Local, path, Purpose::Open);
     }
 
     /// Open a file from the current folder and select something in one of its lines.
     pub fn open_to(&mut self, ctx: &Context, path: String, line: usize, cols: Range<usize>) {
+        let machine = self.workspace.as_ref().map_or(Machine::Local, |w| w.machine.clone());
+        self.open_there(ctx, machine, path, line, cols);
+    }
+
+    /// The same for a file that may belong to another project.
+    pub fn open_there(&mut self, ctx: &Context, machine: Machine, path: String, line: usize, cols: Range<usize>) {
+        self.go_where(ctx, &machine, &path);
         self.arrive = Some((path.clone(), line, cols));
-        self.open(ctx, path);
+        self.open_on(ctx, machine, path);
     }
 
     fn land(&mut self) {
@@ -1172,6 +1265,7 @@ impl App {
                     let Some(new) = (if doc.text == text { Some(both.clone()) } else { merge(&text, &doc.text, &both) }) else {
                         // The next save finds out what to do.
                         self.quitting = false;
+                        self.stay_in_project();
                         self.closing.remove(&id);
                         return;
                     };
@@ -1202,10 +1296,13 @@ impl App {
                 }
                 if self.quitting {
                     self.save_all_and_quit(ctx);
+                } else if self.is_leaving() {
+                    self.save_all_and_leave(ctx);
                 }
             }
             Err(fault) => {
                 self.quitting = false;
+                self.stay_in_project();
                 self.closing.remove(&id);
                 self.activate(id);
                 match fault {
@@ -1260,15 +1357,24 @@ impl App {
         }
     }
 
+    /// Whether anything is not saved, in any project.
     pub fn has_unsaved(&self) -> bool {
-        self.docs.iter().any(|d| d.dirty || d.saving)
+        self.all_docs().any(|d| d.dirty || d.saving)
+    }
+
+    /// This document is gone, together with its project.
+    pub fn forget_closing(&mut self, id: u64) {
+        self.closing.remove(&id);
     }
 
     /// Save documents one at a time, then quit. Each finished save calls this again.
     pub fn save_all_and_quit(&mut self, ctx: &Context) {
         self.quitting = true;
-        match self.docs.iter().find(|d| d.dirty || d.saving).map(|d| d.id) {
-            Some(id) => {
+        // The project in the window first, then the others.
+        let next = self.all_docs().find(|d| d.dirty || d.saving).map(|d| d.id);
+        match next.and_then(|id| Some((id, self.room_of_doc(id)?))) {
+            Some((id, room)) => {
+                self.go_to(ctx, room);
                 self.activate(id);
                 self.save(ctx, id, false);
             }
@@ -1388,6 +1494,7 @@ impl App {
                     self.close(id);
                 }
             }
+            Command::NextTab | Command::PreviousTab if self.next_task(ctx, command == Command::PreviousTab) => {}
             Command::NextTab | Command::PreviousTab => {
                 // Tables come after the documents.
                 let tabs: Vec<u64> = self.docs.iter().map(|d| d.id).chain(self.tables.iter().map(|t| t.id)).collect();
@@ -1447,6 +1554,9 @@ impl App {
                 }
                 self.save_settings(ctx);
             }
+            Command::SplitScreen if self.workspace.is_none() => self.tell(ctx, "Open a folder first"),
+            Command::SplitScreen => self.toggle_split(ctx),
+            Command::NextPane | Command::PreviousPane => self.next_pane(ctx, command == Command::PreviousPane),
             Command::ToggleAgents => {
                 let show = !self.agents_shown(ctx);
                 self.show_agents(ctx, show);
@@ -1502,7 +1612,7 @@ impl App {
             Command::RunChunk => self.run_chunk(ctx, None),
             Command::StopCode => self.stop_code(),
             Command::ShowTerminal | Command::NewTerminal => {
-                if !self.page_shown() && self.table.is_none() {
+                if !self.page_shown() && self.table.is_none() && !self.split() {
                     self.front();
                 }
                 if command == Command::ShowTerminal { self.show_terminal(ctx) } else { self.new_terminal(ctx, None) }
@@ -1551,7 +1661,7 @@ impl App {
                     terminal.focus = true;
                 }
                 if self.results.shown {
-                    if self.table.is_none() {
+                    if self.table.is_none() && !self.split() {
                         self.front();
                     }
                 } else if let Some(id) = self.active {
@@ -1566,9 +1676,16 @@ impl App {
                 // The current task first, then whichever is waiting.
                 let current = self.agents.current;
                 let waiting = self.agents.tasks.iter().filter(|t| t.waiting() > 0);
-                match waiting.min_by_key(|t| Some(t.id) != current).map(|t| t.id) {
-                    None if !self.plans_here().is_empty() => self.show_board(ctx),
-                    Some(id) => {
+                // After that those of this project, then the ones of the others that are open.
+                let next = waiting.map(|t| (t.id, self.elsewhere(t))).min_by_key(|(id, place)| (Some(*id) != current, place.is_some(), *place == Some(None)));
+                let plans = !self.plans_here().is_empty();
+                match next.filter(|(_, place)| place.is_none() || !plans) {
+                    None if plans => self.show_board(ctx),
+                    Some((id, place)) => {
+                        if let Some(Some(room)) = place {
+                            self.go_to(ctx, room);
+                            self.agents.current = Some(id);
+                        }
                         self.front();
                         self.review = Some(id);
                     }
@@ -1590,15 +1707,8 @@ impl App {
                     self.look_again(ctx, Which::Page);
                 }
             }
-            Command::CloseFolder => {
-                self.leave_desk();
-                self.forget_passwords();
-                self.workspace = None;
-                self.look_at_board(ctx);
-                self.look_at_git(ctx);
-                self.front();
-                self.end_sessions();
-            }
+            Command::NextProject | Command::PreviousProject => self.go_along(ctx, command == Command::PreviousProject),
+            Command::CloseFolder => self.close_project(ctx, self.rooms.front()),
             Command::LargerText | Command::SmallerText => {
                 let step = if command == Command::LargerText { 1.0 } else { -1.0 };
                 self.settings.font_size = (self.settings.font_size + step).clamp(8.0, 40.0);
@@ -1617,7 +1727,7 @@ impl App {
         self.workspace.is_some() && self.settings.show_agents && (room_for_both(ctx) || !self.settings.show_files)
     }
 
-    fn show_agents(&mut self, ctx: &Context, show: bool) {
+    pub fn show_agents(&mut self, ctx: &Context, show: bool) {
         self.settings.show_agents = show;
         if show && !room_for_both(ctx) {
             self.settings.show_files = false;
@@ -1632,9 +1742,19 @@ impl App {
         let elsewhere = self.palette.is_some() || focused.is_some_and(|id| Some(id) != page);
         // Programs in a terminal use most keys themselves, but never Cmd on a Mac.
         let terminal = focused.is_some() && focused == self.results.terminal.map(crate::terminal_view::id);
+        // Every number is the tab of an open project, from wherever the keyboard is.
+        if self.rooms.has_several() {
+            const NUMBERS: [Key; 9] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+            // AltGr is Ctrl and Alt on Windows, and types brackets with these keys.
+            if let Some(number) = NUMBERS.iter().position(|n| ctx.input_mut(|i| !i.modifiers.alt && i.consume_key(CTRL, *n))) {
+                return self.go_to_number(ctx, number);
+            }
+        }
         for command in Command::ALL {
             let ours = |s: KeyboardShortcut| s.modifiers.shift && (s.modifiers.command || s.modifiers.ctrl) || s.logical_key == Key::Backtick || cfg!(target_os = "macos") && s.modifiers.command;
-            if terminal && !command.shortcut().is_some_and(ours) {
+            // In the split screen the way out of the terminal is always the same.
+            let leaves = self.split() && matches!(command, Command::NextPane | Command::PreviousPane);
+            if terminal && !leaves && !command.shortcut().is_some_and(ours) {
                 continue;
             }
             if elsewhere && matches!(command, Command::RunStatement | Command::RunChunk | Command::RunFile | Command::FollowLink) {

@@ -120,7 +120,7 @@ impl App {
             Some(change) if change.verdict == Verdict::Saving => return,
             held => held.map(|c| (c.before.clone(), c.after.clone())),
         };
-        let open = self.docs.iter().find(|d| d.machine.is_local() && d.path.as_ref() == Some(&path)).map(|d| d.text.clone());
+        let open = self.all_docs().find(|d| d.machine.is_local() && d.path.as_ref() == Some(&path)).map(|d| d.text.clone());
         let flow = self.flow.clone();
         self.outside.opening = true;
         self.job(ctx, move || {
@@ -212,9 +212,12 @@ impl App {
         };
         let elsewhere = self.workspace.as_ref().is_none_or(|w| !w.machine.is_local() || !same_path(&w.root, &letter.root));
         let place = if elsewhere { format!(" in {project}") } else { String::new() };
-        if self.agents.current.is_none() && self.agents.draft.is_empty() {
-            self.agents.current = Some(id);
-        }
+        let room = self.room_of(&Machine::Local, &letter.root).unwrap_or(self.rooms.front());
+        self.within(room, |app| {
+            if app.agents.current.is_none() && app.agents.draft.is_empty() {
+                app.agents.current = Some(id);
+            }
+        });
         self.check_soon(ctx, id);
         if self.review != Some(id) {
             self.tell(ctx, format!("{} proposes {what}{place}", letter.agent));

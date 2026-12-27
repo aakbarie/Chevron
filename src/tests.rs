@@ -134,7 +134,7 @@ impl Ui {
     fn settle(&mut self) {
         let start = Instant::now();
         self.frame(vec![]);
-        while self.app.busy > 0 || self.app.dial.is_some() || self.app.memory.busy() || self.app.team_is_busy() || self.app.board_is_busy() || self.app.overview_is_busy() || self.app.services_are_busy() || self.app.git_is_busy() || self.app.search_is_busy() || self.app.requests.busy() || self.app.help_is_busy() || self.app.errands.busy() || self.previewing() {
+        while self.app.busy > 0 || self.app.dial.is_some() || self.app.memory.busy() || self.app.team_is_busy() || self.app.board_is_busy() || self.app.overview_is_busy() || self.app.services_are_busy() || self.app.git_is_busy() || self.app.search_is_busy() || self.app.requests.busy() || self.app.help_is_busy() || self.app.errands.busy() || self.app.others_are_busy() || self.previewing() {
             assert!(start.elapsed() < Duration::from_secs(60), "background work did not finish");
             // Each frame counts as a moment for messages that go away again, so long waits need longer pauses.
             std::thread::sleep(if start.elapsed() < Duration::from_millis(200) { Duration::from_millis(1) } else { Duration::from_millis(25) });
@@ -1400,10 +1400,13 @@ fn an_agent_cannot_reach_outside_the_folder() {
 fn a_task_stays_with_its_folder() {
     let mut ui = Ui::new();
     ui.ask("Change the notes");
+    let task = ui.app.agents.current;
     let other = TempDir::new();
     fs::write(other.0.join("notes.txt"), "other").unwrap();
     ui.app.open_folder(&ui.ctx.clone(), other.0.to_string_lossy().into());
     ui.settle();
+    assert_eq!(ui.app.agents.current, None, "every project has its own task on show");
+    ui.app.agents.current = task;
     ui.propose("notes.txt", "better\n");
     ui.app.run(&ui.ctx.clone(), Command::ReviewChanges);
     ui.settle();
@@ -1618,7 +1621,12 @@ fn sessions_end_with_their_folder() {
     let other = TempDir::new();
     ui.app.open_folder(&ui.ctx.clone(), other.0.to_string_lossy().into());
     ui.settle();
-    assert!(ui.app.sessions.is_empty());
+    assert!(ui.app.sessions.is_empty(), "another project has its own");
+    for left in [1, 0] {
+        ui.app.run(&ui.ctx.clone(), Command::CloseFolder);
+        ui.settle();
+        assert_eq!(ui.app.sessions.len(), left);
+    }
 }
 
 #[test]
@@ -2582,6 +2590,9 @@ fn links_are_completed_followed_and_seen_from_the_other_side() {
     ui.go(end - 18);
     ui.press(Modifiers::ALT, Key::Enter);
     assert!(ui.app.workspace.as_ref().unwrap().root.ends_with("weather"));
+    // The notes stay where they were, one tab away.
+    assert!(ui.titles().is_empty());
+    ui.click("fresh");
     ui.go(0);
     ui.press(Modifiers::ALT, Key::Enter);
     assert_eq!(ui.message(), "There is no link at the cursor");
@@ -2950,11 +2961,16 @@ fn the_name_of_the_project_switches_to_another_one() {
     assert!(projects.iter().all(|p| ui.sees(p)), "the welcome page lists them");
     ui.click(&projects[0]);
     ui.click("Switch Project");
-    assert!(ui.sees("two") && ui.sees("New Project…") && ui.sees("Close Folder"), "{:?}", ui.nodes);
+    let close = format!("Close Folder {}", view::keys(Command::CloseFolder));
+    assert!(ui.sees("two") && ui.sees("New Project…") && ui.sees(&close), "{:?}", ui.nodes);
     ui.click("two");
     assert!(ui.sees("b.txt") && !ui.sees("a.txt"));
+    // The first one is still open, and there again once the second one is closed.
     ui.click("Switch Project");
-    ui.click("Close Folder");
+    ui.click(&close);
+    assert!(ui.sees("a.txt") && !ui.sees("b.txt"));
+    ui.click("Switch Project");
+    ui.click(&close);
     assert!(ui.app.workspace.is_none());
 }
 
@@ -3278,6 +3294,9 @@ fn boards_belong_to_their_project() {
     ui.settle();
     ui.ctrl(Key::K);
     assert!(ui.sees("What should be ready first?"));
+    ui.app.run(&ui.ctx.clone(), Command::CloseFolder);
+    ui.settle();
+    assert_eq!((ui.app.planning.board.items.len(), ui.titles()), (1, vec!["FW-1.md".to_owned()]), "the other one is as it was");
     ui.app.run(&ui.ctx.clone(), Command::CloseFolder);
     ui.settle();
     ui.ctrl(Key::K);
@@ -3977,7 +3996,7 @@ fn people_see_who_else_is_there() {
     ben.app.run(&ben.ctx.clone(), Command::CloseFolder);
     ben.settle();
     ana.later();
-    assert!(ana.app.team.people.is_empty() && ana.sees("Shared with your team"));
+    assert!(ana.app.near.people.is_empty() && ana.sees("Shared with your team"));
 }
 
 #[test]
@@ -7174,4 +7193,1032 @@ fn smoke_requests_at_every_size() {
         ui.app.requests.setup = None;
         ui.app.requests.trouble = None;
     }
+}
+
+// ---- Several projects side by side
+
+impl Ui {
+    /// Two projects are open, and the second one is in front.
+    fn with_two() -> Self {
+        let mut ui = Self::empty();
+        ui.make("one/notes.txt", "alpha\n");
+        ui.make("one/a.R", "x\n");
+        ui.make("two/notes.txt", "beta\n");
+        for name in ["one", "two"] {
+            ui.app.open_folder(&ui.ctx.clone(), ui.at(name));
+            ui.settle();
+        }
+        ui
+    }
+
+    /// The tabs of the open projects as they are read out, in their order. The one in front has a star.
+    fn projects(&self) -> Vec<String> {
+        self.app.project_tabs().iter().map(|t| {
+            let words = t.doing.words();
+            format!("{}{}{}", if t.front { "*" } else { "" }, t.name, if words.is_empty() { String::new() } else { format!(", {words}") })
+        }).collect()
+    }
+
+    fn root(&self) -> &str {
+        &self.app.workspace.as_ref().expect("a project is open").root
+    }
+}
+
+#[test]
+fn every_project_keeps_what_is_open_in_it() {
+    let mut ui = Ui::with_two();
+    assert_eq!(ui.projects(), ["one", "*two"]);
+    assert!(ui.sees("one") && ui.sees("Close Project two"));
+    ui.click("one");
+    assert_eq!(ui.root(), ui.at("one"));
+    ui.open("one/notes.txt");
+    ui.typing("not saved ");
+    ui.app.run(&ui.ctx.clone(), Command::NewTerminal);
+    ui.echo(Language::R, "one/a.R", "x\n");
+    ui.press(CTRL, Key::Enter);
+    ui.finish();
+    assert!(!ui.printed().is_empty());
+
+    // From the keyboard, by number and by going along.
+    ui.ctrl(Key::Num2);
+    assert_eq!((ui.root(), ui.titles().len(), ui.app.sessions.len(), ui.app.terminals.len()), (ui.at("two").as_str(), 0, 0, 0));
+    ui.keys_of(Command::NextProject);
+    assert_eq!(ui.projects(), ["*one", "two"]);
+    ui.keys_of(Command::PreviousProject);
+    assert_eq!(ui.projects(), ["one", "*two"]);
+    ui.ctrl(Key::Num1);
+    assert_eq!((ui.titles(), ui.app.sessions.len(), ui.app.terminals.len()), (vec!["notes.txt".to_owned(), "a.R".into()], 1, 1));
+    assert!(!ui.printed().is_empty(), "the session is the same one");
+    assert_eq!((ui.app.docs[0].text.as_str(), ui.app.docs[0].dirty), ("not saved alpha\n", true));
+    assert_eq!(ui.disk("one/notes.txt"), "alpha\n");
+    // There is no third one.
+    ui.ctrl(Key::Num3);
+    assert_eq!(ui.projects(), ["*one", "two"]);
+    // Opening it again goes to its tab.
+    ui.app.open_folder(&ui.ctx.clone(), ui.at("two"));
+    ui.settle();
+    assert_eq!(ui.projects(), ["one", "*two"]);
+}
+
+#[test]
+fn results_reach_the_project_that_they_are_for() {
+    let mut ui = Ui::with_two();
+    ui.click("one");
+    ui.open("one/notes.txt");
+    ui.typing("x");
+    let ctx = ui.ctx.clone();
+    let id = ui.app.active.unwrap();
+    ui.app.save(&ctx, id, false);
+    ui.app.open(&ctx, Machine::Local.join(&ui.at("one"), "a.R"));
+    // The other project comes to the front before either of them is done.
+    ui.app.go_to_number(&ctx, 1);
+    ui.settle();
+    assert_eq!((ui.root(), ui.titles()), (ui.at("two").as_str(), vec![]));
+    assert_eq!((ui.message(), ui.disk("one/notes.txt")), ("one: Saved notes.txt".into(), "xalpha\n".into()));
+    ui.click("one");
+    assert_eq!(ui.titles(), ["notes.txt", "a.R"]);
+    assert!(ui.app.docs.iter().all(|d| !d.dirty && !d.saving));
+}
+
+#[test]
+fn code_goes_on_and_pauses_behind_another_project() {
+    let mut ui = Ui::with_two();
+    ui.click("one");
+    ui.echo(Language::R, "one/a.R", "first\nsecond\nthird\n");
+    let ctx = ui.ctx.clone();
+    ui.app.run(&ctx, Command::RunFile);
+    ui.app.go_to_number(&ctx, 1);
+    ui.wait_for(|ui| !ui.app.runs_in_number(0));
+    assert!(ui.printed().is_empty() && !ui.app.results.shown, "nothing of it shows up here");
+    ui.click("one");
+    assert_eq!(ui.printed().len(), 1);
+
+    ui.app.run(&ctx, Command::DebugFile);
+    ui.app.go_to_number(&ctx, 1);
+    ui.wait_for(|ui| ui.projects()[0] == "one, waits for you");
+    assert_eq!((ui.root(), ui.titles().len(), ui.app.paused().is_some()), (ui.at("two").as_str(), 0, false));
+    // The keys for going through code are about this project only.
+    ui.keys_of(Command::StepOver);
+    ui.keys_of(Command::StopCode);
+    assert_eq!(ui.projects(), ["one, waits for you", "*two"]);
+    ui.click("one, waits for you");
+    assert!(ui.app.paused().is_some());
+    let doc = &ui.app.docs[0];
+    assert_eq!(ui.app.paused_line(doc).map(|p| p.0), Some(1));
+}
+
+#[test]
+fn a_page_about_every_project_stays_while_one_behind_it_works() {
+    let mut ui = Ui::with_two();
+    ui.click("one");
+    let ctx = ui.ctx.clone();
+    ui.app.open(&ctx, Machine::Local.join(&ui.at("one"), "a.R"));
+    ui.app.go_to_number(&ctx, 1);
+    ui.app.show_overview(&ctx);
+    ui.settle();
+    assert!(ui.app.overview.shown);
+    // The tab in front takes the user back to the project.
+    ui.click("two");
+    assert!(!ui.app.overview.shown);
+    ui.click("one");
+    assert_eq!(ui.titles(), ["a.R"]);
+}
+
+#[test]
+fn a_file_is_open_in_one_project_only() {
+    let mut ui = Ui::with_two();
+    ui.app.open_at(&ui.ctx.clone(), ui.at("two/notes.txt"), None);
+    ui.settle();
+    ui.typing("mine ");
+    ui.click("one");
+    // From a search, a note or the explorer, it is the same page again.
+    ui.app.open_at(&ui.ctx.clone(), ui.at("two/notes.txt"), Some(0));
+    ui.settle();
+    assert_eq!((ui.projects(), ui.text()), (vec!["one".to_owned(), "*two".into()], "mine beta\n".into()));
+    ui.click("one");
+    assert!(ui.titles().is_empty());
+    ui.app.open_here(&ui.ctx.clone(), ui.at("two/notes.txt"));
+    ui.settle();
+    assert_eq!((ui.root(), ui.titles()), (ui.at("two").as_str(), vec!["notes.txt".to_owned()]));
+}
+
+#[test]
+fn a_change_goes_to_the_page_of_its_own_project() {
+    let mut ui = Ui::with_two();
+    ui.click("one");
+    ui.open("one/notes.txt");
+    ui.typing("unsaved ");
+    ui.click("two");
+    // The agent proposes something for a page that the user has not saved, in a project that they do not see.
+    let one = ui.at("one");
+    ui.letter(&one, What::Edit { name: "notes.txt".into(), old: "alpha".into(), new: "omega".into() });
+    assert_eq!(ui.message(), "Claude Code proposes a change to notes.txt in one");
+    assert_eq!(ui.projects(), ["one, waits for you", "*two"]);
+    assert_eq!(ui.app.agents.current, None, "nothing takes the place of the task in front");
+    // Its own review shows it, and accepting it saves the page there.
+    let id = ui.app.agents.tasks[0].id;
+    ui.app.decide(&ui.ctx.clone(), id, 0, true);
+    ui.settle();
+    assert_eq!((ui.root(), ui.disk("one/notes.txt")), (ui.at("two").as_str(), "unsaved omega\n".into()));
+    assert_eq!(ui.projects(), ["one", "*two"]);
+    ui.click("one");
+    assert_eq!((ui.text(), ui.app.docs[0].dirty), ("unsaved omega\n".into(), false));
+}
+
+#[test]
+fn tasks_say_which_project_they_are_for() {
+    let mut ui = Ui::with_two();
+    ui.ask("Look at two");
+    ui.click("one");
+    ui.ask("Look at one");
+    let ids: Vec<u64> = ui.app.agents.tasks.iter().map(|t| t.id).collect();
+    assert_eq!(ui.projects(), ["*one, is working", "two, is working"]);
+    assert_eq!(ui.app.agents.current, Some(ids[1]));
+    // What is being written stays with its project, too.
+    ui.typing("and then");
+    // The conversation below the list has the same words.
+    let places = ["Look at one", "Look at two"].map(|l| ui.nodes.iter().filter(|n| n.0 == l).map(|n| n.1.top()).fold(f32::MAX, f32::min));
+    assert!(places[0] < places[1], "the ones of this project come first");
+    ui.click("Look at two");
+    assert_eq!((ui.root(), ui.app.agents.current, ui.app.agents.draft.as_str()), (ui.at("two").as_str(), Some(ids[0]), ""));
+    ui.click("one, is working");
+    assert_eq!((ui.app.agents.current, ui.app.agents.draft.as_str()), (Some(ids[1]), "and then"));
+    // Going on to what waits also goes to its project.
+    let two = ui.at("two");
+    ui.letter(&two, What::File { name: "new.R".into(), text: "1\n".into() });
+    ui.keys_of(Command::ReviewChanges);
+    assert_eq!((ui.root(), ui.sees("Accept new.R")), (ui.at("two").as_str(), true));
+}
+
+#[test]
+fn tabs_say_what_goes_on_behind() {
+    let mut ui = Ui::with_two();
+    ui.click("one");
+    ui.app.run(&ui.ctx.clone(), Command::NewTerminal);
+    ui.settle();
+    ui.click("two");
+    assert_eq!(ui.projects(), ["one", "*two"]);
+    // It prints for a while, and then no more.
+    let behind = |ui: &mut Ui, text: &str| {
+        let text = text.to_owned();
+        ui.app.within(0, |app| app.terminals[0].print(&text));
+        ui.frame(vec![]);
+    };
+    std::thread::sleep(Duration::from_millis(600));
+    behind(&mut ui, "thinking");
+    assert_eq!(ui.projects(), ["one, is working", "*two"]);
+    ui.app.long_ago(0, Duration::from_secs(20));
+    std::thread::sleep(Duration::from_millis(2_100));
+    ui.frame(vec![]);
+    assert_eq!(ui.projects(), ["one, is done", "*two"]);
+    assert!(ui.sees("one, is done"));
+    // Agents ring the bell when they need somebody.
+    behind(&mut ui, "Shall I go on? \u{7}");
+    assert_eq!(ui.projects(), ["one, waits for you", "*two"]);
+    ui.click("one, waits for you");
+    assert_eq!(ui.projects(), ["*one", "two"]);
+    ui.click("two");
+    assert_eq!(ui.projects(), ["one", "*two"]);
+}
+
+#[test]
+fn the_keyboard_goes_back_to_where_it_was() {
+    let mut ui = Ui::with_two();
+    ui.click("one");
+    ui.open("one/notes.txt");
+    ui.app.run(&ui.ctx.clone(), Command::NewTerminal);
+    ui.settle();
+    ui.typing("ls");
+    ui.click("two");
+    ui.open("two/notes.txt");
+    ui.typing("page ");
+    ui.click("one");
+    ui.typing(" -l");
+    assert_eq!(ui.app.terminals[0].given(), "ls -l");
+    ui.click("two");
+    ui.typing("again ");
+    assert_eq!(ui.text(), "page again beta\n");
+    assert_eq!(ui.disk("one/notes.txt"), "alpha\n");
+}
+
+#[test]
+fn closing_a_project_asks_about_what_would_be_lost() {
+    let mut ui = Ui::with_two();
+    ui.open("two/notes.txt");
+    ui.typing("precious ");
+    ui.click("one");
+    // It comes to the front, so that everybody sees what this is about.
+    ui.click("Close Project two");
+    assert!(matches!(ui.app.dialog, Some(Dialog::CloseProject)) && ui.root() == ui.at("two"));
+    assert!(ui.sees("Close two?") && ui.sees("Not saved yet: notes.txt"));
+    ui.click("Cancel");
+    assert_eq!(ui.projects(), ["one", "*two"]);
+    ui.keys_of(Command::CloseFolder);
+    ui.click("Save All");
+    assert_eq!((ui.projects(), ui.root()), (vec!["*one".to_owned()], ui.at("one").as_str()));
+    assert_eq!(ui.disk("two/notes.txt"), "precious beta\n");
+    assert!(!ui.sees("Close Project one"), "with a single project there are no tabs");
+
+    // A page without a name is asked for one, and changing one's mind keeps the project.
+    ui.app.open_folder(&ui.ctx.clone(), ui.at("two"));
+    ui.settle();
+    ui.ctrl(Key::N);
+    ui.typing("idea");
+    ui.keys_of(Command::CloseFolder);
+    ui.click("Save All");
+    let id = ui.app.active.unwrap();
+    assert_eq!(ui.asked_for(), Some(Pick::SaveAs(id)));
+    ui.click("Cancel");
+    assert_eq!((ui.projects().len(), ui.text()), (2, "idea".into()));
+    ui.ctrl(Key::S);
+    ui.typing("idea.txt");
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert_eq!(ui.projects(), ["one", "*two"], "saving it later closes nothing");
+    ui.app.active_doc().unwrap().dirty = true;
+    ui.keys_of(Command::CloseFolder);
+    ui.click("Don't Save");
+    assert_eq!(ui.projects(), ["*one"]);
+}
+
+#[test]
+fn an_agent_goes_on_after_its_project_is_closed() {
+    let mut ui = Ui::with_two();
+    ui.ask("Look at two");
+    ui.click("Close Project two");
+    assert_eq!(ui.projects(), ["*one"]);
+    let task = ui.app.agents.tasks[0].id;
+    assert!(ui.app.agents.tasks[0].working);
+    let two = ui.at("two");
+    ui.letter(&two, What::Edit { name: "notes.txt".into(), old: "beta".into(), new: "gamma".into() });
+    assert_eq!(ui.disk("two/notes.txt"), "beta\n", "nothing is saved without a click");
+    ui.keys_of(Command::ReviewChanges);
+    ui.click("Accept notes.txt");
+    assert_eq!((ui.disk("two/notes.txt"), ui.disk("one/notes.txt")), ("gamma\n".into(), "alpha\n".into()));
+    assert!(ui.app.agents.task(task).is_some());
+}
+
+#[test]
+fn closing_the_window_counts_every_project() {
+    let mut ui = Ui::with_two();
+    ui.open("two/notes.txt");
+    ui.typing("second ");
+    ui.click("one");
+    ui.open("one/notes.txt");
+    ui.typing("first ");
+    ui.frame_with(vec![], true);
+    ui.frame(vec![]);
+    assert!(ui.sees("Not saved yet: notes.txt, notes.txt (two)"), "{:?}", ui.nodes);
+    ui.click("Save All");
+    assert!(ui.app.may_quit);
+    assert_eq!((ui.disk("one/notes.txt"), ui.disk("two/notes.txt")), ("first alpha\n".into(), "second beta\n".into()));
+}
+
+#[test]
+fn all_projects_open_again_and_start_when_they_are_looked_at() {
+    let mut ui = Ui::with_two();
+    let keep = ui.dir.0.join("keep");
+    ui.app.keep_safe(&ui.ctx.clone(), &keep);
+    ui.make("three/c.txt", "gamma\n");
+    ui.app.open_folder(&ui.ctx.clone(), ui.at("three"));
+    ui.settle();
+    ui.open("three/c.txt");
+    ui.click("two");
+    ui.open("two/notes.txt");
+    ui.app.clear_desk();
+
+    let start = || {
+        let mut again = Ui::empty();
+        again.app.keep_safe(&again.ctx.clone(), &keep);
+        again.app.open_last(&again.ctx.clone());
+        again.settle();
+        again
+    };
+    let mut again = start();
+    assert_eq!((again.projects(), again.titles()), (vec!["one".to_owned(), "*two".into(), "three".into()], vec!["notes.txt".to_owned()]));
+    assert!(!again.app.within_number(2, |app| app.workspace.as_ref().unwrap().entries.contains_key(&app.workspace.as_ref().unwrap().root)), "nobody has looked at it yet");
+    again.click("three");
+    assert_eq!(again.titles(), ["c.txt"]);
+    assert!(again.sees("c.txt"));
+    // One that is closed or gone does not come back.
+    again.click("Close Project two");
+    fs::remove_dir_all(ui.dir.0.join("one")).unwrap();
+    again.app.clear_desk();
+    let mut again = start();
+    assert_eq!(again.projects(), ["*three"]);
+    again.app.clear_desk();
+}
+
+#[test]
+fn what_was_not_saved_comes_back_to_its_own_project() {
+    let mut ui = Ui::with_two();
+    let keep = ui.dir.0.join("keep");
+    ui.app.keep_safe(&ui.ctx.clone(), &keep);
+    ui.open("two/notes.txt");
+    ui.typing("second ");
+    ui.click("one");
+    ui.open("one/notes.txt");
+    ui.typing("first ");
+    std::thread::sleep(Duration::from_millis(1_050));
+    ui.app.tend(&ui.ctx.clone());
+    // The program disappears without a word.
+    drop(std::mem::take(&mut ui.app.keeper));
+
+    let mut again = Ui::empty();
+    again.app.keep_safe(&again.ctx.clone(), &keep);
+    again.app.open_last(&again.ctx.clone());
+    again.settle();
+    assert_eq!((again.projects(), again.text()), (vec!["*one".to_owned(), "two".into()], "first alpha\n".into()));
+    again.click("two");
+    assert_eq!((again.titles().len(), again.text()), (1, "second beta\n".into()));
+    again.app.clear_desk();
+}
+
+/// What was left in `keep` opens again, as at the next start.
+fn started_again(keep: &std::path::Path) -> Ui {
+    let mut again = Ui::empty();
+    again.app.keep_safe(&again.ctx.clone(), keep);
+    again.app.open_last(&again.ctx.clone());
+    again.settle();
+    again
+}
+
+#[test]
+fn a_board_change_is_finished_after_its_project_was_closed() {
+    let mut ui = Ui::with_board(&["kind: task|Load"]);
+    ui.make("Other/board/OT-1.md", "---\nkind: task\n---\n\n# Draw\n");
+    ui.app.open_folder(&ui.ctx.clone(), ui.at("Other"));
+    ui.settle();
+    let ctx = ui.ctx.clone();
+    for file_is_there in [true, false] {
+        ui.app.go_to_number(&ctx, 0);
+        ui.settle();
+        if !file_is_there {
+            fs::remove_file(ui.dir.0.join("Flu Watch/board/FW-1.md")).unwrap();
+        }
+        ui.app.change_item(&ctx, "FW-1", |item| item.title = "Load it all".into());
+        let id = ui.app.project_tabs()[0].id;
+        ui.app.close_project(&ctx, id);
+        ui.settle();
+        assert_eq!(ui.projects(), ["*Other"]);
+        if file_is_there {
+            assert!(ui.disk("Flu Watch/board/FW-1.md").contains("# Load it all"));
+            ui.app.open_folder(&ctx, ui.at("Flu Watch"));
+            ui.settle();
+            // Its tab is the second one now.
+            ui.app.close_project(&ctx, ui.app.project_tabs()[0].id);
+            ui.app.open_folder(&ctx, ui.at("Other"));
+            ui.settle();
+        } else {
+            assert!(ui.message().starts_with("Flu Watch: The board could not be changed"), "{}", ui.message());
+        }
+    }
+    // The board in front still follows its files.
+    ui.make("Other/board/OT-2.md", "---\nkind: task\n---\n\n# Print\n");
+    ui.app.look_at_board(&ctx);
+    ui.settle();
+    assert_eq!((ui.app.planning.board.items.len(), ui.app.board_is_busy()), (2, false));
+}
+
+#[test]
+fn waiting_code_never_runs_in_another_project() {
+    let mut ui = Ui::with_two();
+    ui.echo(Language::R, "two/a.R", "x\n");
+    ui.click("one");
+    ui.echo(Language::R, "one/a.R", "x\n");
+    let code = || crate::session::Code { text: "delete".into(), file: String::new(), line: 0, scope: crate::session::Scope::Part };
+    ui.app.hold_code(Language::R, code());
+    ui.click("two");
+    ui.app.hold_code(Language::R, code());
+    ui.click("Close Project one");
+    assert_eq!(ui.app.renew(&ui.ctx.clone()), 1, "that of the closed one is gone");
+    ui.finish();
+    assert_eq!(ui.printed().len(), 1, "only its own: {:?}", ui.printed());
+}
+
+#[test]
+fn a_project_never_closes_by_itself_later() {
+    // The only other project is closed while this one is about to close.
+    let mut ui = Ui::with_two();
+    let ctx = ui.ctx.clone();
+    ui.open("two/notes.txt");
+    ui.typing("x");
+    ui.app.save_all_and_leave(&ctx);
+    ui.app.close_project(&ctx, ui.app.project_tabs()[0].id);
+    ui.settle();
+    assert!(ui.app.workspace.is_none(), "it was asked to close, and it was the only one");
+    ui.app.open_folder(&ctx, ui.at("two"));
+    ui.settle();
+    ui.app.open_folder(&ctx, ui.at("one"));
+    ui.settle();
+    ui.ctrl(Key::Num1);
+    ui.open("two/notes.txt");
+    ui.typing("y");
+    ui.ctrl(Key::S);
+    assert_eq!(ui.projects(), ["*two", "one"]);
+
+    // Nobody gives a name for a new page on a server.
+    let Some(mut ui) = Ui::on_a_server() else { return };
+    let ctx = ui.ctx.clone();
+    ui.make("here/a.txt", "");
+    ui.app.open_folder(&ctx, ui.at("here"));
+    ui.settle();
+    ui.ctrl(Key::Num1);
+    ui.ctrl(Key::N);
+    ui.typing("idea");
+    ui.keys_of(Command::CloseFolder);
+    ui.click("Save All");
+    assert!(matches!(ui.app.dialog, Some(Dialog::SaveThere { .. })));
+    ui.press(Modifiers::NONE, Key::Escape);
+    assert!(ui.app.dialog.is_none());
+    let (id, path) = (ui.app.active.unwrap(), ui.there("trial/idea.txt"));
+    ui.app.save_there(&ctx, id, path);
+    ui.settle();
+    assert_eq!((ui.projects().len(), ui.app.host(), ui.titles()), (2, Some("lab"), vec!["idea.txt".to_owned()]));
+}
+
+#[test]
+fn a_place_that_was_found_opens_in_its_own_project() {
+    let mut ui = Ui::with_two();
+    ui.open("two/notes.txt");
+    ui.typing("walrus ");
+    ui.click("one");
+    ui.app.run(&ui.ctx.clone(), Command::SearchEverywhere);
+    ui.settle();
+    ui.typing("walrus");
+    wait(&mut ui);
+    // It is found although it is not saved, and it is the same page.
+    ui.click("Line 1: walrus beta");
+    assert_eq!((ui.root(), ui.titles()), (ui.at("two").as_str(), vec!["notes.txt".to_owned()]));
+    assert_eq!(ui.text(), "walrus beta\n");
+    assert_eq!(ui.cursor(), 0..6);
+    ui.click("one");
+    assert!(ui.titles().is_empty());
+}
+
+#[test]
+fn an_open_project_is_not_moved_to_the_bin() {
+    let mut ui = Ui::with_two();
+    let one = ui.at("one");
+    ui.app.work(&ui.ctx.clone(), Which::Page, Work::Bin(vec![one]));
+    ui.settle();
+    assert!(ui.message().starts_with("This project is open.") && ui.dir.0.join("one/notes.txt").exists());
+}
+
+#[test]
+fn closing_the_only_project_asks_about_running_code() {
+    let mut ui = Ui::new();
+    ui.echo(Language::R, "a.R", "wait");
+    ui.app.run(&ui.ctx.clone(), Command::RunFile);
+    ui.keys_of(Command::CloseFolder);
+    assert!(ui.sees("Closing it stops what is running: R"), "{:?}", ui.nodes);
+    ui.click("Cancel");
+    assert!(ui.app.workspace.is_some() && ui.app.code_is_running());
+    ui.keys_of(Command::CloseFolder);
+    ui.click("Close Project");
+    assert!(ui.app.workspace.is_none() && ui.app.sessions.is_empty());
+    assert_eq!(ui.titles(), ["a.R"], "the only project leaves its files in the window");
+}
+
+#[test]
+fn a_name_is_for_the_project_that_asked() {
+    let mut ui = Ui::with_two();
+    let ctx = ui.ctx.clone();
+    ui.ctrl(Key::N);
+    ui.typing("idea");
+    ui.ctrl(Key::S);
+    // A folder that was still opening comes to the front now.
+    ui.app.go_to_number(&ctx, 0);
+    ui.settle();
+    ui.app.picker.as_mut().unwrap().name = "idea.txt".into();
+    ui.app.finish_picking(&ctx);
+    ui.settle();
+    assert_eq!((ui.root(), ui.disk("two/idea.txt")), (ui.at("two").as_str(), "idea".into()));
+    assert!(ui.app.docs.iter().all(|d| !d.dirty));
+}
+
+#[test]
+fn a_deployment_is_told_after_its_project_was_closed() {
+    let mut ui = Ui::with_app();
+    let ctx = ui.ctx.clone();
+    ui.app.run(&ctx, Command::Deploy);
+    ui.settle();
+    let progress = std::sync::Arc::new(std::sync::Mutex::new(crate::deploy::Progress::default()));
+    let deploy = ui.app.deploy.as_mut().unwrap();
+    (deploy.running, deploy.title) = (Some(progress.clone()), "Visits".into());
+    ui.app.dialog = None;
+    ui.make("Other/a.R", "1\n");
+    ui.app.open_folder(&ctx, ui.at("Other"));
+    ui.settle();
+    ui.app.close_project(&ctx, ui.app.project_tabs()[0].id);
+    ui.settle();
+    *progress.lock().unwrap() = crate::deploy::Progress { made: Some(crate::settings::Deployment { guid: "7".into(), ..Default::default() }), end: Some(Ok(())), ..Default::default() };
+    ui.frame(vec![]);
+    ui.settle();
+    assert_eq!(ui.message(), "Flu Watch: Visits is on Posit Connect now");
+    assert_eq!(ui.app.settings.deployments.len(), 1, "the next one replaces it");
+    assert!(ui.app.deploy.is_none());
+}
+
+#[test]
+fn projects_come_back_together_with_their_drive() {
+    let mut ui = Ui::with_two();
+    let keep = ui.dir.0.join("keep");
+    ui.app.keep_safe(&ui.ctx.clone(), &keep);
+    ui.make("drive/three/c.txt", "gamma\n");
+    ui.app.open_folder(&ui.ctx.clone(), ui.at("drive/three"));
+    ui.settle();
+    ui.app.clear_desk();
+    let drive = |name: &str| ui.dir.0.join(name);
+    fs::rename(drive("drive"), drive("unplugged")).unwrap();
+    let mut again = started_again(&keep);
+    assert_eq!(again.projects(), ["one", "*two"], "the closest one takes its place");
+    again.click("one");
+    again.app.clear_desk();
+    fs::rename(drive("unplugged"), drive("drive")).unwrap();
+    let mut again = started_again(&keep);
+    assert_eq!(again.projects(), ["*one", "two", "three"]);
+    again.app.clear_desk();
+}
+
+#[test]
+fn files_that_arrive_late_stay_with_their_project() {
+    let mut ui = Ui::with_two();
+    let keep = ui.dir.0.join("keep");
+    ui.app.keep_safe(&ui.ctx.clone(), &keep);
+    ui.open("two/notes.txt");
+    ui.click("one");
+    ui.open("one/a.R");
+    ui.app.clear_desk();
+
+    // Somebody goes through the tabs faster than their files are read.
+    let mut again = started_again(&keep);
+    let ctx = again.ctx.clone();
+    again.app.go_to_number(&ctx, 1);
+    again.app.go_to_number(&ctx, 0);
+    again.app.clear_desk();
+    let mut again = started_again(&keep);
+    again.click("two");
+    assert_eq!(again.titles(), ["notes.txt"]);
+    again.click("one");
+    again.app.clear_desk();
+
+    let mut again = started_again(&keep);
+    let ctx = again.ctx.clone();
+    again.app.go_to_number(&ctx, 1);
+    again.app.close_project(&ctx, again.app.project_tabs()[1].id);
+    again.settle();
+    assert_eq!((again.projects(), again.titles()), (vec!["*one".to_owned()], vec!["a.R".to_owned()]));
+    again.app.clear_desk();
+}
+
+#[test]
+fn unsaved_work_comes_back_to_the_closest_folder() {
+    let mut ui = Ui::empty();
+    let keep = ui.dir.0.join("keep");
+    ui.app.keep_safe(&ui.ctx.clone(), &keep);
+    ui.make("outer/a.R", "1\n");
+    ui.make("outer/inner/x.R", "2\n");
+    for name in ["outer", "outer/inner"] {
+        ui.app.open_folder(&ui.ctx.clone(), ui.at(name));
+        ui.settle();
+    }
+    ui.open("outer/inner/x.R");
+    ui.typing("precious ");
+    std::thread::sleep(Duration::from_millis(1_050));
+    ui.app.tend(&ui.ctx.clone());
+    drop(std::mem::take(&mut ui.app.keeper));
+    let mut again = started_again(&keep);
+    assert_eq!((again.projects(), again.titles(), again.text()), (vec!["outer".to_owned(), "*inner".into()], vec!["x.R".to_owned()], "precious 2\n".into()));
+    again.app.clear_desk();
+}
+
+#[test]
+fn a_sleeping_project_that_moves_keeps_its_files() {
+    let mut ui = Ui::with_two();
+    let keep = ui.dir.0.join("keep");
+    ui.app.keep_safe(&ui.ctx.clone(), &keep);
+    ui.open("two/notes.txt");
+    ui.click("one");
+    ui.app.clear_desk();
+    let mut again = started_again(&keep);
+    again.app.work(&again.ctx.clone(), Which::Page, Work::Rename { path: ui.at("two"), name: "second".into() });
+    again.settle();
+    again.click("second");
+    assert_eq!((again.projects(), again.titles()), (vec!["one".to_owned(), "*second".into()], vec!["notes.txt".to_owned()]));
+    again.app.clear_desk();
+}
+
+#[test]
+fn the_question_before_closing_is_where_the_user_is() {
+    let mut ui = Ui::with_two();
+    ui.open("two/notes.txt");
+    ui.typing("x");
+    // Files are still being copied for the other project when the window is asked to close.
+    ui.app.working += 1;
+    ui.frame_with(vec![], true);
+    ui.app.working -= 1;
+    let ctx = ui.ctx.clone();
+    ui.app.within_number(0, |app| app.finish_leaving(&ctx));
+    ui.settle();
+    assert!(ui.sees("Save your changes before closing?"), "{:?}", ui.app.dialog.is_some());
+}
+
+#[test]
+fn a_project_that_moves_keeps_its_tab() {
+    let mut ui = Ui::with_two();
+    ui.click("one");
+    ui.open("one/notes.txt");
+    ui.click("two");
+    let one = ui.at("one");
+    ui.app.work(&ui.ctx.clone(), Which::Page, Work::Rename { path: one, name: "first".into() });
+    ui.settle();
+    assert_eq!((ui.projects(), ui.root()), (vec!["first".to_owned(), "*two".into()], ui.at("two").as_str()));
+    ui.click("first");
+    ui.typing("x");
+    ui.ctrl(Key::S);
+    assert_eq!(ui.disk("first/notes.txt"), "xalpha\n");
+}
+
+#[test]
+fn projects_with_the_same_name_say_where_they_are() {
+    let mut ui = Ui::empty();
+    for place in ["mine", "team"] {
+        ui.make(&format!("{place}/Flu/a.R"), "1\n");
+        ui.app.open_folder(&ui.ctx.clone(), ui.at(&format!("{place}/Flu")));
+        ui.settle();
+    }
+    assert_eq!(ui.projects(), ["Flu in mine", "*Flu in team"]);
+}
+
+#[test]
+fn boards_are_watched_behind_the_one_in_front() {
+    let mut ui = Ui::with_board(&["kind: task|Load"]);
+    ui.make("Other/a.R", "1\n");
+    ui.app.watch_board(&ui.ctx.clone());
+    ui.app.open_folder(&ui.ctx.clone(), ui.at("Other"));
+    ui.settle();
+    ui.make("Flu Watch/board/FW-2.md", "---\nkind: task\n---\n\n# Draw\n");
+    ui.wait_for(|ui| ui.app.board_of_number(0) == 2);
+    assert_eq!(ui.app.planning.board.items.len(), 0);
+}
+
+#[test]
+fn language_servers_rest_after_a_while() {
+    let mut ui = Ui::with_help("a = 1\n");
+    assert!(ui.app.help.is_running());
+    ui.make("other/a.txt", "");
+    ui.app.open_folder(&ui.ctx.clone(), ui.at("other"));
+    ui.settle();
+    assert!(ui.app.within(0, |app| app.help.is_running()));
+    ui.app.long_ago(0, Duration::from_secs(700));
+    ui.frame(vec![]);
+    assert!(!ui.app.within(0, |app| app.help.is_running()));
+}
+
+#[test]
+fn smoke_many_projects_at_every_size() {
+    let mut ui = Ui::empty();
+    let long = "a very long name for a project ".repeat(6);
+    let names: Vec<String> = (1..=12).map(|i| format!("{i} {}", if i % 3 == 0 { long.trim() } else { "short" })).collect();
+    for name in &names {
+        ui.make(&format!("{name}/a.txt"), "a\n");
+        ui.app.open_folder(&ui.ctx.clone(), ui.at(name));
+        ui.settle();
+    }
+    for size in [vec2(1400.0, 900.0), vec2(720.0, 460.0), vec2(300.0, 200.0), vec2(80.0, 60.0), vec2(3840.0, 2160.0)] {
+        ui.size = size;
+        ui.settle();
+        for number in [0, 11, 5] {
+            ui.app.go_to_number(&ui.ctx.clone(), number);
+            ui.settle();
+            ui.rest();
+            if size.x >= 720.0 {
+                let tab = ui.nodes.iter().find(|n| n.0.starts_with(&names[number][..names[number].len().min(8)])).expect("the tab in front is on screen").1;
+                assert!(tab.left() >= 0.0 && tab.left() < size.x - 60.0, "{number} at {size}: {tab}");
+            }
+        }
+    }
+}
+
+// ---- The split screen, and the cloud
+
+impl Ui {
+    /// The shells of the project in front, and whether the panel with them is on screen.
+    fn below(&self) -> (Vec<u64>, bool) {
+        (self.app.terminals.iter().map(|t| t.id).collect(), self.app.results_shown())
+    }
+
+    fn task_titles(&self) -> Vec<String> {
+        self.app.task_tabs().iter().map(|t| t.title.clone()).collect()
+    }
+
+    fn has_keyboard(&self, id: eframe::egui::Id) -> bool {
+        self.ctx.memory(|m| m.has_focus(id))
+    }
+
+    /// Start a conversation with an agent beside the others.
+    fn ask_anew(&mut self, text: &str) {
+        self.app.agents.current = None;
+        self.ask(text);
+    }
+}
+
+#[test]
+fn the_split_screen_has_a_place_for_code_a_terminal_and_agents() {
+    let mut ui = Ui::new();
+    ui.open("main.rs");
+    ui.app.settings.show_agents = false;
+    ui.settle();
+    ui.click("Split Screen");
+    assert!(ui.app.settings.split && ui.sees("Hide Agents") && ui.sees("Hide Results") && ui.sees("main.rs"));
+    assert_eq!((ui.below().0.len(), ui.below().1), (1, true), "a shell is ready");
+    ui.typing("// ");
+    assert!(ui.text().starts_with("// fn main()"), "what is typed still goes to the file");
+
+    // The terminal stays, whatever page is open above it.
+    ui.keys_of(Command::ShowBoard);
+    assert!(ui.app.planning.shown && ui.below().1 && ui.sees("Close Terminal"));
+    ui.keys_of(Command::ShowTerminal);
+    assert!(ui.app.planning.shown, "going to the terminal closes nothing");
+    ui.click("Close Terminal");
+    assert_eq!(ui.below(), (vec![], true), "the place is kept for the next one");
+    ui.click("Terminal");
+    assert_eq!(ui.below().0.len(), 1);
+    ui.click("Hide Results");
+    assert!(!ui.below().1);
+    ui.keys_of(Command::ToggleResults);
+    assert!(ui.below().1 && ui.app.planning.shown);
+
+    // Without it everything is as before.
+    ui.keys_of(Command::SplitScreen);
+    assert!(!ui.app.settings.split && !ui.below().1, "the board has the whole height again");
+    assert_eq!(ui.app.terminals.len(), 1, "what runs goes on");
+}
+
+#[test]
+fn without_a_folder_there_is_nothing_to_split() {
+    let mut ui = Ui::empty();
+    ui.app.run(&ui.ctx.clone(), Command::SplitScreen);
+    ui.settle();
+    assert_eq!((ui.message(), ui.app.settings.split), ("Open a folder first".into(), false));
+    // It was on the last time, and no folder is open now.
+    ui.app.settings.split = true;
+    ui.settle();
+    assert!(ui.app.terminals.is_empty() && !ui.sees("Hide Results"));
+}
+
+#[test]
+fn every_project_has_its_own_terminal_in_the_split_screen() {
+    let mut ui = Ui::with_two();
+    ui.click("Split Screen");
+    let two = ui.below().0;
+    assert_eq!(ui.app.within_number(0, |app| app.terminals.len()), 0, "one that nobody has looked at starts nothing");
+    ui.click("one");
+    let one = ui.below().0;
+    assert!(one.len() == 1 && one != two);
+    ui.click("Hide Results");
+    ui.click("two");
+    assert_eq!(ui.below(), (two, true));
+    ui.click("one");
+    assert_eq!(ui.below(), (one, false), "what was hidden here stays hidden here");
+    // Asking for the split screen again brings everything back.
+    ui.click("Split Screen");
+    ui.click("Split Screen");
+    assert!(ui.below().1 && ui.below().0.len() == 1);
+
+    // The only project is closed, and another one opened.
+    for closes in [true, false] {
+        let mut ui = Ui::new();
+        ui.make("Other/a.R", "x\n");
+        ui.click("Split Screen");
+        let first = ui.below().0;
+        if closes {
+            ui.click("Close Terminal");
+            ui.click("Hide Results");
+        }
+        ui.keys_of(Command::CloseFolder);
+        ui.app.open_folder(&ui.ctx.clone(), ui.at("Other"));
+        ui.settle();
+        assert!(ui.below().1);
+        let shell = ui.app.terminal().expect("a terminal is on show");
+        assert!(!first.contains(&shell.id) && shell.start.folder.as_deref().is_some_and(|f| f.ends_with("Other")));
+    }
+
+    // The terminal that the user is looking at stays in front.
+    let mut ui = Ui::new();
+    ui.open("main.rs");
+    for _ in 0..2 {
+        ui.app.new_terminal(&ui.ctx.clone(), None);
+    }
+    let first = ui.app.terminals[0].id;
+    ui.app.go_to_terminal(first);
+    ui.settle();
+    ui.click("Split Screen");
+    assert_eq!((ui.app.results.terminal, ui.app.terminals.len()), (Some(first), 2));
+
+    // Results that are on show are not covered.
+    let mut ui = Ui::new();
+    ui.echo(Language::R, "a.R", "x\n");
+    ui.app.run(&ui.ctx.clone(), Command::RunFile);
+    ui.finish();
+    ui.click("Split Screen");
+    assert!(ui.app.results.terminal.is_none() && ui.app.terminals.len() == 1);
+}
+
+#[test]
+fn a_server_is_only_asked_for_a_terminal_when_the_user_wants_one() {
+    let Some(mut ui) = Ui::on_a_server() else { return };
+    ui.keys_of(Command::SplitScreen);
+    assert_eq!(ui.below(), (vec![], true));
+    assert!(ui.sees("Terminal"));
+}
+
+#[test]
+fn conversations_have_tabs_in_the_split_screen() {
+    let mut ui = Ui::new();
+    ui.click("Split Screen");
+    ui.ask("First");
+    ui.hear(Message::Done);
+    ui.ask_anew("Second");
+    assert_eq!(ui.task_titles(), ["First", "Second"]);
+    assert!(ui.sees("Second, Working") && !ui.sees("Close Second"), "one that works cannot be lost");
+    assert!(!ui.sees("Other Conversations"));
+    ui.click("First");
+    assert_eq!(ui.app.agents.current, Some(1));
+    ui.click("Close First");
+    assert_eq!((ui.task_titles(), ui.app.agents.current), (vec!["Second".to_owned()], Some(2)), "the next one takes its place");
+    // It is not gone.
+    ui.click("Other Conversations");
+    ui.click("First");
+    assert_eq!((ui.task_titles(), ui.app.agents.current), (vec!["First".to_owned(), "Second".into()], Some(1)));
+    ui.click("New Task");
+    assert_eq!(ui.app.agents.current, None);
+    assert!(ui.has_keyboard(crate::agent_view::ask_id()));
+
+    // A change to decide on keeps the tab as well.
+    ui.click("Second, Working");
+    ui.propose("notes.txt", "better\n");
+    ui.hear(Message::Done);
+    assert!(ui.sees("Second, 1 change to review") && !ui.sees("Close Second"));
+    ui.click("Review Change");
+    ui.click("Accept notes.txt");
+    ui.click("Close Second");
+    assert_eq!(ui.task_titles(), ["First"]);
+}
+
+#[test]
+fn whoever_only_has_agents_elsewhere_still_finds_their_conversations() {
+    let mut ui = Ui::new();
+    ui.click("Split Screen");
+    ui.ask("First");
+    ui.hear(Message::Done);
+    ui.app.agents.connected.clear();
+    ui.settle();
+    ui.click("Close First");
+    assert!(ui.app.agents.current.is_none() && !ui.sees("New Task"));
+    ui.app.agents.task(1).unwrap().put_away = false;
+    ui.settle();
+    ui.click("First");
+    assert_eq!(ui.app.agents.current, Some(1));
+}
+
+#[test]
+fn conversations_of_other_projects_stay_with_them() {
+    let mut ui = Ui::with_two();
+    ui.click("Split Screen");
+    ui.ask("Look at two");
+    ui.click("one");
+    ui.ask_anew("Look at one");
+    assert_eq!(ui.task_titles(), ["Look at one"]);
+    ui.click("Other Conversations");
+    ui.click("Look at two");
+    assert_eq!((ui.root(), ui.task_titles()), (ui.at("two").as_str(), vec!["Look at two".to_owned()]));
+
+    // Its project is closed, and nothing else would say that it waits.
+    ui.click("one, is working");
+    ui.app.close_project(&ui.ctx.clone(), ui.app.project_tabs()[1].id);
+    ui.settle();
+    ui.app.go_to_task(&ui.ctx.clone(), Some(2));
+    ui.settle();
+    assert_eq!(ui.task_titles(), ["Look at one"]);
+    ui.app.agents.task(1).unwrap().asks = true;
+    assert_eq!(ui.task_titles(), ["Look at two", "Look at one"]);
+}
+
+#[test]
+fn the_keyboard_goes_from_pane_to_pane() {
+    let mut ui = Ui::new();
+    ui.app.agents.connected = vec![Agent::Claude];
+    ui.open("notes.txt");
+    let page = crate::editor::id(ui.app.active_doc().unwrap());
+    ui.click("Split Screen");
+    let shell = crate::terminal_view::id(ui.below().0[0]);
+    let ask = crate::agent_view::ask_id();
+    assert!(ui.has_keyboard(page));
+    for id in [shell, ask, page, shell] {
+        ui.keys_of(Command::NextPane);
+        assert!(ui.has_keyboard(id));
+    }
+    for id in [page, ask] {
+        ui.keys_of(Command::PreviousPane);
+        assert!(ui.has_keyboard(id));
+    }
+    assert_eq!(ui.app.terminals[0].given(), "", "the program got none of these keys");
+
+    // Here the keys for tabs are about conversations.
+    ui.ask("First");
+    ui.ask_anew("Second");
+    ui.click("Second, Working");
+    ui.app.agents.focus = true;
+    ui.settle();
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        ui.keys_of(Command::NextTab);
+        seen.push(ui.app.agents.current);
+    }
+    assert_eq!(seen, [None, Some(1), Some(2)]);
+    ui.keys_of(Command::PreviousTab);
+    assert_eq!((ui.app.agents.current, ui.has_keyboard(ask)), (Some(1), true));
+
+    // Without the split screen the key belongs to the program in the terminal.
+    ui.app.settings.split = false;
+    ui.app.go_to_terminal(ui.below().0[0]);
+    ui.settle();
+    ui.keys_of(Command::NextPane);
+    assert!(ui.has_keyboard(shell) && !ui.app.terminals[0].given().is_empty());
+}
+
+#[test]
+fn the_cloud_says_when_an_agent_writes() {
+    let mut ui = Ui::new();
+    for split in [false, true] {
+        ui.app.settings.split = split;
+        ui.ask_anew("Explain it");
+        assert!(ui.sees("Claude Code is working"));
+        ui.app.hear(&ui.ctx.clone(), ui.app.agents.current.unwrap(), Message::Say("It begins".into()));
+        ui.frame(vec![]);
+        ui.frame(vec![]);
+        assert!(ui.sees("Claude Code is writing"), "{:?}", ui.nodes);
+        // Nothing comes for a while.
+        for _ in 0..90 {
+            ui.frame(vec![]);
+        }
+        assert!(ui.sees("Claude Code is working"));
+        ui.app.agents.tasks.last_mut().unwrap().asks = true;
+        ui.settle();
+        assert!(ui.sees("Claude Code waits for your answer") && ui.sees("Stop"));
+        ui.app.agents.tasks.last_mut().unwrap().asks = false;
+        ui.hear(Message::Done);
+        assert!(!ui.sees("Stop") && !ui.sees("Claude Code is working"));
+    }
+    // One that was switched off while it works can still be stopped.
+    ui.ask("Go on");
+    ui.app.agents.connected.clear();
+    ui.settle();
+    assert!(ui.sees("Claude Code is working") && ui.sees("Stop"));
+    ui.app.agents.connected = vec![Agent::Claude];
+    // In a low window the words matter more.
+    ui.size = vec2(1280.0, 330.0);
+    ui.ask("Go on");
+    assert!(ui.sees("Claude Code is working") && ui.sees("Stop"));
 }

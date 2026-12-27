@@ -418,8 +418,8 @@ pub struct Integrations {
     renewing: Vec<String>,
     /// When a service was asked last.
     tried: HashMap<String, Instant>,
-    /// Code that waits for a fresh token.
-    held: Vec<(Language, Code)>,
+    /// Code that waits for a fresh token, and the open project that it is for.
+    held: Vec<(u64, Language, Code)>,
 }
 
 pub enum Happened {
@@ -832,7 +832,7 @@ impl App {
         if self.integrations.renewing.is_empty() {
             return Some(code);
         }
-        self.integrations.held.push((language, code));
+        self.integrations.held.push((self.rooms.here(), language, code));
         None
     }
 
@@ -848,15 +848,29 @@ impl App {
             });
         }
         if self.integrations.renewing.is_empty() {
-            for (language, code) in std::mem::take(&mut self.integrations.held) {
-                self.run_code(ctx, language, code);
+            for (room, language, code) in std::mem::take(&mut self.integrations.held) {
+                self.within(room, |app| app.run_code(ctx, language, code));
             }
         }
     }
 
-    /// Whether code waits for a sign-in.
+    /// Whether code of this project waits for a sign-in.
     pub fn code_is_held(&self) -> bool {
-        !self.integrations.held.is_empty()
+        self.integrations.held.iter().any(|h| h.0 == self.rooms.here())
+    }
+
+    /// Pretend that this code waits for a sign-in.
+    #[cfg(test)]
+    pub fn hold_code(&mut self, language: Language, code: Code) {
+        self.integrations.held.push((self.rooms.here(), language, code));
+    }
+
+    /// Pretend that the sign-in was renewed. Returns how much code had waited for it.
+    #[cfg(test)]
+    pub fn renew(&mut self, ctx: &Context) -> usize {
+        let count = self.integrations.held.len();
+        self.finish_renewing(ctx, String::new(), Ok(()));
+        count
     }
 
     /// Ask a service again right away.
@@ -865,9 +879,10 @@ impl App {
         self.integrations.tried.clear();
     }
 
-    /// Forget the code that waits.
+    /// Forget the code of this project that waits.
     pub fn drop_held(&mut self) {
-        self.integrations.held.clear();
+        let here = self.rooms.here();
+        self.integrations.held.retain(|h| h.0 != here);
     }
 }
 

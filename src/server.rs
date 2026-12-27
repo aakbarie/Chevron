@@ -291,9 +291,11 @@ impl App {
         std::mem::take(&mut self.servers.stop).store(true, Ordering::Relaxed);
     }
 
-    /// Nothing is open on a server any more, so no password is needed either.
+    /// Without anything open on a server, no password is needed either.
     pub fn forget_passwords(&mut self) {
-        self.servers.kept.clear();
+        if !self.is_on_a_server() {
+            self.servers.kept.clear();
+        }
     }
 
     pub fn server_happened(&mut self, ctx: &Context, what: Happened) {

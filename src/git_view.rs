@@ -14,6 +14,7 @@ use crate::explorer_view::how_large;
 use crate::git::{self, Changed, Commit, Look, Outgoing, State, Status};
 use crate::memory_view::plural;
 use crate::repo::{Details, in_short};
+use crate::rooms_view;
 use crate::theme::{self, Kind, Look as Colours, button, describe};
 use crate::view::{Action, folder_name, quiet, row};
 
@@ -24,7 +25,7 @@ pub fn page(app: &mut App, ui: &mut Ui) {
     let look = theme::look(&ctx);
     let mut actions: Vec<Action> = Vec::new();
     let found = app.repo.look.clone();
-    ScrollArea::vertical().id_salt("git").auto_shrink(false).show(ui, |ui| {
+    ScrollArea::vertical().id_salt(rooms_view::own(app, "git")).auto_shrink(false).show(ui, |ui| {
         let area = ui.available_rect_before_wrap();
         let side: f32 = if area.width() < 760.0 { 16.0 } else { 40.0 };
         let mut column = area.shrink2(vec2(side.min(area.width() / 2.0), 0.0));

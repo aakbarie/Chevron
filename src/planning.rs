@@ -46,8 +46,15 @@ pub struct Planning {
     /// them must not undo it on screen.
     saving: usize,
     version: u64,
-    /// The project that the background looks at.
-    watched: Arc<Mutex<String>>,
+    /// All open projects, whose boards the background looks at.
+    pub watched: Arc<Mutex<Vec<String>>>,
+}
+
+impl Planning {
+    /// What is left of it once the project is closed: our own changes that are still on their way into the files.
+    pub fn rest(&self) -> Self {
+        Self { saving: self.saving, watched: self.watched.clone(), ..Default::default() }
+    }
 }
 
 /// What an agent would like to have on the board.
@@ -112,15 +119,14 @@ impl App {
     /// Notice what others change, for as long as the window is open.
     pub fn watch_board(&self, ctx: &Context) {
         let watched = self.planning.watched.clone();
-        let mut seen = (String::new(), Vec::new());
+        let mut seen = Vec::new();
         self.keep_looking(ctx, PAUSE, move || {
-            let root = watched.lock().unwrap().clone();
-            let now = if root.is_empty() { Vec::new() } else { board::versions(&root) };
-            // Another project counts as a change, because it may have changed since it was opened.
-            let now = (root, now);
-            let changed = seen != now;
+            let roots = watched.lock().unwrap().clone();
+            let now: Vec<_> = roots.into_iter().map(|root| (board::versions(&root), root)).collect();
+            // A new project counts as a change, because it may have changed since it was opened.
+            let changed: Vec<String> = now.iter().filter(|n| !seen.contains(*n)).map(|n| n.1.clone()).collect();
             seen = now;
-            changed.then_some(Event::BoardTouched)
+            (!changed.is_empty()).then_some(Event::BoardTouched(changed))
         });
     }
 
@@ -129,13 +135,14 @@ impl App {
         let root = self.local_root().unwrap_or_default();
         let planning = &mut self.planning;
         if planning.root != root {
-            *planning.watched.lock().unwrap() = root.clone();
             planning.root = root;
             planning.board = Arc::default();
             planning.loaded = false;
             planning.only = None;
             planning.quick.clear();
+            self.watch_open_boards();
         }
+        let planning = &mut self.planning;
         if planning.root.is_empty() {
             return;
         }
@@ -203,7 +210,7 @@ impl App {
     }
 
     pub fn finish_saving_board(&mut self, ctx: &Context, result: Result<Option<String>, String>) {
-        self.planning.saving -= 1;
+        self.planning.saving = self.planning.saving.saturating_sub(1);
         match result {
             Ok(Some(text)) => self.tell(ctx, text),
             Ok(None) => {}

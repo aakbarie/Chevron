@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use similar::{ChangeTag, TextDiff};
 
 use crate::a2a::Contact;
-use crate::app::{App, Event};
+use crate::app::{App, Event, Workspace};
 use crate::checks::{Fault as Trouble, Report};
 use crate::connect::Client;
 use crate::memory::Source;
@@ -137,6 +137,8 @@ pub struct Task {
     pub checks: Report,
     /// The user has asked it whether the README and the guide are still right.
     pub asked_about_guide: bool,
+    /// The user has closed its tab in the split screen.
+    pub put_away: bool,
 }
 
 impl Task {
@@ -211,8 +213,23 @@ pub struct Line {
 }
 
 impl Task {
+    /// Whether it is about this project.
+    pub fn is_in(&self, project: &Workspace) -> bool {
+        self.machine.same(&project.machine) && same_path(&self.root, &project.root)
+    }
+
     pub fn waiting(&self) -> usize {
         self.changes.iter().filter(|c| c.verdict == Verdict::Waiting).count()
+    }
+
+    /// Whether the agent has not finished: it works, or it has a question.
+    pub fn is_busy(&self) -> bool {
+        self.working || self.asks
+    }
+
+    /// Whether something is still going on in it, or waits for the user.
+    pub fn is_open(&self) -> bool {
+        self.is_busy() || self.waiting() > 0
     }
 }
 
@@ -220,7 +237,7 @@ impl Agents {
     pub fn begin(&mut self, who: Who, machine: Machine, root: String, title: String) -> u64 {
         self.last_id += 1;
         let token = crate::ssh::random_hex();
-        self.tasks.push(Task { id: self.last_id, machine, root, who, token, card: None, title, entries: Vec::new(), changes: Vec::new(), working: false, asks: false, stops: 0, looking: None, equipped: false, checks: Report::default(), asked_about_guide: false });
+        self.tasks.push(Task { id: self.last_id, machine, root, who, token, card: None, title, entries: Vec::new(), changes: Vec::new(), working: false, asks: false, stops: 0, looking: None, equipped: false, checks: Report::default(), asked_about_guide: false, put_away: false });
         self.last_id
     }
 
@@ -378,7 +395,11 @@ impl App {
         let root = task.root.clone();
         let project = name_of(&root).to_owned();
         let earlier = earlier(&task.entries, &text);
-        let looking = self.looking_at(&root);
+        // Another project may be in front by now.
+        let looking = match self.room_of(&Machine::Local, &root) {
+            Some(room) => self.within(room, |app| app.looking_at(&root)),
+            None => self.looking_at(&root),
+        };
         let Some(task) = self.agents.task(id) else { return };
         // Only what is new, and the user sees it too.
         let looking = looking.filter(|l| task.looking.as_ref() != Some(l));
@@ -562,6 +583,12 @@ impl App {
             return;
         }
         let letters = change.letters.clone();
+        // A file that is open in another project gets the change there, together with what is not saved yet.
+        let (machine, path) = (change.machine.clone(), change.path.clone());
+        if let Some(room) = self.room_for(&machine, &path).filter(|r| *r != self.rooms.here()) {
+            return self.within(room, |app| app.decide(ctx, id, index, accept));
+        }
+        let Some(change) = self.agents.task(id).and_then(|t| t.changes.get_mut(index)) else { return };
         if !accept {
             change.verdict = Verdict::Rejected;
             self.remember(ctx, id, index, Decision::Rejected);

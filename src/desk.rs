@@ -15,7 +15,7 @@ use crate::app::{App, Event};
 use crate::debug::Breakpoint;
 use crate::document::Document;
 use crate::editing;
-use crate::explorer::natural;
+use crate::explorer::{moved, natural};
 use crate::machine::{Machine, Stamp};
 use crate::memory::same_path;
 
@@ -73,6 +73,21 @@ pub struct Keeper {
     kept: HashMap<u64, u64>,
     last: Option<Instant>,
     known: Desk,
+    /// The list of projects that are open side by side.
+    open: Option<PathBuf>,
+    listed: Open,
+    /// Those on a drive that is not connected.
+    away: Vec<String>,
+}
+
+/// The projects that were open at the same time, in the order of their tabs.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+struct Open {
+    folders: Vec<String>,
+    front: usize,
+    /// Open the time before, but their drive was not connected since. They come back together with it.
+    away: Vec<String>,
 }
 
 impl Keeper {
@@ -97,7 +112,7 @@ impl Keeper {
             }
             done.push((lock, entry.path()));
         }
-        let mut keeper = Self { list: Some(folder.join("Open Files.json")), ..Default::default() };
+        let mut keeper = Self { list: Some(folder.join("Open Files.json")), open: Some(folder.join("Open Projects.json")), ..Default::default() };
         let own = all.join(format!("{} {}", std::process::id(), crate::ssh::random_hex()));
         if fs::create_dir_all(&own).is_ok()
             && let Ok(lock) = File::create(own.join("lock"))
@@ -139,6 +154,26 @@ impl Keeper {
         all.truncate(MOST);
         write(list, &all);
         self.known = desk;
+    }
+
+    /// A folder has another name or place now. What was open in it is still the same.
+    pub fn follow_move(&mut self, from: &str, to: &str) {
+        let Some(list) = &self.list else { return };
+        let mut all = self.desks();
+        let before = all.clone();
+        let follow = |path: &mut String| {
+            if let Some(new) = moved(path, from, to) {
+                *path = new;
+            }
+        };
+        for desk in &mut all {
+            follow(&mut desk.folder);
+            desk.files.iter_mut().for_each(|f| follow(&mut f.path));
+            desk.active.iter_mut().chain(&mut desk.beside).for_each(follow);
+        }
+        if all != before {
+            write(list, &all);
+        }
     }
 
     /// Nothing is left that could get lost.
@@ -190,9 +225,39 @@ impl App {
         let Some(desk) = self.keeper.latest() else { return };
         if desk.folder.is_empty() {
             self.debugging.bring_back(desk.breakpoints.clone());
-            self.lay_out(ctx, desk);
-        } else if Path::new(&desk.folder).is_dir() {
-            self.open_folder(ctx, desk.folder);
+            self.lay_out(ctx, desk.clone());
+        }
+        // Those that were open beside it are only read once somebody goes there.
+        let Open { mut folders, front, away } = self.keeper.open.as_ref().and_then(|f| fs::read(f).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        folders.extend(away);
+        let there = |f: &String| Path::new(f).is_dir();
+        // Without the folder around it, the whole drive is missing. Otherwise somebody has moved or deleted the project.
+        let gone = |f: &&String| !there(f) && Path::new(f).parent().is_some_and(|p| !p.exists());
+        self.keeper.away = folders.iter().filter(gone).cloned().collect();
+        // The one in front, or else the closest one that is there.
+        let first = (0..folders.len()).filter(|i| there(&folders[*i])).min_by_key(|i| i.abs_diff(front));
+        match first {
+            Some(at) => {
+                let first = folders.remove(at);
+                let before = folders[..at].iter().filter(|f| there(f)).count();
+                folders.retain(there);
+                self.let_sleep(folders, before, &first);
+                self.open_folder(ctx, first);
+            }
+            None if Path::new(&desk.folder).is_dir() => self.open_folder(ctx, desk.folder),
+            None => {}
+        }
+    }
+
+    /// Write down which projects are open side by side, if that is different now.
+    pub fn remember_projects(&mut self) {
+        let (folders, front) = self.open_folders();
+        let away = self.keeper.away.iter().filter(|a| !folders.iter().any(|f| same_path(a, f))).cloned().collect();
+        let now = Open { folders, front, away };
+        if let Some(file) = self.keeper.open.as_ref().filter(|_| now != self.keeper.listed)
+            && write(file, &now)
+        {
+            self.keeper.listed = now;
         }
     }
 
@@ -211,6 +276,7 @@ impl App {
         if desk.files.is_empty() {
             return;
         }
+        self.set_laying(true);
         self.job(ctx, move || {
             let read = |place: &Place| Again { read: Machine::Local.read(&place.path), place: place.clone() };
             Event::Again { files: desk.files.iter().map(read).collect(), desk }
@@ -218,6 +284,7 @@ impl App {
     }
 
     pub fn finish_laying_out(&mut self, desk: Desk, files: Vec<Again>) {
+        self.set_laying(false);
         // Somebody may have opened something in the meantime. That stays in front.
         let busy = self.active.is_some();
         for Again { place, read } in files {
@@ -264,6 +331,10 @@ impl App {
 
     /// Remember what is open now, before that changes.
     pub fn leave_desk(&mut self) {
+        // Half of it is not what was open.
+        if self.is_laying() {
+            return;
+        }
         let desk = self.desk();
         if self.keeper.list.is_some() && desk != self.keeper.known && (!desk.folder.is_empty() || !desk.files.is_empty() || !desk.breakpoints.is_empty()) {
             self.keeper.remember(desk);
@@ -283,33 +354,37 @@ impl App {
         let Some(folder) = self.keeper.unsaved.clone() else { return };
         let first = self.keeper.kept.is_empty();
         let name = |id: u64| folder.join(format!("{id}.json"));
-        for doc in self.docs.iter().filter(|d| d.dirty) {
-            if self.keeper.kept.get(&doc.id) != Some(&doc.version) && write(&name(doc.id), &doc.unsaved()) {
-                self.keeper.kept.insert(doc.id, doc.version);
+        // Whichever project they are in.
+        let mut kept = std::mem::take(&mut self.keeper.kept);
+        for doc in self.all_docs().filter(|d| d.dirty) {
+            if kept.get(&doc.id) != Some(&doc.version) && write(&name(doc.id), &doc.unsaved()) {
+                kept.insert(doc.id, doc.version);
             }
         }
-        let docs = &self.docs;
-        self.keeper.kept.retain(|id, _| {
-            let still = docs.iter().any(|d| d.id == *id && d.dirty);
+        kept.retain(|id, _| {
+            let still = self.all_docs().any(|d| d.id == *id && d.dirty);
             if !still {
                 let _ = fs::remove_file(name(*id));
             }
             still
         });
+        self.keeper.kept = kept;
         // What the last window left is in documents of our own now.
-        if first && self.docs.iter().filter(|d| d.dirty).all(|d| self.keeper.kept.contains_key(&d.id)) {
+        if first && self.all_docs().filter(|d| d.dirty).all(|d| self.keeper.kept.contains_key(&d.id)) {
             for entry in fs::read_dir(&folder).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("left ")) {
                 let _ = fs::remove_file(entry.path());
             }
         }
-        if self.docs.iter().any(|d| d.dirty) {
+        if self.all_docs().any(|d| d.dirty) {
             ctx.request_repaint_after(PAUSE);
         }
     }
 
     /// The window closes, and the user has decided about everything that was not saved.
     pub fn clear_desk(&mut self) {
+        self.leave_other_desks();
         self.leave_desk();
+        self.remember_projects();
         self.keeper.finish();
     }
 

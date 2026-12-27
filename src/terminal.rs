@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Instant;
 
 use alacritty_terminal::event::{Event as Said, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
@@ -101,6 +102,10 @@ pub struct Terminal {
     pub focus: bool,
     /// Parts of a line that were scrolled.
     pub scrolled: f32,
+    /// It rang the bell, and nobody has looked since. Agents do that when they need somebody.
+    pub rang: bool,
+    /// When it last had something to show.
+    pub printed: Option<Instant>,
 }
 
 impl Terminal {
@@ -142,7 +147,7 @@ impl Terminal {
         let bar = CursorStyle { shape: CursorShape::Beam, blinking: false };
         let config = Config { scrolling_history: HISTORY, osc52: Osc52::Disabled, default_cursor_style: bar, ..Default::default() };
         let screen = Arc::new(FairMutex::new(Term::new(config, &size, ear.clone())));
-        Self { id, start, title: String::new(), screen, link: Link::Ended, said, ear, size, process: None, ended: None, focus: true, scrolled: 0.0 }
+        Self { id, start, title: String::new(), screen, link: Link::Ended, said, ear, size, process: None, ended: None, focus: true, scrolled: 0.0, rang: false, printed: None }
     }
 
     /// The name above the screen.
@@ -266,6 +271,8 @@ impl Terminal {
             match event {
                 Said::Title(title) => self.title = title.chars().filter(|c| !c.is_control()).take(200).collect(),
                 Said::ResetTitle => self.title.clear(),
+                Said::Bell => self.rang = true,
+                Said::Wakeup => self.printed = Some(Instant::now()),
                 Said::PtyWrite(text) => self.send(text),
                 Said::ColorRequest(which, answer) => self.send(answer(colour(which))),
                 Said::TextAreaSizeRequest(answer) => self.send(answer(self.window(8.0, 16.0))),
@@ -287,6 +294,11 @@ impl Terminal {
         }
     }
 
+    /// What it calls itself, or else the name of its shell.
+    pub fn called(&self) -> String {
+        if self.title.is_empty() { self.name().to_owned() } else { self.title.clone() }
+    }
+
     /// Whether the shell has started something that is not done.
     pub fn is_working(&self) -> bool {
         self.process.is_some_and(has_children)
@@ -306,6 +318,7 @@ impl Terminal {
     pub fn print(&mut self, text: &str) {
         let mut reader: alacritty_terminal::vte::ansi::Processor = Default::default();
         reader.advance(&mut *self.screen.lock(), text.as_bytes());
+        self.ear.send_event(Said::Wakeup);
     }
 
     /// What the program was given since the last time.
@@ -582,8 +595,8 @@ impl App {
                 self.activate(id);
             }
         }
-        // Without any results there is nothing left to show.
-        if self.terminals.is_empty() && self.sessions.is_empty() {
+        // Without any results there is nothing left to show. The split screen keeps the place for the next one.
+        if !self.split() && self.terminals.is_empty() && self.sessions.is_empty() {
             self.results.shown = false;
         }
     }
@@ -612,8 +625,11 @@ impl App {
     /// Let every terminal say what is new.
     pub fn follow_terminals(&mut self, ctx: &Context) {
         let (look, dark) = (crate::theme::look(ctx), ctx.theme() == eframe::egui::Theme::Dark);
+        let seen = !self.rooms.is_behind();
         for terminal in &mut self.terminals {
             terminal.poll(|number| crate::terminal_view::answer(number, look, dark));
+            // Whoever sits in front of it has heard.
+            terminal.rang &= !seen;
         }
     }
 
@@ -800,6 +816,15 @@ mod tests {
         // The answer differs from what was typed.
         terminal.typed("echo \"é $(1 + 41) 日本\"\r");
         until(&mut terminal, if cfg!(windows) { "é 42 日本" } else { "日本" });
+        // This is how the tab of a project behind another one learns that somebody is needed.
+        assert!(!terminal.rang && terminal.printed.is_some());
+        terminal.typed(if cfg!(windows) { "echo \"`a\"\r" } else { "printf '\\a'\r" });
+        let since = Instant::now();
+        while !terminal.rang {
+            assert!(since.elapsed() < Duration::from_secs(20), "{:#?}", terminal.text());
+            std::thread::sleep(Duration::from_millis(20));
+            terminal.poll(|_| Default::default());
+        }
         terminal.resize(Size { columns: 60, lines: 10 }, 8.0, 16.0);
         terminal.typed("exit 3\r");
         let since = Instant::now();

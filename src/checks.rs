@@ -888,11 +888,10 @@ impl App {
     }
 
     fn ask_for_program(&mut self, ctx: &Context, id: u64, language: Language, root: &str) {
-        let here = self.workspace.as_ref().is_some_and(|w| w.machine.is_local() && same_path(&w.root, root));
-        if !here {
+        let Some(room) = self.room_of(&Machine::Local, root) else {
             return self.tell(ctx, format!("Open {} first, so that Chevron knows which {} it uses", name_of(root), language.name()));
-        }
-        self.find_programs(ctx, language, Vec::new());
+        };
+        self.within(room, |app| app.find_programs(ctx, language, Vec::new()));
         self.checks.wanted = Some(id);
     }
 

@@ -6,7 +6,7 @@ use eframe::egui::{Label,
 };
 
 use crate::agent_view;
-use crate::memory::{Target, same_path};
+use crate::memory::Target;
 use crate::memory_view;
 use crate::app::{App, Choice, Command, Dialog, Pick};
 use crate::debug_view;
@@ -34,6 +34,7 @@ use crate::fx::{self, Ring};
 use crate::machine::Machine;
 use crate::project::{self, Draft};
 use crate::results;
+use crate::rooms_view;
 use crate::running::Starting;
 use crate::search_view;
 use crate::table_view;
@@ -56,7 +57,7 @@ fn stay(app: &mut App, ctx: &Context) -> bool {
     if app.working > 0 {
         app.leaving = true;
         app.tell(ctx, "Files are still being copied. The window closes as soon as that is done.");
-    } else if !app.may_end && app.terminals.iter().any(|t| t.is_working()) {
+    } else if !app.may_end && app.all_terminals().any(|t| t.is_working()) {
         app.dialog = Some(Dialog::EndTerminals);
     } else if app.has_unsaved() {
         app.dialog = Some(Dialog::Quit);
@@ -89,7 +90,8 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     if theme::changed(&ctx, "looked for projects", true) {
         app.look_for_projects(&ctx);
     }
-    app.look_around(&ctx);
+    app.look_around_everywhere(&ctx);
+    app.notice_typing(&ctx);
     if let Some(pick) = app.pick.take() {
         app.start_picking(&ctx, pick);
     }
@@ -101,7 +103,9 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     if ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) {
         app.check_files(&ctx);
     }
-    for file in ctx.input(|i| i.raw.dropped_files.clone()) {
+    let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+    // Whoever is choosing a file finishes that first.
+    for file in if app.picker.is_none() { dropped } else { Vec::new() } {
         let path = file.path().to_string_lossy().into_owned();
         if file.path().is_dir() {
             app.open_folder(&ctx, path);
@@ -113,6 +117,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     let look = theme::look(&ctx);
     let window = ui.max_rect();
     ui.painter().rect_filled(window, 0.0, look.page);
+    rooms_view::tabs(app, ui);
     let in_folder = app.workspace.is_some();
     let show_files = in_folder && app.settings.show_files;
     let show_agents = app.agents_shown(&ctx);
@@ -126,7 +131,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     if in_folder || !app.docs.is_empty() || app.memory.shown || app.exploring || app.overview.shown || app.requests.shown || app.integrations.shown || app.search.shown || app.past.shown || !app.tables.is_empty() {
         top(app, ui, show_files, show_agents);
     }
-    if app.results.shown && (app.page_shown() || app.table.is_some()) && (in_folder || !app.docs.is_empty() || app.results.terminal.is_some()) {
+    if app.results_shown() {
         results::panel(app, ui);
     }
     CentralPanel::no_frame().show(ui, |ui| match () {
@@ -191,7 +196,7 @@ pub fn keys_here(keys: &str) -> String {
 }
 
 /// A command in a menu, with its shortcut if it has one.
-fn menu_item(ui: &mut Ui, command: Command) -> bool {
+pub fn menu_item(ui: &mut Ui, command: Command) -> bool {
     let button = egui::Button::new(command.label());
     let button = if command.shortcut().is_some() { button.shortcut_text(keys(command)) } else { button };
     ui.add(button).clicked()
@@ -230,6 +235,9 @@ fn top(app: &mut App, ui: &mut Ui, files_shown: bool, agents_shown: bool) {
                 run = Some(Command::ToggleAgents);
             }
         }
+        if app.workspace.is_some() && (app.split() || area.width() > 420.0) && theme::icon_switch(&mut right, Icon::Split, "Split Screen", app.split()).on_hover_text(tip(Command::SplitScreen)).clicked() {
+            run = Some(Command::SplitScreen);
+        }
         let more = icon_button(&mut right, Icon::More, "More");
         Popup::menu(&more).show(|ui| {
             ui.set_min_width(210.0);
@@ -253,6 +261,7 @@ fn top(app: &mut App, ui: &mut Ui, files_shown: bool, agents_shown: bool) {
                 Some(Command::Find),
                 Some(Command::SearchProject),
                 Some(Command::Beside),
+                Some(Command::SplitScreen),
                 None,
                 Some(Command::AskAgent),
                 Some(Command::ConnectAgents),
@@ -452,23 +461,45 @@ fn tabs(app: &mut App, ui: &mut Ui) {
 
 /// A tab and its close button. The place of the button shows a dot while there are unsaved changes.
 fn tab(ui: &mut Ui, look: &Look, title: &str, active: bool, edited: bool) -> (egui::Response, egui::Response) {
+    let dot = edited.then_some(if active { look.text } else { look.soft });
+    let (tab, close) = marked_tab(ui, look, Tab { title, name: title, active, dot, closes: true, width: 220.0 });
+    let close = close.unwrap_or_else(|| tab.clone());
+    (tab, close)
+}
+
+pub struct Tab<'a> {
+    pub title: &'a str,
+    /// What a screen reader says.
+    pub name: &'a str,
+    pub active: bool,
+    /// Shown in the place of the close button.
+    pub dot: Option<Color32>,
+    pub closes: bool,
+    /// How much of the title there is room for.
+    pub width: f32,
+}
+
+pub fn marked_tab(ui: &mut Ui, look: &Look, Tab { title, name, active, dot, closes, width: most }: Tab<'_>) -> (egui::Response, Option<egui::Response>) {
     // Measured at the heavier weight, so that nothing moves when a tab becomes active.
-    let width = theme::set(ui.painter(), title, theme::strong(13.0), look.text, 220.0).size().x;
+    let width = theme::set(ui.painter(), title, theme::strong(13.0), look.text, most).size().x;
     let (rect, tab) = ui.allocate_exact_size(vec2(width + 42.0, TOP), Sense::click());
-    describe(&tab, active, title);
+    describe(&tab, active, name);
     let cross = Rect::from_center_size(pos2(rect.right() - 16.0, rect.center().y), vec2(20.0, 20.0));
-    let close = ui.interact(cross, tab.id.with("close"), Sense::click());
-    describe(&close, false, &format!("Close {title}"));
-    let over = tab.hovered() || close.hovered();
+    let close = closes.then(|| ui.interact(cross, tab.id.with("close"), Sense::click()));
+    if let Some(close) = &close {
+        describe(close, false, &format!("Close {title}"));
+    }
+    let on_cross = close.as_ref().is_some_and(egui::Response::hovered);
+    let over = tab.hovered() || on_cross;
     let p = ui.painter();
     let shape = Rect::from_center_size(rect.center(), vec2(rect.width(), 30.0));
     p.rect_filled(shape, 8.0, if active { look.fill } else if over { look.hover } else { Color32::TRANSPARENT });
     let (font, colour) = if active { (theme::strong(13.0), look.text) } else { (theme::body(13.0), look.soft) };
-    theme::write(p, rect.left_center() + vec2(12.0, 0.0), title, font, colour, 220.0);
-    if edited && !close.hovered() {
-        p.circle_filled(cross.center(), 3.5, colour);
-    } else if over {
-        if close.hovered() {
+    theme::write(p, rect.left_center() + vec2(12.0, 0.0), title, font, colour, most);
+    if let Some(dot) = dot.filter(|_| !on_cross) {
+        p.circle_filled(cross.center(), 3.5, dot);
+    } else if over && closes {
+        if on_cross {
             p.circle_filled(cross.center(), 9.0, look.line);
         }
         theme::draw_icon(p, cross.center(), Icon::Close, look.soft);
@@ -617,18 +648,7 @@ fn files(app: &mut App, ui: &mut Ui) {
         let mut switch: Vec<Action> = Vec::new();
         Popup::menu(&name).show(|ui| {
             ui.set_min_width(210.0);
-            for path in app.known_projects().into_iter().filter(|p| !same_path(p, &root)).take(12) {
-                let name = egui::Button::new(folder_name(&path));
-                let name = if app.is_shared(&path) { name.shortcut_text("Team") } else { name };
-                if ui.add(name).on_hover_text(&path).clicked() {
-                    switch.push(Box::new(move |app, ctx| app.open_folder(ctx, path)));
-                }
-            }
-            for spot in app.settings.servers.iter().filter(|s| app.host() != Some(&s.host) || s.folder != root).take(5).cloned() {
-                if ui.add(egui::Button::new(folder_name(&spot.folder)).shortcut_text(&spot.host)).on_hover_text(&spot.folder).clicked() {
-                    switch.push(Box::new(move |app, ctx| app.return_to(ctx, spot)));
-                }
-            }
+            rooms_view::known(app, ui, &mut switch);
             ui.separator();
             for command in [Command::ShowOverview, Command::NewProject, Command::CopyProject, Command::BringProjects, Command::OpenFolder, Command::OpenServer, Command::ShareProject, Command::CloseFolder] {
                 if command == Command::ShareProject && (app.is_shared(&root) || app.host().is_some()) {
@@ -649,7 +669,7 @@ fn files(app: &mut App, ui: &mut Ui) {
             response.on_hover_text(format!("This folder is on a server: {root}"));
         } else if app.is_shared(&root) {
             // Who else is here.
-            let names: Vec<&str> = { let mut n: Vec<&str> = app.team.people.iter().map(|p| p.name.as_str()).collect(); n.dedup(); n };
+            let names: Vec<&str> = { let mut n: Vec<&str> = app.near.people.iter().map(|p| p.name.as_str()).collect(); n.dedup(); n };
             let text = match names.len() {
                 0 => "Shared with your team".to_owned(),
                 1 => format!("{} is here too", names[0]),
@@ -660,7 +680,7 @@ fn files(app: &mut App, ui: &mut Ui) {
             let y = line.top() + 6.0;
             ui.painter().circle_filled(pos2(line.left() + 22.0, y), 3.0, if names.is_empty() { look.faint } else { look.accent });
             theme::write(ui.painter(), pos2(line.left() + 32.0, y), &text, theme::body(12.0), look.soft, line.width() - 44.0);
-            let where_they_are: Vec<String> = app.team.people.iter().map(|p| match &p.file {
+            let where_they_are: Vec<String> = app.near.people.iter().map(|p| match &p.file {
                 Some(file) => format!("{} {} {file}", p.name, if p.editing { "is editing" } else { "is looking at" }),
                 None => p.name.clone(),
             }).collect();
@@ -692,7 +712,7 @@ fn files(app: &mut App, ui: &mut Ui) {
         let tall = (area.height() * 0.6 / pages.len() as f32).clamp(24.0, 37.0);
         let (area, footer) = area.split_top_bottom_at_y((area.bottom() - 8.0 - tall * pages.len() as f32).max(area.top()));
         let mut list = ui.new_child(UiBuilder::new().max_rect(area));
-        ScrollArea::vertical().auto_shrink(false).show_rows(&mut list, HEIGHT, rows.len(), |ui, range| {
+        ScrollArea::vertical().id_salt(rooms_view::own(app, "files")).auto_shrink(false).show_rows(&mut list, HEIGHT, rows.len(), |ui, range| {
             for row in &rows[range] {
                 let sense = if row.note { Sense::hover() } else { Sense::click() };
                 let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), sense);
@@ -1148,8 +1168,7 @@ fn dialog(app: &mut App, ctx: &Context) {
                 buttons(ui, ("Save", save), true, false, vec![("Don't Save", Kind::Danger, Box::new(move |app, _| app.remove(id)))]);
             }
             Dialog::Quit => {
-                let names: Vec<_> = app.docs.iter().filter(|d| d.dirty || d.saving).map(|d| d.title()).collect();
-                heading(ui, "Save your changes before closing?", &format!("Not saved yet: {}", names.join(", ")));
+                heading(ui, "Save your changes before closing?", &format!("Not saved yet: {}", app.unsaved_names().join(", ")));
                 let save: Action = Box::new(|app, ctx| app.save_all_and_quit(ctx));
                 buttons(ui, ("Save All", save), true, false, vec![("Don't Save", Kind::Danger, Box::new(|app, ctx| app.quit(ctx)))]);
             }
@@ -1159,13 +1178,30 @@ fn dialog(app: &mut App, ctx: &Context) {
                 buttons(ui, ("Close Terminal", Box::new(move |app, _| app.close_terminal(id, true))), true, false, vec![]);
             }
             Dialog::EndTerminals => {
-                let working: Vec<_> = app.terminals.iter().filter(|t| t.is_working()).map(|t| if t.title.is_empty() { t.name().to_owned() } else { t.title.clone() }).collect();
-                heading(ui, "End what runs in your terminals?", &format!("Closing Chevron stops it: {}", working.join(", ")));
+                heading(ui, "End what runs in your terminals?", &format!("Closing Chevron stops it: {}", app.working_terminals().join(", ")));
                 let close: Action = Box::new(|app, ctx| {
                     app.may_end = true;
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 });
                 buttons(ui, ("Close Anyway", close), true, false, vec![]);
+            }
+            Dialog::CloseProject => {
+                let name = app.workspace.as_ref().map_or(String::new(), |w| folder_name(&w.root).to_owned());
+                let (unsaved, running) = (app.unsaved_here(), app.running_here());
+                let mut lines = Vec::new();
+                if !unsaved.is_empty() {
+                    lines.push(format!("Not saved yet: {}", unsaved.join(", ")));
+                }
+                if !running.is_empty() {
+                    lines.push(format!("Closing it stops what is running: {}", running.join(", ")));
+                }
+                heading(ui, &format!("Close {name}?"), &lines.join("\n"));
+                let save: Action = Box::new(|app, ctx| app.save_all_and_leave(ctx));
+                let leave = || -> Action { Box::new(|app, ctx| app.leave_project(ctx, app.rooms.front())) };
+                match unsaved.is_empty() {
+                    true => buttons(ui, ("Close Project", leave()), true, false, vec![]),
+                    false => buttons(ui, ("Save All", save), true, false, vec![("Don't Save", Kind::Danger, leave())]),
+                }
             }
             Dialog::PasteLines(text) => {
                 let lines = text.trim_end().lines().count();
@@ -1466,6 +1502,9 @@ fn dialog(app: &mut App, ctx: &Context) {
         terminal.focus = true;
     } else if matches!(dialog, Dialog::Server(_)) {
         app.stop_connecting();
+    } else if let Dialog::SaveThere { id, .. } = dialog {
+        app.save_no_more(id);
+        app.activate(id);
     } else if matches!(dialog, Dialog::Deploy) {
         app.leave_deploy();
         if let Some(id) = app.active {

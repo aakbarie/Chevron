@@ -426,6 +426,11 @@ impl Deploy {
     pub fn is_running(&self) -> bool {
         self.running.as_ref().is_some_and(|p| p.lock().unwrap().end.is_none())
     }
+
+    /// Something was sent, and nobody knows yet how it ended.
+    pub fn is_untold(&self) -> bool {
+        self.running.is_some() && !self.seen
+    }
 }
 
 impl App {

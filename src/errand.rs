@@ -474,7 +474,7 @@ impl App {
         let taken = |name: &str| {
             let programs = Client::ALL.iter().map(|c| c.name()).chain(Agent::ALL.iter().map(|a| a.name()));
             let others = self.settings.elsewhere.iter().filter(|c| !same(c, contact)).map(|c| c.name.as_str());
-            programs.chain(others).any(|other| other.eq_ignore_ascii_case(name)) || self.settings.mine().iter().any(|m| m == name) || self.team.people.iter().any(|p| p.name == name)
+            programs.chain(others).any(|other| other.eq_ignore_ascii_case(name)) || self.settings.mine().iter().any(|m| m == name) || self.near.people.iter().any(|p| p.name == name)
         };
         if taken(&contact.name) { format!("{} ({})", contact.name, contact.host()) } else { contact.name.clone() }
     }
@@ -941,7 +941,7 @@ impl App {
             a2a::State::Done => {
                 let kept = errand.kept.clone();
                 self.add_entries(token, Some(said).filter(|s| !s.is_empty()).map(Entry::Agent).into_iter().chain(steps.into_iter().map(Entry::Step)));
-                let open = self.docs.iter().filter(|d| d.machine.is_local()).filter_map(|d| Some((d.path.clone()?, d.text.clone()))).collect::<Vec<_>>();
+                let open = self.all_docs().filter(|d| d.machine.is_local()).filter_map(|d| Some((d.path.clone()?, d.text.clone()))).collect::<Vec<_>>();
                 let flow = self.flow.clone();
                 self.job(ctx, move || {
                     let (letters, trouble) = unpack(&flow, &kept, &reply, &open);

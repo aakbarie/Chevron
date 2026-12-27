@@ -174,7 +174,7 @@ fn plan(app: &App, deploy: &mut Deploy, ui: &mut Ui, look: &Look) -> Reaction {
                     small(ui, &format!("{}.", plan.needs.notes.join(". ")), look.soft);
                     ui.add_space(4.0);
                 }
-                let unsaved = app.docs.iter().filter(|d| d.dirty).filter_map(|d| d.path.as_ref());
+                let unsaved = app.all_docs().filter(|d| d.dirty).filter_map(|d| d.path.as_ref());
                 let unsaved = unsaved.filter(|p| plan.files.iter().any(|f| f.goes && same_path(&crate::machine::Machine::Local.join(&plan.found.folder, &f.name), p)));
                 for path in unsaved {
                     remark(ui, look, &format!("{} has changes that are not saved. Only what is saved goes up.", file_name(path)));

@@ -393,6 +393,8 @@ pub enum Icon {
     Add,
     Close,
     Sidebar,
+    /// A window with three parts.
+    Split,
     Search,
     Up,
     Down,
@@ -424,10 +426,15 @@ pub enum Icon {
 }
 
 pub fn icon_button(ui: &mut Ui, icon: Icon, label: &str) -> Response {
+    icon_switch(ui, icon, label, false)
+}
+
+/// An icon for something that is on or off.
+pub fn icon_switch(ui: &mut Ui, icon: Icon, label: &str, on: bool) -> Response {
     let look = look(ui.ctx());
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
-    describe(&response, false, label);
-    let warm = warmth(ui, &response);
+    describe(&response, on, label);
+    let warm = if on { 1.0 } else { warmth(ui, &response) };
     ui.painter().rect_filled(rect, 8.0, look.fill.gamma_multiply(warm));
     draw_icon(ui.painter(), rect.center(), icon, look.soft.lerp_to_gamma(look.text, warm));
     response
@@ -451,6 +458,11 @@ pub fn draw_icon(p: &Painter, c: Pos2, icon: Icon, colour: Color32) {
         Icon::Sidebar => {
             p.rect_stroke(Rect::from_center_size(c, vec2(16.0, 12.0)), 3.0, pen, StrokeKind::Middle);
             line(vec2(-2.5, -6.0), vec2(-2.5, 6.0));
+        }
+        Icon::Split => {
+            p.rect_stroke(Rect::from_center_size(c, vec2(16.0, 12.0)), 3.0, pen, StrokeKind::Middle);
+            line(vec2(1.5, -6.0), vec2(1.5, 6.0));
+            line(vec2(-8.0, 1.0), vec2(1.5, 1.0));
         }
         Icon::Search => {
             p.circle_stroke(c + vec2(-1.5, -1.5), 4.0, pen);

@@ -569,7 +569,7 @@ impl App {
         let Some(root) = self.local_root().filter(|_| !self.guide.listing) else { return };
         let path = Machine::Local.join(&root, README);
         // The user is writing in it right now. Saving it leads here again.
-        if self.docs.iter().any(|d| d.machine.is_local() && d.dirty && d.path.as_ref().is_some_and(|p| crate::memory::same_path(p, &path))) {
+        if self.all_docs().any(|d| d.machine.is_local() && d.dirty && d.path.as_ref().is_some_and(|p| crate::memory::same_path(p, &path))) {
             return;
         }
         self.guide.listing = true;

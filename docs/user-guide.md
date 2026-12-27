@@ -74,6 +74,35 @@ Use this when code runs but does something you don't expect.
 5. If the page says that a file has hidden characters in it, look for the red marks in the changes. Such characters don't show in most programs, and can make code look different from what it does. Select **Reject** if you don't know why they are there.
 6. Select **Accept** or **Reject** for each file. Accepted changes are saved at once.
 
+## How to see code, a terminal and agents side by side
+
+1. At the top right of the page, select the button with three panes. Its name is **Split Screen**.
+2. Now code is at the top, a terminal is below it, and agents are on the right. Each of the three has tabs.
+
+   ![Code above a terminal on the left, and on the right two conversations with agents as tabs, with a cloud in a ring](images/split.png)
+
+3. To start another conversation, select the + above the agents. To go back to an earlier one, select its tab.
+4. Look at the ring above the box where you write. A cloud drifts in it while the agent works, and flickers while it writes. If the mark on the ring is amber, the agent waits for you.
+5. To make one of the three larger, drag the edge between them.
+6. To go from one to the next without the mouse, press F6.
+
+To go back to a single page, select **Split Screen** again. Your terminals and agents go on.
+
+## How to work on several projects at once
+
+You don't need a window for each project. They can all be open in this one, and they go on working while you look at another.
+
+1. Above the list of files, select the name of your project. Then select another project, or **Open Folder…**.
+2. Look at the top of the window. Each project has a tab there now.
+
+   ![Four open projects as tabs with coloured dots, and the agents of all of them on the right](images/projects.png)
+
+3. To go to a project, select its tab, or press Ctrl and the number of its place, such as Ctrl+2.
+4. Watch the dots on the tabs. Amber means that the project needs you, red that something is working there, and grey that something was finished.
+5. To see who works on what, look at the agents' column. It lists the agents of all your projects. Select one to go to its project. In the split screen, the others are behind the arrow above the agents.
+
+To close a project, point at its tab and select the cross. If something isn't saved or still running, Chevron asks first. When you start Chevron the next time, your tabs are there again.
+
 ## How to turn a problem into a plan
 
 Use this when somebody needs something new and nobody has written down yet what it has to do. It needs R, and the folder of req_auto with the questions of your organization.
@@ -205,6 +234,7 @@ Memory Alpha is best for a question, such as how you handled something before. F
 | Copilot answers, but it doesn't see your project | Ask the administrators of your organisation to turn on the policies “Copilot CLI” and “MCP servers in Copilot”. |
 | Chevron or the computer stopped before you saved | Start Chevron again. It brings your text back. |
 | “The rules do not work” on the page with requests | Read the sentence below it. Often a package for R is missing, or the folder was moved. Then select **Try Again**. |
+| An agent in a terminal needs you, but the dot on its tab isn't amber | Chevron only notices if the agent rings the bell of the terminal. Look for “bell” or “notifications” in the agent's own settings. |
 | The wrong version of R or Python runs your code | Press Ctrl+Shift+P and select **Choose R or Python Version…**. |
 
 ## What the words mean

@@ -13,6 +13,7 @@ use crate::deploy_view::{Reaction, body, buttons, copyable, small};
 use crate::errand_view;
 use crate::memory_view::plural;
 use crate::planning::Card;
+use crate::rooms_view;
 use crate::services::count_waiting;
 use crate::source::{self, Service};
 use crate::spec;
@@ -34,7 +35,7 @@ pub fn page(app: &mut App, ui: &mut Ui) {
     let look = theme::look(&ctx);
     let mut actions: Vec<Action> = Vec::new();
     let board = app.planning.board.clone();
-    ScrollArea::vertical().id_salt("board").auto_shrink(false).show(ui, |ui| {
+    ScrollArea::vertical().id_salt(rooms_view::own(app, "board")).auto_shrink(false).show(ui, |ui| {
         let area = ui.available_rect_before_wrap();
         let side: f32 = if area.width() < 760.0 { 16.0 } else { 30.0 };
         let column = area.shrink2(vec2(side.min(area.width() / 2.0), 0.0));
@@ -50,7 +51,7 @@ pub fn page(app: &mut App, ui: &mut Ui) {
             } else {
                 milestones(app, ui, look, &board, &mut actions);
                 epics(app, ui, look, &board, &mut actions);
-                ScrollArea::horizontal().id_salt("columns").auto_shrink([false, true]).show(ui, |ui| columns(app, ui, look, &board, &mut actions));
+                ScrollArea::horizontal().id_salt(rooms_view::own(app, "columns")).auto_shrink([false, true]).show(ui, |ui| columns(app, ui, look, &board, &mut actions));
             }
             ui.add_space(28.0);
         });
@@ -878,7 +879,7 @@ fn details(app: &App, ui: &mut Ui, look: &Look, board: &Board, card: &mut Card) 
                     item.who = None;
                 }
                 let me = app.my_name();
-                let people = app.team.people.iter().map(|p| p.name.clone());
+                let people = app.near.people.iter().map(|p| p.name.clone());
                 for who in std::iter::once(me).chain(people).chain(Agent::ALL.iter().map(|a| a.name().to_owned())) {
                     if ui.button(&who).clicked() {
                         item.who = Some(who);

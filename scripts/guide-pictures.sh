@@ -12,6 +12,8 @@ I4-sorted-and-picked table
 L1-paused paused
 H4-copilot-works agent-works
 M2-tests-pass review
+V2-projects projects
+W1-split-writes split
 B2-board board
 U6-request-decide request
 U7a-request-example example

@@ -720,13 +720,17 @@ const SCENES: &[(&str, Step, f64)] = &[
         app.search.query.text = "clinic".into();
     }, 1.0),
     ("F3a-search-all-projects", |app, _| {
-        app.settings.recent.extend(["Apps/Flu Report", "Apps/Flu Watch", "Team/Vaccine Uptake", "Air Quality"].map(in_demo));
+        // Only these, whatever earlier pictures have found: two projects of the same name would show their folders.
+        app.settings.recent = ["Apps/Weekly Visits", "Apps/Flu Report", "Apps/Flu Watch", "Team/Vaccine Uptake", "Air Quality"].map(in_demo).to_vec();
+        app.projects.clear();
+        app.team.projects.clear();
         app.search_in(true);
         app.search.query.text = "plot".into();
     }, 1.0),
     ("F3b-dark-search-all-projects", |app, ctx| app.run(ctx, Command::DarkAppearance), 0.6),
     ("F4-replace-everywhere", |app, ctx| {
         app.run(ctx, Command::LightAppearance);
+        app.look_for_projects(ctx);
         app.run(ctx, Command::ReplaceProject);
         app.search.query.text = "clinic".into();
         app.search.with = "site".into();
@@ -1408,6 +1412,147 @@ const SCENES: &[(&str, Step, f64)] = &[
         app.requests.unfinished.form.as_mut().unwrap().page = 2;
     }, 0.8),
     ("UG-requests-narrow", |app, _| app.requests.writing = false, 0.8),
+    // ---- Several projects side by side. The agents are pretend.
+    ("V0-one-project", |app, ctx| {
+        demo();
+        demo_board();
+        demo_scripts();
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1280.0, 800.0)));
+        app.run(ctx, Command::LightAppearance);
+        (app.settings.animations, app.settings.show_agents) = (false, true);
+        app.requests.shown = false;
+        app.dialog = None;
+        app.docs.clear();
+        app.sessions.clear();
+        app.agents = Default::default();
+        app.agents.connected = Agent::ALL.to_vec();
+        app.settings.home = Some(in_demo(""));
+        app.look_for_projects(ctx);
+        app.run(ctx, Command::CloseFolder);
+        app.rooms.single = false;
+        app.enter(ctx, crate::machine::Machine::Local, in_demo("Weather Station"));
+        app.open(ctx, in_demo("Weather Station/clean.py"));
+        app.agents.draft = "Say in the README when the readings are cleaned".into();
+        app.ask(ctx);
+        app.hear(ctx, 1, Message::Step("Read clean.py".into()));
+    }, 1.2),
+    ("V1-projects-start", |app, ctx| {
+        for (name, file, question) in [
+            ("Apps/Flu Watch", "R/plot_weeks.R", "Start the axis at zero"),
+            ("Apps/Weekly Visits", "scripts/02-clean.R", "Leave out visits that were cancelled"),
+            ("Apps/Flu Report", "scripts/01-load.R", ""),
+        ] {
+            app.enter(ctx, crate::machine::Machine::Local, in_demo(name));
+            app.open(ctx, join(&in_demo(name), file));
+            if !question.is_empty() {
+                app.agents.draft = question.into();
+                app.ask(ctx);
+            }
+        }
+        app.hear(ctx, 3, Message::Step("Read scripts/02-clean.R".into()));
+    }, 6.0),
+    ("V2-projects", |app, ctx| {
+        app.hear(ctx, 1, Message::Say("The README says it now.".into()));
+        app.hear(ctx, 1, Message::Done);
+        let page = std::fs::read_to_string(in_demo("Apps/Flu Watch/R/plot_weeks.R")).unwrap();
+        let task = app.agents.task(2).unwrap();
+        let what = What::File { name: "R/plot_weeks.R".into(), text: page.replace("geom_line()", "geom_line() + expand_limits(y = 0)") };
+        let letter = Letter { id: format!("0000000001-{}-plot", task.token), agent: task.who.name().into(), by: Some(task.token.clone()), root: task.root.clone(), why: String::new(), task: None, what, answer: Answer::Waiting, checks: None };
+        app.receive(ctx, vec![letter]);
+        app.hear(ctx, 2, Message::Done);
+        app.notice = None;
+    }, 1.2),
+    ("V3-projects-dark", |app, ctx| app.run(ctx, Command::DarkAppearance), 0.8),
+    ("V4-projects-waits", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        app.run(ctx, Command::ReviewChanges);
+    }, 1.2),
+    ("V5-projects-closing", |app, ctx| {
+        app.review = None;
+        if let Some(doc) = app.active_doc() {
+            doc.text.push_str("# Not saved yet\n");
+            doc.touch();
+        }
+        app.run(ctx, Command::CloseFolder);
+    }, 0.8),
+    ("V6-projects-narrow", |app, ctx| {
+        app.dialog = None;
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(560.0, 460.0)));
+    }, 1.2),
+    ("W0-split", |app, ctx| {
+        demo();
+        demo_board();
+        demo_scripts();
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1440.0, 900.0)));
+        app.run(ctx, Command::LightAppearance);
+        (app.settings.animations, app.settings.show_files, app.settings.show_agents) = (true, true, true);
+        (app.requests.shown, app.dialog, app.review) = (false, None, None);
+        app.docs.clear();
+        app.sessions.clear();
+        app.terminals.clear();
+        app.agents = Default::default();
+        app.agents.connected = Agent::ALL.to_vec();
+        app.run(ctx, Command::CloseFolder);
+        app.rooms.single = true;
+        app.enter(ctx, crate::machine::Machine::Local, in_demo("Apps/Flu Watch"));
+        app.open(ctx, in_demo("Apps/Flu Watch/R/plot_weeks.R"));
+        let mut shell = crate::terminal::Terminal::pretend(app.new_id(), "zsh");
+        shell.print("\x1b[32mFlu Watch\x1b[0m % Rscript tests/run.R\r\n\r\n\x1b[1mTesting the weeks\x1b[0m\r\n  weeks start on Monday   \x1b[32mok\x1b[0m\r\n  no week is counted twice   \x1b[32mok\x1b[0m\r\n\r\n42 tests passed\r\n\x1b[32mFlu Watch\x1b[0m % ");
+        shell.start.folder = Some(in_demo("Apps/Flu Watch"));
+        app.terminals.push(shell);
+        app.settings.split = false;
+        app.run(ctx, Command::SplitScreen);
+        app.agents.draft = "Which clinics had the most visits last winter?".into();
+        app.ask(ctx);
+        app.hear(ctx, 1, Message::Say("Harbour and Old Town, with 412 and 388 visits.".into()));
+        app.hear(ctx, 1, Message::Done);
+        app.agents.current = None;
+        app.agents.draft = "Why does the plot look like a collapse in week 9?".into();
+        app.ask(ctx);
+        app.hear(ctx, 2, Message::Step("Read R/plot_weeks.R".into()));
+        app.hear(ctx, 2, Message::Step("Read data/visits.csv".into()));
+        app.hear(ctx, 2, Message::Say("The axis starts at 180 visits and not at zero. So a week with 190 visits sits at the very bottom, although it is only a little below the week before.\n\nTwo lines would".into()));
+        app.notice = None;
+    }, 1.0),
+    ("W1-split-writes", |app, ctx| app.hear(ctx, 2, Message::Say(" put this right. I can start the axis at zero, and".into())), 0.3),
+    ("W2-split-dark", |app, ctx| {
+        app.run(ctx, Command::DarkAppearance);
+        app.hear(ctx, 2, Message::Say(" mark the weeks in which a clinic was closed, as these are the ones that people ask about".into()));
+    }, 0.35),
+    ("W3-split-done-dark", |app, ctx| {
+        app.hear(ctx, 2, Message::Say(".".into()));
+        app.hear(ctx, 2, Message::Done);
+    }, 5.0),
+    ("W4-split-waits", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        let page = std::fs::read_to_string(in_demo("Apps/Flu Watch/R/plot_weeks.R")).unwrap();
+        let task = app.agents.task(2).unwrap();
+        let what = What::File { name: "R/plot_weeks.R".into(), text: page.replace("geom_line()", "geom_line() + expand_limits(y = 0)") };
+        let letter = Letter { id: format!("0000000001-{}-axis", task.token), agent: task.who.name().into(), by: Some(task.token.clone()), root: task.root.clone(), why: String::new(), task: None, what, answer: Answer::Waiting, checks: None };
+        app.receive(ctx, vec![letter]);
+    }, 1.5),
+    ("W5-split-new-task", |app, _| app.agents.current = None, 0.8),
+    ("W6-split-board", |app, ctx| {
+        app.go_to_task(ctx, Some(2));
+        app.run(ctx, Command::ShowBoard);
+    }, 1.2),
+    ("W7-cloud-in-column", |app, ctx| {
+        app.run(ctx, Command::ShowBoard);
+        app.run(ctx, Command::SplitScreen);
+        app.results.shown = false;
+        app.agents.draft = "Yes, do both".into();
+        app.ask(ctx);
+        app.hear(ctx, 2, Message::Say("Both are ready. The closed weeks get a".into()));
+    }, 0.3),
+    ("W8-split-small", |app, ctx| {
+        app.run(ctx, Command::SplitScreen);
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1000.0, 560.0)));
+        app.hear(ctx, 2, Message::Say(" light band behind them".into()));
+    }, 0.5),
+    ("W9-split-narrow", |app, ctx| {
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(640.0, 520.0)));
+        app.hear(ctx, 2, Message::Say(", so".into()));
+    }, 0.6),
 ];
 
 const HANDOFF: &str = "{ \"format\": 1 }\n";
@@ -2157,7 +2302,10 @@ fn made_up_links() -> Vec<Link> {
 }
 
 fn made_up_letters() -> Vec<Letter> {
-    let letter = |id: &str, why: &str, what| Letter { id: id.into(), agent: "Claude Code".into(), by: None, root: in_demo("Apps/Flu Watch"), why: why.into(), task: None, what, answer: Answer::Waiting, checks: None };
+    // Several scenes ask for them, and a letter that has arrived once is not new again.
+    static SETS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let set = SETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let letter = |id: &str, why: &str, what| Letter { id: format!("{set}-{id}"), agent: "Claude Code".into(), by: None, root: in_demo("Apps/Flu Watch"), why: why.into(), task: None, what, answer: Answer::Waiting, checks: None };
     vec![
         letter("1", "Start the axis at zero, so that a quiet week does not look like a collapse.", What::Edit {
             name: "R/plot_weeks.R".into(),

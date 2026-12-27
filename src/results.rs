@@ -39,7 +39,8 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
     panel.frame(Frame::NONE).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         let edge = ui.max_rect();
-        ui.painter().hline(edge.x_range(), edge.top(), Stroke::new(1.0, look.line));
+        // Between two points the edge of the panel would cut the line off.
+        ui.painter().hline(edge.x_range(), edge.top().ceil(), Stroke::new(1.0, look.line));
         header(app, ui, look, &mut actions);
         if app.results.terminal.is_some() {
             return terminal_view::show(app, ui, look, &mut actions);

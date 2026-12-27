@@ -148,13 +148,25 @@ pub enum Standing {
     Broken(Language, String),
 }
 
+impl Help {
+    #[cfg(test)]
+    pub fn is_running(&self) -> bool {
+        !self.tools.is_empty()
+    }
+
+    /// End every server, and forget what they said.
+    pub fn rest(&mut self) {
+        if !self.tools.is_empty() {
+            *self = Self { home: self.home.take(), trail: std::mem::take(&mut self.trail), ..Default::default() };
+        }
+    }
+}
+
 impl App {
     /// Everything that needs a look in every frame.
     pub fn follow_help(&mut self, ctx: &Context) {
         if !self.settings.code_help {
-            if !self.help.tools.is_empty() {
-                self.help = Help { home: self.help.home.take(), trail: std::mem::take(&mut self.help.trail), ..Default::default() };
-            }
+            self.help.rest();
             return;
         }
         for language in [Language::Python, Language::R] {
@@ -553,7 +565,7 @@ impl App {
 
     /// The path under which Chevron knows a file.
     fn own_name(&self, path: &str) -> String {
-        let open = self.docs.iter().filter(|d| d.machine.is_local()).filter_map(|d| d.path.as_ref()).find(|p| same_path(p, path));
+        let open = self.all_docs().filter(|d| d.machine.is_local()).filter_map(|d| d.path.as_ref()).find(|p| same_path(p, path));
         open.cloned().unwrap_or_else(|| path.to_owned())
     }
 
@@ -565,18 +577,23 @@ impl App {
         let Some(place) = places.into_iter().next() else {
             return self.tell(ctx, if name.is_empty() { "There is no name at the cursor".into() } else { format!("It is not known where {name} comes from") });
         };
-        self.help.trail.push((path, here));
-        let extra = self.help.trail.len().saturating_sub(TRAIL);
-        self.help.trail.drain(..extra);
         let target = self.own_name(&place.path);
-        let open = self.docs.iter().find(|d| d.path.as_ref() == Some(&target));
+        // The way back starts in the project that the name leads to.
+        let room = self.room_for(&Machine::Local, &target).unwrap_or(self.rooms.here());
+        self.within(room, |app| {
+            app.help.trail.push((path, here));
+            let extra = app.help.trail.len().saturating_sub(TRAIL);
+            app.help.trail.drain(..extra);
+        });
+        let open = self.all_docs().find(|d| d.path.as_ref() == Some(&target));
         let col = open.and_then(|d| d.text.split('\n').nth(place.from.line)).map_or(place.from.col, |l| place.from.col_in(l));
-        self.open_to(ctx, target, place.from.line, col..col);
+        self.open_there(ctx, Machine::Local, target, place.from.line, col..col);
     }
 
     /// Back to where the last jump started.
     pub fn go_back(&mut self, ctx: &Context) {
         let Some((path, at)) = self.help.trail.pop() else { return self.tell(ctx, "There is no earlier place to go back to") };
+        self.go_where(ctx, &Machine::Local, &path);
         match self.showing(&Machine::Local, &path) {
             Some(id) => {
                 self.show(id);
