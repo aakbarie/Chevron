@@ -2,7 +2,7 @@
 
 use chrono::{DateTime, Datelike, Local};
 use eframe::egui::{
-    self, Align, Align2, Color32, Context, Event, EventFilter, Frame, Id, Key, Layout, Modal, Modifiers, Popup, Rect, RichText,
+    self, Align, Align2, Color32, Context, Event, EventFilter, Frame, Id, Key, Layout, Modal, Modifiers, Rect, RichText,
     ScrollArea, Sense, Stroke, TextEdit, Ui, UiBuilder, pos2, vec2,
 };
 
@@ -12,7 +12,7 @@ use crate::memory::same_path;
 use crate::memory_view::plural;
 use crate::places::{BIN, Place, has_bin};
 use crate::theme::{self, Icon, Kind, Look, button, describe, icon_button};
-use crate::view::{Action, folder_name, quiet, row};
+use crate::view::{Action, context_menu, folder_name, menu, quiet, row};
 
 const ROW: f32 = 30.0;
 const PLACES: f32 = 164.0;
@@ -37,12 +37,12 @@ pub fn page(app: &mut App, ui: &mut Ui) {
     let line = Rect::from_min_size(head.min + vec2(0.0, 24.0), vec2(head.width(), 44.0));
     let mut right = row(ui, line, Layout::right_to_left(Align::Center));
     let more = icon_button(&mut right, Icon::More, "More for This Folder");
-    Popup::menu(&more).show(|ui| {
+    menu(&more, |ui| {
         ui.set_min_width(200.0);
         folder_menu(app, ui, &mut actions);
     });
     let add = icon_button(&mut right, Icon::Add, "Add to This Folder");
-    Popup::menu(&add).show(|ui| new_menu(app, ui, &mut actions));
+    menu(&add, |ui| new_menu(app, ui, &mut actions));
     filter(app, &mut right, look, Which::Page, (area.width() * 0.3).clamp(90.0, 210.0));
     steps(app, &mut right, Which::Page, &mut actions);
     let width = right.min_rect().left() - line.left() - 16.0;
@@ -284,7 +284,7 @@ fn way(app: &mut App, ui: &mut Ui, look: &Look, which: Which, rect: Rect, action
         let hidden = parts[..first].to_vec();
         let mut left = row(ui, Rect::from_min_size(pos2(start, rect.top()), vec2(24.0, rect.height())), Layout::left_to_right(Align::Center));
         let dots = quiet(&mut left, look, "…");
-        Popup::menu(&dots).show(|ui| {
+        menu(&dots, |ui| {
             for place in hidden.into_iter().rev() {
                 if ui.button(&place.name).clicked() {
                     actions.push(Box::new(move |app, ctx| app.browse(ctx, which, place.path)));
@@ -445,7 +445,7 @@ fn browser(app: &mut App, ui: &mut Ui, look: &Look, which: Which, area: Rect, ac
             ui.memory_mut(|m| m.request_focus(id));
         }
         if which == Which::Page {
-            response.context_menu(|ui| {
+            context_menu(&response, |ui| {
                 new_menu(app, ui, actions);
                 ui.separator();
                 folder_menu(app, ui, actions);
@@ -560,7 +560,7 @@ fn line(app: &mut App, ui: &mut Ui, look: &Look, which: Which, at: usize, (chang
         e.follow = false;
     }
     if which == Which::Page {
-        response.context_menu(|ui| item_menu(app, ui, item.folder, &path, actions));
+        context_menu(&response, |ui| item_menu(app, ui, item.folder, &path, actions));
     }
     if response.dragged() && let Some(files) = egui::DragAndDrop::payload::<Dragged>(ui.ctx()) && let Some(at) = ui.ctx().pointer_latest_pos() {
         let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::unique("dragged files")));

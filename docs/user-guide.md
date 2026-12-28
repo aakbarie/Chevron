@@ -62,7 +62,7 @@ Use this when code runs but does something you don't expect.
 
 ## How to let an agent change your code
 
-1. In the agents' column on the right, select **Connect Agents…**. Switch on Claude Code or GitHub Copilot, and close the window.
+1. In the agents' column on the right, select **Ask an Agent…**. The first time, Chevron asks who should answer. Select Claude Code or GitHub Copilot.
 2. Write what you want into the field at the bottom of the column, and press Enter. The column shows what the agent reads and says.
 
    ![The agents' column, with a question and what the agent has done so far](images/agent-works.png)
@@ -230,6 +230,13 @@ Memory Alpha is best for a question, such as how you handled something before. F
 
 If you have a project in Rust already, open its folder. The page **App** is there as well.
 
+To see names while you type, and mistakes in the code:
+
+1. Open a file that ends in `.rs`, and select **Set Up Code Help…** below the page.
+2. Read what the window says. If you trust the project, select **Start**.
+3. Wait until **Reading the project…** below the page is gone. For a small project, that takes less than ten seconds.
+4. Save the file to have the compiler look at it. A wavy line shows each mistake. Point at it to read what is wrong.
+
 ## How to turn research into an app
 
 Use this when a calculation in R should become a page or a program for other people. One version of it stays right: the one in R.
@@ -268,6 +275,7 @@ If the numbers differ, the page shows what R has found and what the core has fou
 | Chevron or the computer stopped before you saved | Start Chevron again. It brings your text back. |
 | “The rules do not work” on the page with requests | Read the sentence below it. Often a package for R is missing, or the folder was moved. Then select **Try Again**. |
 | An agent in a terminal needs you, but the dot on its tab isn't amber | Chevron only notices if the agent rings the bell of the terminal. Look for “bell” or “notifications” in the agent's own settings. |
+| “Code Help Can't Read This Project” below a Rust page | Select **App** on the left, then **Check**. It shows the reason, often a mistake in `Cargo.toml`. Then select the words below the page to try again. |
 | “Something has changed since these tests ran” on the page **App** | The code or the numbers of R are newer than the tests. Select **Check** again. |
 | A table under **Shared Data** has a red sentence | The file is missing, or it has other columns than its description. Ask whoever keeps the file, or correct the description. |
 | The wrong version of R or Python runs your code | Press Ctrl+Shift+P and select **Choose R or Python Version…**. |

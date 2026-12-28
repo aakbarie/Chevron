@@ -2,7 +2,7 @@
 
 use dataflow::Answer;
 use eframe::egui::{
-    Align, CursorIcon, Frame, Id, Key, Label, Layout, Margin, OpenUrl, Popup, Rect, RichText, ScrollArea, Sense, TextEdit, Ui, UiBuilder, WidgetInfo, pos2, vec2,
+    Align, CursorIcon, Frame, Id, Key, Label, Layout, Margin, OpenUrl, Rect, RichText, ScrollArea, Sense, TextEdit, Ui, UiBuilder, WidgetInfo, pos2, vec2,
 };
 
 use crate::agent_view::lines;
@@ -16,7 +16,7 @@ use crate::memory_view::plural;
 use crate::repo::{Details, in_short};
 use crate::rooms_view;
 use crate::theme::{self, Kind, Look as Colours, button, describe};
-use crate::view::{Action, folder_name, quiet, row};
+use crate::view::{self, Action, folder_name, quiet, row};
 
 const ROW: f32 = 34.0;
 
@@ -87,7 +87,7 @@ fn heading(app: &App, ui: &mut Ui, look: &Colours, status: Option<&Status>, acti
         });
         right.add_space(2.0);
         let menu = quiet(&mut right, look, "Branch");
-        Popup::menu(&menu).show(|ui| {
+        view::menu(&menu, |ui| {
             ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                 for name in status.branches.iter().take(60) {
                     let current = status.branch.as_ref() == Some(name);

@@ -1,7 +1,10 @@
 //! What people see. The same page runs in a browser and in a window of its own, and the core computes for both.
 
 // On Windows, the finished program opens without a console behind it.
-#![cfg_attr(all(feature = "desktop", not(debug_assertions)), windows_subsystem = "windows")]
+#![cfg_attr(
+    all(feature = "desktop", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
 
 use dioxus::prelude::*;
 use project_core::{Means, Week, difference, means};
@@ -19,13 +22,18 @@ fn main() {
 fn window() -> dioxus::desktop::Config {
     use dioxus::desktop::{Config, WindowBuilder};
     let title = include_str!("../title.txt").trim();
-    Config::new().with_menu(None).with_window(WindowBuilder::new().with_title(title))
+    Config::new()
+        .with_menu(None)
+        .with_window(WindowBuilder::new().with_title(title))
 }
 
 /// A browser asks the server for the weeks.
 #[cfg(feature = "web")]
 async fn weeks() -> Result<Vec<Week>, String> {
-    let answer = gloo_net::http::Request::get("/api/weeks").send().await.map_err(|_| "The server does not answer.")?;
+    let answer = gloo_net::http::Request::get("/api/weeks")
+        .send()
+        .await
+        .map_err(|_| "The server does not answer.")?;
     if !answer.ok() {
         return Err(answer.text().await.unwrap_or_default());
     }
@@ -49,7 +57,11 @@ fn page() -> Element {
     let found = use_memo(move || {
         let weeks = weeks.read();
         let weeks = weeks.as_ref()?.as_ref();
-        Some(weeks.map_err(Clone::clone).and_then(|weeks| Ok((difference(weeks, level())?, means(weeks)?))))
+        Some(
+            weeks
+                .map_err(Clone::clone)
+                .and_then(|weeks| Ok((difference(weeks, level())?, means(weeks)?))),
+        )
     });
     rsx! {
         style { {include_str!("../style.css")} }
@@ -84,9 +96,14 @@ fn more(effect: f64) -> &'static str {
 /// Two lines: the groups that changed and the ones that did not.
 fn plot(means: Means) -> Element {
     let all = [means.changed, means.unchanged].concat();
-    let (low, high) = all.iter().fold((f64::MAX, f64::MIN), |(low, high), v| (low.min(*v), high.max(*v)));
+    let (low, high) = all.iter().fold((f64::MAX, f64::MIN), |(low, high), v| {
+        (low.min(*v), high.max(*v))
+    });
     let y = move |value: f64| 160.0 - (value - low) / (high - low).max(1e-9) * 130.0;
-    let groups = [("unchanged", "Unchanged", means.unchanged), ("changed", "Changed", means.changed)];
+    let groups = [
+        ("unchanged", "Unchanged", means.unchanged),
+        ("changed", "Changed", means.changed),
+    ];
     rsx! {
         svg { view_box: "0 0 560 200", role: "img", "aria-label": "Mean visits before and after, for both groups",
             for (class, group, [before, after]) in groups {

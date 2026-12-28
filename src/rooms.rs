@@ -349,6 +349,7 @@ impl App {
         let mut room = Room::new(id);
         // These are the same for every project.
         room.help.home.clone_from(&self.help.home);
+        room.help.cargo.clone_from(&self.help.cargo);
         room.repo.git.clone_from(&self.repo.git);
         room.planning.watched = self.planning.watched.clone();
         room.search.share_with(&self.search);

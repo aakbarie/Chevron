@@ -179,6 +179,11 @@ impl Document {
         self.dirty = self.text != self.saved || self.crlf != self.saved_crlf;
     }
 
+    /// The text of the file, as it was opened or saved the last time.
+    pub fn on_disk(&self) -> &str {
+        &self.saved
+    }
+
     pub fn title(&self) -> String {
         match &self.path {
             Some(p) => file_name(p).to_owned(),

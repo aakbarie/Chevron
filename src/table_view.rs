@@ -9,7 +9,7 @@ use crate::app::App;
 use crate::session::Language;
 use crate::table::{Head, Sort, Source, Viewer, many};
 use crate::theme::{self, Icon, Look, describe};
-use crate::view::{Action, quiet, row};
+use crate::view::{Action, context_menu, quiet, row};
 
 const TITLE: f32 = 74.0;
 const HEAD: f32 = 44.0;
@@ -256,7 +256,7 @@ fn pointer(viewer: &mut Viewer, ui: &mut Ui, head: &Head, inner: Rect, lefts: &[
         cells.clone().on_hover_text_at_pointer(RichText::new(text).font(theme::code(12.5)));
     }
     let Some((r, c)) = viewer.picked else { return };
-    cells.context_menu(|ui| {
+    context_menu(&cells, |ui| {
         let Some(cells) = viewer.row(r) else { return };
         let text = |cell: &Option<String>| cell.clone().unwrap_or_default();
         if ui.button("Copy").clicked() {

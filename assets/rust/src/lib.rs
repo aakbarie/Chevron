@@ -15,9 +15,17 @@ pub fn read(table: &str) -> Result<Vec<Visits>, String> {
     }
     let mut all = Vec::new();
     for (i, line) in lines.filter(|(_, line)| !line.trim().is_empty()) {
-        let (clinic, number) = line.split_once(',').ok_or(format!("Line {} has only one column.", i + 1))?;
-        let number = number.trim().parse().map_err(|_| format!("Line {} has no whole number after the comma.", i + 1))?;
-        all.push(Visits { clinic: clinic.trim().to_owned(), number });
+        let (clinic, number) = line
+            .split_once(',')
+            .ok_or(format!("Line {} has only one column.", i + 1))?;
+        let number = number
+            .trim()
+            .parse()
+            .map_err(|_| format!("Line {} has no whole number after the comma.", i + 1))?;
+        all.push(Visits {
+            clinic: clinic.trim().to_owned(),
+            number,
+        });
     }
     Ok(all)
 }
@@ -31,7 +39,11 @@ pub fn totals(all: &[Visits]) -> Vec<Visits> {
             None => sums.push(visits.clone()),
         }
     }
-    sums.sort_by(|a, b| b.number.cmp(&a.number).then_with(|| a.clinic.cmp(&b.clinic)));
+    sums.sort_by(|a, b| {
+        b.number
+            .cmp(&a.number)
+            .then_with(|| a.clinic.cmp(&b.clinic))
+    });
     sums
 }
 
@@ -41,8 +53,14 @@ mod tests {
 
     #[test]
     fn a_mistake_in_the_table_is_told_with_its_line() {
-        assert_eq!(read("clinic,visits\nHarbour,12\nHill,many\n"), Err("Line 3 has no whole number after the comma.".into()));
-        assert_eq!(read("clinic,visits\nHarbour\n"), Err("Line 2 has only one column.".into()));
+        assert_eq!(
+            read("clinic,visits\nHarbour,12\nHill,many\n"),
+            Err("Line 3 has no whole number after the comma.".into())
+        );
+        assert_eq!(
+            read("clinic,visits\nHarbour\n"),
+            Err("Line 2 has only one column.".into())
+        );
         assert!(read("").is_err());
     }
 }

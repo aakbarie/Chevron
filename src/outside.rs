@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use eframe::egui::{Context, UserAttentionType, ViewportCommand};
 
-use crate::agent::{Change, Entry, Task, Verdict, Who, inside, load};
+use crate::agent::{Agent, Change, Entry, Task, Verdict, Who, inside, load};
 use crate::app::{App, Dialog, Event};
 use crate::board;
 use crate::connect::{Client, Computer, Link};
@@ -248,6 +248,34 @@ impl App {
         if let Some(computer) = self.outside.computer.clone() {
             self.quietly(ctx, move || Event::Links(computer.links()));
         }
+    }
+
+    /// Go to the box for a question. As long as nobody may work here, there is no box, and the user says who should.
+    pub fn ask_an_agent(&mut self, ctx: &Context) {
+        if self.workspace.is_none() {
+            return self.tell(ctx, "Open a project first. Agents work in one.");
+        }
+        self.show_agents(ctx, true);
+        if !self.can_ask() {
+            if self.agents.connected.is_empty() {
+                self.look_for_agents(ctx);
+                return self.dialog = Some(Dialog::AskWho);
+            }
+            // Nobody answers in the conversation on show, so this starts another one.
+            self.agents.current = None;
+        }
+        self.agents.focus = true;
+    }
+
+    /// The user has chosen who works here, and can write to them right away.
+    pub fn work_with(&mut self, ctx: &Context, agent: Agent) {
+        self.dialog = None;
+        self.let_agent_in(ctx, agent, true);
+        self.agents.chosen = self.agents.connected.iter().position(|a| *a == agent).unwrap_or(0);
+        if !self.can_ask() {
+            self.agents.current = None;
+        }
+        self.agents.focus = true;
     }
 
     pub fn offer_agents(&mut self, ctx: &Context) {

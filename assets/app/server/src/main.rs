@@ -49,7 +49,9 @@ fn usual() -> f64 {
 
 async fn estimate(Query(asked): Query<Asked>) -> Result<Json<Estimate>, Trouble> {
     let found = difference(&weeks().await?, asked.level);
-    found.map(Json).map_err(|e| Trouble(StatusCode::UNPROCESSABLE_ENTITY, e))
+    found
+        .map(Json)
+        .map_err(|e| Trouble(StatusCode::UNPROCESSABLE_ENTITY, e))
 }
 
 #[derive(Serialize)]
@@ -65,16 +67,34 @@ async fn shared() -> Result<Json<Vec<Shared>>, Trouble> {
     let look = || {
         let root = project_shared::root();
         let all = project_shared::products(&root)?;
-        Ok(all.into_iter().map(|p| Shared { trouble: p.open(&root).err(), name: p.name, owner: p.owner, renewed: p.renewed }).collect())
+        Ok(all
+            .into_iter()
+            .map(|p| Shared {
+                trouble: p.open(&root).err(),
+                name: p.name,
+                owner: p.owner,
+                renewed: p.renewed,
+            })
+            .collect())
     };
     let problem = |e: String| Trouble(StatusCode::SERVICE_UNAVAILABLE, e);
-    tokio::task::spawn_blocking(look).await.map_err(|e| problem(e.to_string()))?.map(Json).map_err(problem)
+    tokio::task::spawn_blocking(look)
+        .await
+        .map_err(|e| problem(e.to_string()))?
+        .map(Json)
+        .map_err(problem)
 }
 
 fn routes() -> Router {
     let web = project_shared::root().join("web");
-    let page = if web.join("index.html").is_file() { Router::new().fallback_service(ServeDir::new(web)) } else { Router::new().route("/", get(nothing_yet)) };
-    page.route("/api/estimate", get(estimate)).route("/api/weeks", get(async || weeks().await.map(Json))).route("/api/shared", get(shared))
+    let page = if web.join("index.html").is_file() {
+        Router::new().fallback_service(ServeDir::new(web))
+    } else {
+        Router::new().route("/", get(nothing_yet))
+    };
+    page.route("/api/estimate", get(estimate))
+        .route("/api/weeks", get(async || weeks().await.map(Json)))
+        .route("/api/shared", get(shared))
 }
 
 async fn nothing_yet() -> Html<&'static str> {
@@ -84,11 +104,18 @@ async fn nothing_yet() -> Html<&'static str> {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let host = std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".into());
-    let port = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(3000);
-    let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await.map_err(|e| match e.kind() {
-        std::io::ErrorKind::AddrInUse => format!("Another program already uses port {port}. Choose a different one with PORT."),
-        _ => format!("{host}:{port} cannot be used: {e}"),
-    })?;
+    let port = std::env::var("PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(3000);
+    let listener = tokio::net::TcpListener::bind((host.as_str(), port))
+        .await
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::AddrInUse => format!(
+                "Another program already uses port {port}. Choose a different one with PORT."
+            ),
+            _ => format!("{host}:{port} cannot be used: {e}"),
+        })?;
     println!("Ready at http://{}", listener.local_addr()?);
     Ok(axum::serve(listener, routes()).await?)
 }

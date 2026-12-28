@@ -91,6 +91,8 @@ pub struct Settings {
     pub github: Option<String>,
     /// Projects that may make Git start programs of their own, each with what these were.
     pub trusted: Vec<String>,
+    /// Rust projects whose build scripts and macros may run, so that rust-analyzer gets to know the code.
+    pub analyzed: Vec<String>,
     /// The services with plans that the user has signed in to, no more than one of each. The keys are never in this file.
     pub accounts: Vec<Account>,
     /// What scripts find in their environment. The keys are never in this file.
@@ -141,6 +143,7 @@ impl Default for Settings {
             name: None,
             connect: None,
             automated: Vec::new(),
+            analyzed: Vec::new(),
             github: None,
             trusted: Vec::new(),
             accounts: Vec::new(),
@@ -198,7 +201,7 @@ impl Settings {
 
     /// Something was moved or renamed. Returns whether that changes anything here.
     pub fn follow_move(&mut self, from: &str, to: &str) -> bool {
-        let lists = [&mut self.recent, &mut self.projects, &mut self.closed, &mut self.automated, &mut self.tested, &mut self.copied].into_iter().flatten();
+        let lists = [&mut self.recent, &mut self.projects, &mut self.closed, &mut self.automated, &mut self.tested, &mut self.copied, &mut self.analyzed].into_iter().flatten();
         let single = [&mut self.home, &mut self.team, &mut self.notes, &mut self.requests].into_iter().flatten();
         let keys = self.integrations.iter_mut().flat_map(|i| &mut i.projects);
         let programs = self.programs.iter_mut().map(|p| &mut p.folder).chain(keys).chain(self.deployments.iter_mut().flat_map(|d| [&mut d.folder, &mut d.project]));

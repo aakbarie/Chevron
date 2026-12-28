@@ -18,7 +18,7 @@ use crate::services::count_waiting;
 use crate::source::{self, Service};
 use crate::spec;
 use crate::theme::{self, Kind as Style, Look, button, describe};
-use crate::view::{Action, folder_name, quiet, row};
+use crate::view::{self, Action, folder_name, quiet, row};
 
 const GAP: f32 = 12.0;
 /// Columns get no narrower than this. They scroll sideways instead.
@@ -132,7 +132,7 @@ fn plans(app: &mut App, ui: &mut Ui, look: &Look, board: &Board, actions: &mut V
     let ink = if menu.hovered() || menu.has_focus() { look.text } else { look.soft };
     ui.painter().galley_with_override_text_color(pos2(line.left(), line.center().y - text.size().y / 2.0), text.clone(), ink);
     theme::disclosure(ui.painter(), pos2(line.left() + text.size().x + 10.0, line.center().y + 1.0), 1.0, ink);
-    Popup::menu(&menu).show(|ui| {
+    view::menu(&menu, |ui| {
         for source in &board.sources {
             if ui.button(format!("Disconnect {}", source.name)).on_hover_text("Everything on the board stays, but it is not updated any more").clicked() {
                 let (root, source) = (app.planning.root.clone(), source.clone());
@@ -855,26 +855,24 @@ fn details(app: &App, ui: &mut Ui, look: &Look, board: &Board, card: &mut Card) 
         line(ui, "Part of", &mut |ui| {
             let shown = item.part_of.as_deref().map_or("Nothing".into(), |k| short(title(k)));
             let menu = quiet(ui, look, &shown);
-            Popup::menu(&menu).show(|ui| {
-                ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                    if ui.button("Nothing").clicked() {
-                        item.part_of = None;
-                    }
-                    for kind in [Kind::Epic, Kind::Milestone].into_iter().filter(|k| Board::fits(item.kind, *k)) {
-                        for parent in board.of(kind).filter(|p| p.key != item.key) {
-                            if ui.button(short(format!("{} {}", parent.key, parent.title))).clicked() {
-                                item.part_of = Some(parent.key.clone());
-                            }
+            view::list_menu(&menu, 260.0, |ui| {
+                if ui.button("Nothing").clicked() {
+                    item.part_of = None;
+                }
+                for kind in [Kind::Epic, Kind::Milestone].into_iter().filter(|k| Board::fits(item.kind, *k)) {
+                    for parent in board.of(kind).filter(|p| p.key != item.key) {
+                        if ui.button(short(format!("{} {}", parent.key, parent.title))).clicked() {
+                            item.part_of = Some(parent.key.clone());
                         }
                     }
-                });
+                }
             });
         });
     }
     if item.kind == Kind::Task {
         line(ui, "Who", &mut |ui| {
             let menu = quiet(ui, look, item.who.as_deref().unwrap_or("Anyone"));
-            Popup::menu(&menu).show(|ui| {
+            view::menu(&menu, |ui| {
                 if ui.button("Anyone").clicked() {
                     item.who = None;
                 }
@@ -890,22 +888,20 @@ fn details(app: &App, ui: &mut Ui, look: &Look, board: &Board, card: &mut Card) 
         line(ui, "Waits for", &mut |ui| {
             let shown = if item.after.is_empty() { "Nothing".into() } else { short(item.after.iter().map(|k| title(k)).collect::<Vec<_>>().join(", ")) };
             let menu = quiet(ui, look, &shown);
-            Popup::menu(&menu).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-                ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                    let others: Vec<&Item> = board.of(Kind::Task).filter(|o| o.key != item.key && (o.state != State::Done || item.after.contains(&o.key))).collect();
-                    if others.is_empty() {
-                        ui.label("There are no other tasks");
-                    }
-                    for other in others {
-                        let mut on = item.after.contains(&other.key);
-                        if ui.checkbox(&mut on, short(format!("{} {}", other.key, other.title))).changed() {
-                            item.after.retain(|k| *k != other.key);
-                            if on {
-                                item.after.push(other.key.clone());
-                            }
+            view::low_menu(Popup::menu(&menu).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), 260.0, |ui| {
+                let others: Vec<&Item> = board.of(Kind::Task).filter(|o| o.key != item.key && (o.state != State::Done || item.after.contains(&o.key))).collect();
+                if others.is_empty() {
+                    ui.label("There are no other tasks");
+                }
+                for other in others {
+                    let mut on = item.after.contains(&other.key);
+                    if ui.checkbox(&mut on, short(format!("{} {}", other.key, other.title))).changed() {
+                        item.after.retain(|k| *k != other.key);
+                        if on {
+                            item.after.push(other.key.clone());
                         }
                     }
-                });
+                }
             });
         });
     }

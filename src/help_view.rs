@@ -6,10 +6,9 @@ use eframe::egui::{self, Align2, Area, Color32, Context, Frame, Id, Key, Modifie
 
 use crate::app::App;
 use crate::editor::{self, Seen, shade};
-use crate::help::{self, Piece, Renaming, Standing};
+use crate::help::{self, Piece, Renaming, Standing, Tongue};
 use crate::lsp::Weight;
 use crate::memory_view::plural;
-use crate::session::Language;
 use crate::theme::{self, Look, describe};
 use crate::view::quiet;
 
@@ -214,7 +213,14 @@ pub fn status(app: &mut App, ui: &mut Ui, look: &Look) {
                 app.offer_help(&ctx);
             }
         }
-        _ => {}
+        Standing::Lost(why) => {
+            let hint = format!("The helper says: {why}\nThe page App shows what is wrong with the project. Click to try again.");
+            if quiet(ui, look, "Code Help Can't Read This Project").on_hover_text(hint).clicked() {
+                app.offer_help(&ctx);
+            }
+        }
+        Standing::Reading => _ = ui.label(RichText::new("Reading the project…").font(theme::body(12.0)).color(look.soft)),
+        Standing::Quiet | Standing::Ready => {}
     }
     if count == 0 && !app.help.listing {
         return;
@@ -306,7 +312,19 @@ pub fn rename_fields(ui: &mut Ui, look: &Look, renaming: &mut Renaming) -> bool 
     field.inner.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
 }
 
-pub fn install_fields(app: &App, ui: &mut Ui, look: &Look, language: Language, trouble: Option<&str>) {
+/// What the user should know before code of the project runs.
+pub fn agree_fields(ui: &mut Ui, look: &Look) {
+    ui.add_space(12.0);
+    for (text, colour) in [
+        ("It comes from rust-analyzer. To get to know your code, it builds the project in the background, and that runs the build scripts and macros of the project and its libraries. Start it only for a project that you trust.", look.text),
+        ("What it builds goes to target/rust-analyzer, which can take several hundred megabytes. Libraries that are missing come from crates.io. Your code is only looked at on this computer.", look.soft),
+    ] {
+        ui.label(RichText::new(text).color(colour).font(theme::body(13.0)));
+        ui.add_space(6.0);
+    }
+}
+
+pub fn install_fields(app: &App, ui: &mut Ui, look: &Look, language: Tongue, trouble: Option<&str>) {
     let soft = |ui: &mut Ui, text: String, colour: Color32| _ = ui.label(RichText::new(text).color(colour).font(theme::body(13.0)));
     ui.add_space(12.0);
     if let Some((program, place, arguments)) = app.installation(language) {
@@ -317,8 +335,13 @@ pub fn install_fields(app: &App, ui: &mut Ui, look: &Look, language: Language, t
             ui.label(RichText::new(command).font(theme::code(11.5)).color(look.text));
         });
         ui.add_space(10.0);
-        let from = if language == Language::R { "your usual CRAN mirror" } else { "the Python Package Index, or the one that pip is set up for" };
-        soft(ui, format!("The packages come from {from}. They go to {}, so your own packages stay as they are.", place.display()), look.soft);
+        let packages = |from: &str| format!("The packages come from {from}. They go to {}, so your own packages stay as they are.", place.display());
+        let text = match language {
+            Tongue::R => packages("your usual CRAN mirror"),
+            Tongue::Python => packages("the Python Package Index, or the one that pip is set up for"),
+            Tongue::Rust => "Both come from the makers of Rust and become a part of your Rust, so other editors can use them too.".into(),
+        };
+        soft(ui, text, look.soft);
         ui.add_space(4.0);
         soft(ui, "Your code is only looked at on this computer.".into(), look.soft);
     }

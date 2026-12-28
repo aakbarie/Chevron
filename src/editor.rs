@@ -14,13 +14,14 @@ use crate::memory;
 use crate::chunks::is_report;
 use crate::document::Document;
 use crate::editing::{self, Hit};
-use crate::help::{Mark, word_around};
+use crate::help::{Mark, Tongue, word_around};
 use crate::highlight::{self, Cache, MAX_BYTES, Syntaxes};
 use crate::lsp::Weight;
 use crate::prose::Part;
 use crate::debug::Breakpoint;
 use crate::session::Language;
 use crate::theme::{self, Look};
+use crate::view::context_menu;
 
 pub struct Marks<'a> {
     pub hits: &'a [Hit],
@@ -296,7 +297,7 @@ pub fn show(ui: &mut Ui, doc: &mut Document, detail: &str, cache: &mut Cache, sy
         seen.over = under;
         if let Some(at) = under {
             let (still, held, ctrl) = ui.input(|i| (i.pointer.time_since_last_movement(), i.pointer.any_down(), i.modifiers.command));
-            if ctrl && let Some(language) = Language::of(&ext) {
+            if ctrl && let Some(language) = Tongue::of(&ext) {
                 // The name is a link as long as the key is down.
                 let word = word_around(&doc.text, at, language);
                 if !word.is_empty() {
@@ -413,7 +414,7 @@ pub fn show(ui: &mut Ui, doc: &mut Document, detail: &str, cache: &mut Cache, sy
                     if response.clicked() {
                         go = Some(Go::Breakpoint(i));
                     }
-                    response.context_menu(|ui| {
+                    context_menu(&response, |ui| {
                         if ui.button("When to Pause…").clicked() {
                             go = Some(Go::PauseWhen(i));
                         }

@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use crate::app::{App, Dialog, Event};
 use crate::bundle::{python_home, r_home, r_libraries, r_version};
+use crate::cargo;
 use crate::document::{Document, file_name};
 use crate::editing::{self, byte_of};
 use crate::editor::{self, Seen};
@@ -28,10 +29,70 @@ const TRIES: u8 = 3;
 /// How many places to go back to.
 const TRAIL: usize = 50;
 
+/// A language that there is help for. Rust has no sessions, so it is not a `session::Language`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Tongue {
+    Python,
+    R,
+    Rust,
+}
+
+impl From<Language> for Tongue {
+    fn from(language: Language) -> Self {
+        match language {
+            Language::Python => Self::Python,
+            Language::R => Self::R,
+        }
+    }
+}
+
+impl Tongue {
+    pub fn of(extension: &str) -> Option<Self> {
+        if extension == "rs" { Some(Self::Rust) } else { Language::of(extension).map(Self::from) }
+    }
+
+    pub fn name(self) -> &'static str {
+        self.session().map_or("Rust", Language::name)
+    }
+
+    /// The same language, if it is one that runs line by line.
+    fn session(self) -> Option<Language> {
+        match self {
+            Self::Python => Some(Language::Python),
+            Self::R => Some(Language::R),
+            Self::Rust => None,
+        }
+    }
+
+    /// What servers call it.
+    fn id(self) -> &'static str {
+        match self {
+            Self::Python => "python",
+            Self::R => "r",
+            Self::Rust => "rust",
+        }
+    }
+}
+
+/// What the sheet for Rust is about. R and Python only have the one that installs something.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub enum Step {
+    /// There is no Rust here.
+    GetRust,
+    /// The user has not agreed yet, because the project's own code runs.
+    #[default]
+    Agree,
+    /// With this rustup. Without one, Rust came from somewhere else.
+    Add(Option<PathBuf>),
+}
+
 #[derive(Default)]
 pub struct Help {
     /// Where to put servers that the user installs from here.
     pub home: Option<PathBuf>,
+    /// Another Cargo than the one of this computer, which tests rely on.
+    pub cargo: Option<PathBuf>,
+    pub step: Step,
     tools: Vec<Tool>,
     pages: Vec<Page>,
     /// What to ask as soon as the server knows the latest text.
@@ -42,17 +103,17 @@ pub struct Help {
     /// The list of problems is open.
     pub listing: bool,
     /// Which language is being installed right now.
-    pub installing: Option<Language>,
+    pub installing: Option<Tongue>,
     /// Go on with the installation once a program was chosen.
     pub setting_up: bool,
     trail: Vec<(String, usize)>,
     /// How often each server has ended by itself.
-    ended: HashMap<Language, u8>,
+    ended: HashMap<Tongue, u8>,
 }
 
 /// The server for a program in a folder.
 struct Tool {
-    language: Language,
+    language: Tongue,
     program: String,
     folder: String,
     state: State,
@@ -131,8 +192,8 @@ pub struct Renaming {
 
 pub enum Happened {
     /// A server has started, or there is none, or it did not work.
-    Looked { language: Language, program: String, folder: String, result: Result<Option<Server>, String> },
-    Installed { language: Language, result: Result<(), String> },
+    Looked { language: Tongue, program: String, folder: String, result: Result<Option<Server>, String> },
+    Installed { language: Tongue, result: Result<(), String> },
     Uses { name: String, found: Vec<InFile>, outside: usize },
     Changed { new: String, open: usize, before: Vec<Before>, trouble: Vec<String> },
 }
@@ -143,9 +204,13 @@ pub enum Standing {
     /// Nothing to say, for example because it is on its way.
     Quiet,
     Ready,
+    /// It still gets to know the project.
+    Reading,
+    /// It runs, but can't read the project, for this reason.
+    Lost(String),
     /// It could be there after a click.
-    Offer(Language),
-    Broken(Language, String),
+    Offer(Tongue),
+    Broken(Tongue, String),
 }
 
 impl Help {
@@ -157,7 +222,7 @@ impl Help {
     /// End every server, and forget what they said.
     pub fn rest(&mut self) {
         if !self.tools.is_empty() {
-            *self = Self { home: self.home.take(), trail: std::mem::take(&mut self.trail), ..Default::default() };
+            *self = Self { home: self.home.take(), cargo: self.cargo.take(), trail: std::mem::take(&mut self.trail), ..Default::default() };
         }
     }
 }
@@ -169,7 +234,7 @@ impl App {
             self.help.rest();
             return;
         }
-        for language in [Language::Python, Language::R] {
+        for language in [Tongue::Python, Tongue::R, Tongue::Rust] {
             if self.docs.iter().any(|d| helped(d) == Some(language)) {
                 self.provide(ctx, language);
             }
@@ -198,7 +263,7 @@ impl App {
     }
 
     /// The folder that help for a language is about.
-    fn help_folder(&self, language: Language) -> Option<String> {
+    fn help_folder(&self, language: Tongue) -> Option<String> {
         match &self.workspace {
             Some(w) => w.machine.is_local().then(|| w.root.clone()),
             None => {
@@ -212,10 +277,18 @@ impl App {
         }
     }
 
+    /// The program that the user has agreed to for this folder.
+    fn agreed(&self, language: Tongue, folder: &str) -> Option<String> {
+        match language.session() {
+            Some(session) => self.settings.program(session, folder),
+            None => self.settings.analyzed.iter().any(|f| same_path(f, folder)).then(|| "rust-analyzer".to_owned()),
+        }
+    }
+
     /// Make sure that there is a server, if the user has agreed to the program that it runs in.
-    fn provide(&mut self, ctx: &Context, language: Language) {
+    fn provide(&mut self, ctx: &Context, language: Tongue) {
         let Some(folder) = self.help_folder(language) else { return };
-        let program = self.settings.program(language, &folder);
+        let program = self.agreed(language, &folder);
         self.help.tools.retain(|t| t.language != language || t.folder == folder && Some(&t.program) == program.as_ref());
         let Some(program) = program else { return };
         if self.help.tools.iter().any(|t| t.language == language) || self.help.installing == Some(language) {
@@ -223,10 +296,15 @@ impl App {
         }
         self.help.tools.push(Tool { language, program: program.clone(), folder: folder.clone(), state: State::Looking, round: 0 });
         let (home, scripts, wake) = (self.help.home.clone(), self.settings.scripts(), ctx.clone());
+        let cargo = self.help.cargo.clone();
         self.quietly(ctx, move || {
-            let result = match find(language, &program, &folder, home.as_deref()) {
-                Some(own) => start(language, &program, &folder, own.as_deref(), &scripts, move || wake.request_repaint()).map(Some),
-                None => Ok(None),
+            let wake = move || wake.request_repaint();
+            let result = match language.session() {
+                None => start_rust(cargo, &folder, wake),
+                Some(session) => match find(session, &program, &folder, home.as_deref()) {
+                    Some(own) => start(session, &program, &folder, own.as_deref(), &scripts, wake).map(Some),
+                    None => Ok(None),
+                },
             };
             Event::Help(Happened::Looked { language, program, folder, result })
         });
@@ -250,8 +328,9 @@ impl App {
             let State::Running(server) = &mut tool.state else { continue };
             let mine: Vec<&Document> = docs.iter().filter(|d| helped(d) == Some(tool.language)).collect();
             for doc in &mine {
-                let language = if tool.language == Language::Python { "python" } else { "r" };
-                server.follow(doc.path.as_deref().unwrap_or_default(), language, doc.version, &doc.text);
+                // Rust looks for most mistakes when a file is saved. The others look at what is typed.
+                let clean = tool.language == Tongue::Rust && !doc.dirty;
+                server.follow(doc.path.as_deref().unwrap_or_default(), tool.language.id(), doc.version, &doc.text, clean);
             }
             server.keep_only(&mine.iter().filter_map(|d| d.path.as_deref()).collect::<Vec<_>>());
         }
@@ -268,7 +347,12 @@ impl App {
             for page in &mut help.pages {
                 let Some(doc) = docs.iter().find(|d| d.id == page.doc && helped(d) == Some(tool.language)) else { continue };
                 let problems = server.problems.iter().find(|p| Some(&p.0) == doc.path.as_ref()).map_or(&[][..], |p| &p.1);
-                page.marks = marks(&page.text, problems);
+                // The compiler speaks of the file on disk, and what was typed since then may have moved the lines.
+                let (checked, seen): (Vec<_>, Vec<_>) = problems.iter().cloned().partition(|p| tool.language == Tongue::Rust && p.source != ANALYZER);
+                let mut all = marks(&page.text, &seen);
+                all.extend(shifted(doc.on_disk(), &page.text, marks(doc.on_disk(), &checked)));
+                all.sort_by_key(|m| (m.chars.start, m.weight));
+                page.marks = all;
             }
         }
     }
@@ -285,7 +369,11 @@ impl App {
             // Without a program for this folder, there is nothing to look with yet.
             None => if self.help_folder(language).is_some() { Standing::Offer(language) } else { Standing::Quiet },
             Some(State::Missing) => Standing::Offer(language),
-            Some(State::Running(_)) => Standing::Ready,
+            Some(State::Running(server)) => match &server.trouble {
+                Some(why) => Standing::Lost(why.clone()),
+                None if server.reading => Standing::Reading,
+                None => Standing::Ready,
+            },
             Some(State::Looking) => Standing::Quiet,
             Some(State::Broken(why)) => Standing::Broken(language, why.clone()),
         }
@@ -325,14 +413,14 @@ impl App {
     #[cfg(any(test, feature = "shot"))]
     pub fn help_is_busy(&self) -> bool {
         const ALL: [Question; 6] = [Question::Names, Question::Explain, Question::Signature, Question::Definition, Question::Uses, Question::Tidy];
-        let waits = |s: &Server| !s.ready || ALL.iter().any(|q| s.is_asked(q)) || s.is_asked(&Question::Rename(String::new()));
+        let waits = |s: &Server| !s.ready || s.reading && s.trouble.is_none() || ALL.iter().any(|q| s.is_asked(q)) || s.is_asked(&Question::Rename(String::new()));
         !self.help.wants.is_empty() || self.help.tools.iter().any(|t| matches!(&t.state, State::Running(s) if waits(s)) || matches!(t.state, State::Looking))
     }
 
     /// Somebody pressed a key for something at the cursor.
     pub fn ask_at_cursor(&mut self, ctx: &Context, question: Question) {
         let Some((id, at, language)) = self.active_doc().map(|d| (d.id, d.cursor.end, helped(d))) else {
-            return self.tell(ctx, "Open an R or Python file first");
+            return self.tell(ctx, "Open an R, Python or Rust file first");
         };
         if question == Question::Names && language.is_some_and(|l| self.offer_columns(id, at, l)) {
             return;
@@ -341,11 +429,15 @@ impl App {
             return match (question, language, self.standing()) {
                 // Words that are in the file already are better than nothing.
                 (Question::Names, _, _) => self.offer_words(id, at),
-                (_, None, _) => self.tell(ctx, "This works in saved R and Python files"),
+                (_, None, _) => self.tell(ctx, "This works in saved R, Python and Rust files"),
                 (_, _, Standing::Offer(language)) => self.tell(ctx, format!("Set up code help for {} first. The link is below the page.", language.name())),
                 (_, _, Standing::Broken(_, why)) => self.fail(ctx, format!("Code help has stopped: {why}")),
                 _ => self.tell(ctx, "Code help is still starting"),
             };
+        }
+        if question != Question::Names && self.standing() == Standing::Reading {
+            // It would answer that there is nothing, although it only has not got there yet.
+            return self.tell(ctx, "Code help is still reading the project");
         }
         if question == Question::Explain {
             self.show_card(ctx, id, at, true);
@@ -387,7 +479,7 @@ impl App {
         }
     }
 
-    fn typed(&mut self, ctx: &Context, id: u64, at: usize, letter: Option<char>, language: Language) {
+    fn typed(&mut self, ctx: &Context, id: u64, at: usize, letter: Option<char>, language: Tongue) {
         let Some(text) = self.doc(id).map(|d| d.text.clone()) else { return };
         if let Some(names) = &mut self.help.names {
             if !names.narrow(&text, at, language) {
@@ -404,8 +496,10 @@ impl App {
         };
         let line = &text[..byte_of(&text, at)];
         let line = &line[line.rfind('\n').map_or(0, |i| i + 1)..];
-        let quiet = in_words(line);
+        let quiet = in_words(line, language);
         let (names, signature) = self.server(id).map_or((false, false), |s| (s.starts(&Question::Names, letter), s.starts(&Question::Signature, letter)));
+        // Rust also names letters that only sometimes begin a name, such as the first of two colons.
+        let names = names && (language != Tongue::Rust || letter == '.' || line.ends_with("::"));
         // A word begins with a letter, so numbers are left alone.
         let word = word_before(&text, at, language);
         let starts = is_part(letter, language) && text[byte_of(&text, word)..].starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '.');
@@ -421,9 +515,10 @@ impl App {
     }
 
     /// The columns of a table that is there already, after `visits$` or `visits["`. Returns whether there are any to offer.
-    fn offer_columns(&mut self, id: u64, at: usize, language: Language) -> bool {
+    fn offer_columns(&mut self, id: u64, at: usize, language: Tongue) -> bool {
+        let Some(session) = language.session() else { return false };
         let Some((table, start, quoted)) = self.doc(id).and_then(|d| column_after(&d.text, at, language)) else { return false };
-        let known = self.columns_of(language, &table);
+        let known = self.columns_of(session, &table);
         let all: Vec<Name> = known.iter().map(|c| Name { label: c.clone(), kind: "column", insert: if quoted { c.clone() } else { by_name(c) }, ..Default::default() }).collect();
         if all.is_empty() {
             return false;
@@ -435,7 +530,7 @@ impl App {
     /// Words of this file, for languages without a server.
     fn offer_words(&mut self, id: u64, at: usize) {
         let Some(doc) = self.doc(id) else { return };
-        let language = helped(doc).unwrap_or(Language::Python);
+        let language = helped(doc).unwrap_or(Tongue::Python);
         let start = word_before(&doc.text, at, language);
         let typed: String = doc.text.chars().skip(start).take(at - start).collect();
         let mut known = HashSet::new();
@@ -445,7 +540,7 @@ impl App {
     }
 
     fn offer_from(&mut self, id: u64, start: usize, all: Vec<Name>, complete: bool, at: usize) {
-        let Some((text, language)) = self.doc(id).map(|d| (d.text.clone(), helped(d).unwrap_or(Language::Python))) else { return };
+        let Some((text, language)) = self.doc(id).map(|d| (d.text.clone(), helped(d).unwrap_or(Tongue::Python))) else { return };
         let mut names = Names { doc: id, start, all, complete, fits: Vec::new(), selected: 0 };
         self.help.names = names.narrow(&text, at, language).then_some(names);
     }
@@ -526,8 +621,17 @@ impl App {
         let Some((id, version, cursor)) = self.docs.iter().find(|d| d.path.as_ref() == Some(&reply.path)).map(|d| (d.id, d.version, d.cursor.end)) else { return };
         let active = self.active == Some(id) && self.page_shown();
         match (reply.question, reply.answer) {
-            (Question::Names, Answer::Names { names, complete }) if active => {
+            (Question::Names, Answer::Names { mut names, complete }) if active => {
                 let Some((start, now)) = self.doc(id).and_then(|d| Some((helped(d)?, &d.text))).map(|(l, t)| (word_before(t, reply.at, l), word_before(t, cursor, l))) else { return };
+                if self.doc(id).and_then(|d| helped(d)) == Some(Tongue::Rust) {
+                    for name in &mut names {
+                        name.kind = match name.kind {
+                            "interface" => "trait",
+                            "member" => "variant",
+                            kind => kind,
+                        };
+                    }
+                }
                 // The cursor may be in another word by now.
                 if start == now && cursor >= reply.at {
                     let selected = self.help.names.as_ref().filter(|n| n.start == start && n.selected > 0).and_then(|n| n.all.get(*n.fits.get(n.selected)?)).map(|n| n.label.clone());
@@ -541,6 +645,7 @@ impl App {
             (Question::Explain, Answer::Explanation(text)) if version == reply.version => {
                 if let Some(card) = self.help.card.as_mut().filter(|c| c.doc == id && c.chars.contains(&reply.at)) {
                     card.about = text.map_or(Vec::new(), |t| pieces(&t));
+                    name_first(&mut card.about);
                     if card.about.is_empty() && card.problems.is_empty() {
                         let held = card.held;
                         self.leave_card();
@@ -741,38 +846,74 @@ impl App {
 
     /// Show the sheet that installs what is missing.
     pub fn offer_help(&mut self, ctx: &Context) {
-        let Some(language) = self.active_doc().and_then(|d| Language::of(&d.extension())) else {
-            return self.tell(ctx, "Open an R or Python file first");
+        let Some(language) = self.active_doc().and_then(|d| Tongue::of(&d.extension())) else {
+            return self.tell(ctx, "Open an R, Python or Rust file first");
         };
         if !self.settings.code_help {
             self.settings.code_help = true;
             self.save_settings(ctx);
         }
         let Some(folder) = self.help_folder(language) else { return self.tell(ctx, "Save the file in a folder on this computer first") };
-        if self.settings.program(language, &folder).is_none_or(|p| !session::usable(Path::new(&p))) {
-            // The server runs in the user's own program, and nobody has said which one that is.
-            self.help.setting_up = true;
-            return self.find_programs(ctx, language, Vec::new());
+        match language.session() {
+            Some(session) if self.settings.program(session, &folder).is_none_or(|p| !session::usable(Path::new(&p))) => {
+                // The server runs in the user's own program, and nobody has said which one that is.
+                self.help.setting_up = true;
+                return self.find_programs(ctx, session, Vec::new());
+            }
+            None => {
+                let cargo = self.help.cargo.clone().or_else(cargo::find);
+                self.help.step = match &cargo {
+                    None => Step::GetRust,
+                    Some(_) if self.agreed(language, &folder).is_none() => Step::Agree,
+                    Some(cargo) => Step::Add(cargo::rustup(cargo)),
+                };
+                if !matches!(self.help.step, Step::Add(_)) {
+                    return self.dialog = Some(Dialog::CodeHelp { language, trouble: None });
+                }
+            }
+            _ => {}
         }
         match self.help.tools.iter().find(|t| t.language == language).map(|t| &t.state) {
-            Some(State::Running(_)) => self.tell(ctx, format!("Code help for {} is on", language.name())),
-            Some(State::Broken(_)) => {
+            Some(State::Running(server)) if server.trouble.is_none() => self.tell(ctx, format!("Code help for {} is on", language.name())),
+            Some(State::Running(_) | State::Broken(_)) => {
                 self.help.tools.retain(|t| t.language != language);
                 self.help.ended.remove(&language);
             }
-            Some(State::Missing) => self.dialog = Some(Dialog::CodeHelp { language, trouble: None }),
+            Some(State::Missing) => {
+                let trouble = (self.help.step == Step::Add(None) && language == Tongue::Rust).then(|| "This Rust did not come from rustup. Add rust-analyzer in the way that you installed Rust, and try again.".to_owned());
+                self.dialog = Some(Dialog::CodeHelp { language, trouble });
+            }
             // The answer is on its way.
             Some(State::Looking) | None => self.help.setting_up = true,
         }
     }
 
+    /// The user agrees that the code of this project runs, so that rust-analyzer gets to know it.
+    pub fn agree_to_analyzer(&mut self, ctx: &Context) {
+        let Some(folder) = self.help_folder(Tongue::Rust) else { return };
+        if self.agreed(Tongue::Rust, &folder).is_none() {
+            self.settings.analyzed.insert(0, folder);
+            self.save_settings(ctx);
+        }
+        self.help.setting_up = true;
+        self.dialog = None;
+        if let Some(id) = self.active {
+            self.activate(id);
+        }
+    }
+
     /// What Install would run, for the user to read.
-    pub fn installation(&self, language: Language) -> Option<(String, PathBuf, Vec<String>)> {
+    pub fn installation(&self, language: Tongue) -> Option<(String, PathBuf, Vec<String>)> {
         let folder = self.help_folder(language)?;
-        let program = self.settings.program(language, &folder)?;
-        let place = helper(language, &program, self.help.home.as_deref()?)?;
         let words = |all: &[&str]| all.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
-        let arguments = match language {
+        let Some(session) = language.session() else {
+            // rustup adds it to the Rust that this project uses.
+            let Step::Add(Some(rustup)) = &self.help.step else { return None };
+            return Some((rustup.to_string_lossy().into_owned(), PathBuf::from(folder), words(&["component", "add", "rust-analyzer", "rust-src"])));
+        };
+        let program = self.settings.program(session, &folder)?;
+        let place = helper(session, &program, self.help.home.as_deref()?)?;
+        let arguments = match session {
             Language::Python => {
                 let mut all = words(&["-m", "pip", "install", "--disable-pip-version-check", "--no-input", "--target"]);
                 all.push(place.to_string_lossy().into_owned());
@@ -789,7 +930,7 @@ impl App {
         Some((program, place, arguments))
     }
 
-    pub fn install_help(&mut self, ctx: &Context, language: Language) {
+    pub fn install_help(&mut self, ctx: &Context, language: Tongue) {
         let Some((program, place, arguments)) = self.installation(language) else {
             return self.dialog = Some(Dialog::CodeHelp { language, trouble: Some(format!("It is not clear which version of {} this is.", language.name())) });
         };
@@ -798,14 +939,19 @@ impl App {
         let scripts = self.settings.scripts();
         self.job(ctx, move || {
             let install = || {
+                let Some(session) = language.session() else {
+                    let mut command = Program::new(&program);
+                    command.args(&arguments).current_dir(&place);
+                    return run_local(&mut command, b"").map(drop).map_err(|e| reason(&e));
+                };
                 std::fs::create_dir_all(place.parent().unwrap_or(&place)).map_err(|e| e.to_string())?;
-                if language == Language::R {
+                if session == Language::R {
                     keep_script(&scripts, "chevron_add_code_help.R", include_str!("../assets/run/chevron_add_code_help.R"))?;
                 }
                 let mut command = Program::new(&program);
                 command.args(&arguments).current_dir(place.parent().unwrap_or(&place));
                 run_local(&mut command, b"").map_err(|e| reason(&e))?;
-                if has_server(language, &place) { Ok(()) } else { Err("it ended without a message, but the helper is not there".into()) }
+                if has_server(session, &place) { Ok(()) } else { Err("it ended without a message, but the helper is not there".into()) }
             };
             Event::Help(Happened::Installed { language, result: install() })
         });
@@ -869,14 +1015,29 @@ impl App {
         }
     }
 
+    /// Let the server for Rust say how far it is.
+    #[cfg(any(test, feature = "shot"))]
+    pub fn pretend_state(&mut self, reading: bool, trouble: Option<&str>) {
+        for tool in &mut self.help.tools {
+            if let State::Running(server) = &mut tool.state {
+                (server.reading, server.trouble) = (reading, trouble.map(str::to_owned));
+            }
+        }
+    }
+
     /// A small server that knows a few things, for tests and pictures.
     #[cfg(any(test, feature = "shot"))]
-    pub fn pretend_help(&mut self, ctx: &Context, language: Language, folder: &str) {
-        self.settings.use_program(language, folder, "pretend");
+    pub fn pretend_help(&mut self, ctx: &Context, language: impl Into<Tongue>, folder: &str) {
+        let language = language.into();
+        match language.session() {
+            Some(session) => self.settings.use_program(session, folder, "pretend"),
+            None => self.settings.analyzed.push(folder.into()),
+        }
+        let program = self.agreed(language, folder).unwrap_or_default();
         let wake = ctx.clone();
         let server = lsp::pretend::server(folder, move || wake.request_repaint());
         self.help.tools.retain(|t| t.language != language);
-        self.help.tools.push(Tool { language, program: "pretend".into(), folder: folder.into(), state: State::Running(server), round: 0 });
+        self.help.tools.push(Tool { language, program, folder: folder.into(), state: State::Running(server), round: 0 });
     }
 }
 
@@ -888,7 +1049,7 @@ impl Help {
 
 impl Names {
     /// Keep what fits the word at the cursor. Returns whether there is anything left to offer.
-    fn narrow(&mut self, text: &str, at: usize, language: Language) -> bool {
+    fn narrow(&mut self, text: &str, at: usize, language: Tongue) -> bool {
         if at < self.start || word_before(text, at, language) > self.start {
             return false;
         }
@@ -930,28 +1091,28 @@ impl Names {
 // ---- Words
 
 /// The language of a document that can have help.
-fn helped(doc: &Document) -> Option<Language> {
+fn helped(doc: &Document) -> Option<Tongue> {
     let fits = doc.machine.is_local() && doc.path.is_some() && doc.text.len() <= LARGEST;
-    Language::of(&doc.extension()).filter(|_| fits)
+    Tongue::of(&doc.extension()).filter(|_| fits)
 }
 
-fn is_part(c: char, language: Language) -> bool {
-    c.is_alphanumeric() || c == '_' || c == '.' && language == Language::R
+fn is_part(c: char, language: Tongue) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '.' && language == Tongue::R
 }
 
 /// Where the word starts that ends at the cursor.
-pub fn word_before(text: &str, at: usize, language: Language) -> usize {
+pub fn word_before(text: &str, at: usize, language: Tongue) -> usize {
     let before = &text[..byte_of(text, at)];
     at - before.chars().rev().take_while(|c| is_part(*c, language)).count()
 }
 
-pub fn word_around(text: &str, at: usize, language: Language) -> Range<usize> {
+pub fn word_around(text: &str, at: usize, language: Tongue) -> Range<usize> {
     let start = word_before(text, at, language);
     start..at + text[byte_of(text, at)..].chars().take_while(|c| is_part(*c, language)).count()
 }
 
 /// The table whose column is being typed at the cursor, where the name of the column starts, and whether it is in quotes.
-fn column_after(text: &str, at: usize, language: Language) -> Option<(String, usize, bool)> {
+fn column_after(text: &str, at: usize, language: Tongue) -> Option<(String, usize, bool)> {
     let before = &text[..byte_of(text, at)];
     let line = &before[before.rfind('\n').map_or(0, |i| i + 1)..];
     let word = |s: &str| -> String { s[s.char_indices().rev().take_while(|(_, c)| is_part(*c, language)).last().map_or(s.len(), |(i, _)| i)..].into() };
@@ -959,9 +1120,9 @@ fn column_after(text: &str, at: usize, language: Language) -> Option<(String, us
     let rest = &line[..line.len() - typed.len()];
     let (rest, quoted) = match rest.strip_suffix(['"', '\'']) {
         // Only an opening quote is followed by a name.
-        Some(r) if !in_words(r) => (r.strip_suffix("[[").or(r.strip_suffix('['))?, true),
+        Some(r) if !in_words(r, language) => (r.strip_suffix("[[").or(r.strip_suffix('['))?, true),
         Some(_) => return None,
-        None => (rest.strip_suffix('$').filter(|r| language == Language::R && !in_words(r))?, false),
+        None => (rest.strip_suffix('$').filter(|r| language == Tongue::R && !in_words(r, language))?, false),
     };
     let table = word(rest);
     (!table.is_empty()).then(|| (table, at - typed.chars().count(), quoted))
@@ -969,19 +1130,34 @@ fn column_after(text: &str, at: usize, language: Language) -> Option<(String, us
 
 /// How R wants the name of a column after `$`.
 fn by_name(column: &str) -> String {
-    let plain = column.chars().all(|c| is_part(c, Language::R)) && column.starts_with(|c: char| c.is_alphabetic() || c == '.');
+    let plain = column.chars().all(|c| is_part(c, Tongue::R)) && column.starts_with(|c: char| c.is_alphabetic() || c == '.');
     if plain { column.into() } else { format!("`{}`", column.replace('`', "\\`")) }
 }
 
 /// Whether the end of this line is inside of a comment or a string, where names are only in the way.
-fn in_words(line: &str) -> bool {
+fn in_words(line: &str, language: Tongue) -> bool {
     let mut quote = None;
     let mut letters = line.chars();
+    let rust = language == Tongue::Rust;
     while let Some(c) = letters.next() {
         match quote {
             Some(_) if c == '\\' => _ = letters.next(),
             Some(q) if c == q => quote = None,
             Some(_) => {}
+            None if rust && c == '/' && letters.as_str().starts_with(['/', '*']) => return true,
+            None if rust && c == '\'' => {
+                // A letter in quotes ends soon. Otherwise it is the name of a lifetime, which has no second quote.
+                let mut rest = letters.clone();
+                let escaped = rest.next() == Some('\\');
+                if escaped {
+                    rest.next();
+                }
+                if escaped || rest.as_str().starts_with('\'') {
+                    let end = rest.as_str().find('\'').map_or(rest.as_str().len(), |i| i + 1);
+                    letters = rest.as_str()[end..].chars();
+                }
+            }
+            None if rust && c == '#' => {}
             None if c == '#' => return true,
             None if c == '"' || c == '\'' => quote = Some(c),
             None => {}
@@ -1090,6 +1266,18 @@ pub fn pieces(text: &str) -> Vec<Piece> {
     out
 }
 
+/// Rust begins with the module in which something is. What it looks like matters more, so that comes first.
+fn name_first(all: &mut [Piece]) {
+    if let [Piece::Code(module), Piece::Code(_), ..] = all
+        && !module.is_empty()
+        && module.chars().all(|c| c.is_alphanumeric() || "_:".contains(c))
+    {
+        let place = Piece::Words(format!("In {module}"));
+        all.swap(0, 1);
+        all[1] = place;
+    }
+}
+
 /// Markdown without its marks. Inside of names they are part of the name.
 fn plain(text: &str) -> String {
     text.replace("**", "").replace('`', "").replace("\\_", "_").replace("\\*", "*").replace("&nbsp;", " ")
@@ -1137,6 +1325,20 @@ fn r_page(text: &str) -> Vec<Piece> {
 }
 
 // ---- The servers
+
+/// What rust-analyzer says that it has found by itself. Everything else comes from the compiler.
+const ANALYZER: &str = "rust-analyzer";
+
+/// Start rust-analyzer, if the Rust of this project has it. The user has agreed to that before.
+fn start_rust(cargo: Option<PathBuf>, folder: &str, wake: impl Fn() + Send + Clone + 'static) -> Result<Option<Server>, String> {
+    let Some(cargo) = cargo.or_else(cargo::find) else { return Ok(None) };
+    let Some(program) = cargo::analyzer(&cargo, folder) else { return Ok(None) };
+    let mut command = Program::new(program);
+    if let Some(paths) = cargo::paths(&cargo) {
+        command.env("PATH", paths);
+    }
+    Server::start(&mut command, folder, rust_wishes(), wake).map(Some)
+}
 
 /// The folder for a server that was installed from here. Each version of a language has its own.
 fn helper(language: Language, program: &str, home: &Path) -> Option<PathBuf> {
@@ -1204,6 +1406,17 @@ pub fn wishes() -> Value {
     } })
 }
 
+/// The same for Rust. It has a folder of its own for what it builds, so that it never has to wait for Cargo, nor Cargo
+/// for it.
+pub fn rust_wishes() -> Value {
+    let rust = json!({
+        "cargo": { "targetDir": true },
+        "hover": { "actions": { "enable": false }, "links": { "enable": false }, "memoryLayout": { "enable": false } },
+        "lens": { "enable": false }
+    });
+    json!({ "start": rust, "settings": { "rust-analyzer": rust } })
+}
+
 /// The line of a long message that says what went wrong.
 fn reason(text: &str) -> String {
     let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
@@ -1227,19 +1440,26 @@ mod tests {
 
     #[test]
     fn words_end_where_the_language_says() {
-        assert_eq!(word_before("x <- read.cs", 12, Language::R), 5);
-        assert_eq!(word_before("é.cs", 4, Language::Python), 2);
-        assert_eq!(word_around("sum(weeks)", 6, Language::Python), 4..9);
-        assert_eq!(word_around("a + b", 2, Language::R), 2..2);
+        assert_eq!(word_before("x <- read.cs", 12, Tongue::R), 5);
+        assert_eq!(word_before("é.cs", 4, Tongue::Python), 2);
+        assert_eq!(word_around("sum(weeks)", 6, Tongue::Python), 4..9);
+        assert_eq!(word_around("a + b", 2, Tongue::R), 2..2);
     }
 
     #[test]
     fn comments_and_strings_are_left_alone() {
         for line in ["# a na", "x = 'it", "print(\"a\\\"b", "x # 'a' b"] {
-            assert!(in_words(line), "{line}");
+            assert!(in_words(line, Tongue::Python), "{line}");
         }
         for line in ["x = 'it' + na", "f(\"#\", na", ""] {
-            assert!(!in_words(line), "{line}");
+            assert!(!in_words(line, Tongue::Python), "{line}");
+        }
+        // Rust has its own comments. One quote is a lifetime, and two are a letter.
+        for line in ["// a na", "x /* na", "f(\"a\\\"b", "let c = '\"'; \"na", "'\\'' // na", "/// na"] {
+            assert!(in_words(line, Tongue::Rust), "{line}");
+        }
+        for line in ["#[der", "fn of<'a>(x: &'a st", "let c = '\"'; na", "let c = '\\''; na", "a / b", "'/' + na", "&'static st"] {
+            assert!(!in_words(line, Tongue::Rust), "{line}");
         }
     }
 
@@ -1247,7 +1467,7 @@ mod tests {
     fn names_are_narrowed_while_typing() {
         let name = |label: &str| Name { label: label.into(), insert: label.into(), ..Default::default() };
         let mut names = Names { doc: 1, start: 4, all: ["sweep", "weekdays", "Weeks", "by_week", "mean"].map(name).into(), complete: true, fits: Vec::new(), selected: 0 };
-        let mut left = |text: &str| names.narrow(text, text.len(), Language::R).then(|| names.fits.iter().map(|i| names.all[*i].label.clone()).collect::<Vec<_>>());
+        let mut left = |text: &str| names.narrow(text, text.len(), Tongue::R).then(|| names.fits.iter().map(|i| names.all[*i].label.clone()).collect::<Vec<_>>());
         assert_eq!(left("x = we").unwrap(), ["weekdays", "Weeks", "by_week", "sweep"]);
         assert_eq!(left("x = Week").unwrap()[0], "Weeks");
         assert_eq!(left("x = weekdays"), None, "it is there already");
@@ -1284,15 +1504,15 @@ mod tests {
     fn columns_are_offered_where_a_column_is_named() {
         let at = |line: &str, language| column_after(&format!("é <- 1\n{line}"), line.chars().count() + 7, language).map(|(t, s, q)| (t, s - 7, q));
         let is = |t: &str, start, quoted| Some((t.to_owned(), start, quoted));
-        assert_eq!(at("plot(my.cars$mp", Language::R), is("my.cars", 13, false));
-        assert_eq!(at("cars$", Language::R), is("cars", 5, false));
-        assert_eq!(at("cars[['w", Language::R), is("cars", 7, true));
-        assert_eq!(at("sum(cars[\"", Language::Python), is("cars", 10, true));
+        assert_eq!(at("plot(my.cars$mp", Tongue::R), is("my.cars", 13, false));
+        assert_eq!(at("cars$", Tongue::R), is("cars", 5, false));
+        assert_eq!(at("cars[['w", Tongue::R), is("cars", 7, true));
+        assert_eq!(at("sum(cars[\"", Tongue::Python), is("cars", 10, true));
         // The end of a text, a comment, something without a name and a list of names.
         for line in ["x = cars[\"mpg\"", "# cars[\"", "[\"", "f(1)[\"", "\"cars$", "cars$mpg + 1"] {
-            assert_eq!(at(line, Language::R), None, "{line}");
+            assert_eq!(at(line, Tongue::R), None, "{line}");
         }
-        assert_eq!(at("cars$m", Language::Python), None);
+        assert_eq!(at("cars$m", Tongue::Python), None);
         assert_eq!((by_name("wt"), by_name("first name"), by_name("2nd")), ("wt".into(), "`first name`".into(), "`2nd`".into()));
     }
 

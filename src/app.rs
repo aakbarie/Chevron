@@ -16,7 +16,7 @@ use crate::checks::{self, Checks};
 use crate::connect::{Client, Link};
 use crate::git::Outgoing;
 use crate::guide::{self, Guide, Picturing};
-use crate::help::{self, Help, Renaming};
+use crate::help::{self, Help, Renaming, Tongue};
 use crate::history::{self, Past};
 use crate::lsp::Question;
 use crate::mail::Letter;
@@ -222,6 +222,8 @@ pub enum Dialog {
     /// What left this computer, newest first.
     Left(Vec<dataflow::Entry>),
     /// Connects agents that are started elsewhere.
+    /// Nobody may work here yet, so the user says who should.
+    AskWho,
     Agents,
     /// Something on the board.
     Card(Box<Card>),
@@ -247,7 +249,7 @@ pub enum Dialog {
     /// Another name for something in the code.
     Rename(Renaming),
     /// Installs a language server.
-    CodeHelp { language: Language, trouble: Option<String> },
+    CodeHelp { language: Tongue, trouble: Option<String> },
     /// Something still runs in a terminal that is about to be closed.
     EndTerminal(u64),
     /// The same, for the whole window.
@@ -1681,10 +1683,7 @@ impl App {
                     self.activate(id);
                 }
             }
-            Command::AskAgent => {
-                self.show_agents(ctx, true);
-                self.agents.focus = true;
-            }
+            Command::AskAgent => self.ask_an_agent(ctx),
             Command::ReviewChanges => {
                 // The current task first, then whichever is waiting.
                 let current = self.agents.current;

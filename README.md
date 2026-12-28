@@ -151,9 +151,9 @@ Ctrl+Shift+J, or the button with three panes at the top right of the page, gives
 
 ## Code help
 
-For R and Python files, Chevron offers names while you type, marks mistakes, explains functions, and shows the parameters of a call. It also goes to definitions, finds every use, renames, and tidies up.
+For R, Python and Rust files, Chevron offers names while you type, marks mistakes, explains functions, and shows the parameters of a call. It also goes to definitions, finds every use, renames, and tidies up.
 
-- The answers come from the language servers that other editors use too: `python-lsp-server` with `pyflakes` and `black`, and `languageserver` with `lintr` and `styler`. They run on your computer, and your code stays there.
+- The answers come from the language servers that other editors use too: `python-lsp-server` with `pyflakes` and `black`, `languageserver` with `lintr` and `styler`, and `rust-analyzer`. They run on your computer, and your code stays there.
 - If they are among your packages already, Chevron uses those. Otherwise, choose **Set Up Code Help…** below the page. You see the exact command first. The packages go to a folder of Chevron's own (`Helpers`), so yours stay as they are.
 - A server runs in the R or Python that you agreed to for the folder. Without that, Chevron starts nothing.
 - Waves mark errors and warnings. Dots mark matters of style, which don't count as problems.
@@ -163,7 +163,15 @@ For R and Python files, Chevron offers names while you type, marks mistakes, exp
 
 R's server renames only within the file. Files over 1 MB get no code help.
 
-**How far this is tested:** the window is tested with a pretend server. Two more tests go the whole way with the real ones, from the installation to renaming, and passed with R 4.6.2 and Python 3.14.11 on Windows. They only run when asked for: `cargo test real_ -- --ignored`.
+**Rust is different in three ways:**
+
+- **It asks first.** To get to know a project, rust-analyzer builds it, and that runs the build scripts and macros of the project and its libraries. Chevron starts it only for projects where you have chosen **Start**. What it builds goes to `target/rust-analyzer`, so it never gets in the way of Cargo.
+- **The compiler looks when you save.** Mistakes in how the code is written show while you type. Wrong types and most others show after you save.
+- **It reads first.** The line below the page says "Reading the project…". That took 6 to 9 seconds for a small project, and takes longer for one with many libraries.
+
+If a project can't be read, for example because of a mistake in `Cargo.toml`, the same line says so. Code help doesn't add `use` lines for you, and a file without a `Cargo.toml` gets little help. If you close Chevron while the compiler looks, that one look still goes to its end.
+
+**How far this is tested:** the window is tested with a pretend server. Three more tests go the whole way with the real ones, up to renaming, and passed with R 4.6.2, Python 3.14.11 and Rust 1.100.1 on Windows. The installation of rust-analyzer through Chevron has not been tried. They only run when asked for: `cargo test real_ -- --ignored`.
 
 ## R and Python
 
@@ -263,7 +271,7 @@ Agents can work in the window, you can start them elsewhere on this computer, or
 
 GitHub Copilot and Claude Code can work here. They have to be installed, and they use your own account.
 
-1. Choose **Connect Agents…** and switch one on. The sheet shows the program that Chevron will start.
+1. Press Ctrl+L, or choose **Ask an Agent…**. The first time, Chevron asks who should answer, and shows the program that it will start. To change that later, choose **Connect Agents…**.
 2. Write what you want in the agents' column and press Enter. The agent also learns which file is open and which lines you selected. The column shows what it is told, what it does and what it says.
 3. Press Ctrl+R to review what it proposes.
 
@@ -560,7 +568,9 @@ The page **App** (Ctrl+Shift+A) is there for every project with a `Cargo.toml` i
 
 **What you need:** [Rust](https://rustup.rs), which needs no administrator. A new project uses no packages of others, so nothing is downloaded.
 
-**What it can't do yet:** there is no code help for Rust, no debugger, and no session that runs single lines. Projects on a server have no such page.
+[Code help](#code-help) works in its files as well, once you have allowed it for the project.
+
+**What it can't do yet:** there is no debugger for Rust, and no session that runs single lines. Projects on a server have no such page.
 
 **How far this is tested:** with the installed Rust 1.100 on Windows, from a new project to the program for others. Not yet on Linux or a Mac.
 
@@ -782,7 +792,7 @@ Tests that start real programs, such as R, Python or a shell, are left out of a 
 
 ## When Chevron uses the network
 
-Only for Posit Connect, GitHub, Azure DevOps, TeamDynamix, Wrike, your servers and the OAuth providers you enter, and only once you connect them. Cargo fetches the libraries of a Rust project from crates.io when you build or test it. Installing code help uses it too, after you choose Install. Agents use it by themselves. Drafting requirements uses a model on this computer and no network.
+Only for Posit Connect, GitHub, Azure DevOps, TeamDynamix, Wrike, your servers and the OAuth providers you enter, and only once you connect them. Cargo fetches the libraries of a Rust project from crates.io when you build or test it, and when code help reads it. Installing code help uses the network too, after you choose Install. Agents use it by themselves. Drafting requirements uses a model on this computer and no network.
 
 ## Licence
 

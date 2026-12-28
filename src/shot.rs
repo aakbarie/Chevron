@@ -16,6 +16,7 @@ use crate::connect::{Client, Computer, Link, State};
 use crate::deploy::{self, Trouble};
 use crate::explorer::Which;
 use crate::git::Look;
+use crate::help::{self, Tongue};
 use crate::history;
 use crate::integrations;
 use crate::mail::{Answer, Letter, What};
@@ -802,7 +803,7 @@ const SCENES: &[(&str, Step, f64)] = &[
         std::fs::create_dir_all(python.join("include")).expect("the demo can be written");
         std::fs::write(python.join("include").join("patchlevel.h"), "#define PY_VERSION \"3.14.11\"\n").expect("the demo can be written");
         app.settings.use_program(Language::Python, &folder, &python.join("python.exe").to_string_lossy());
-        app.dialog = Some(Dialog::CodeHelp { language: Language::Python, trouble: None });
+        app.dialog = Some(Dialog::CodeHelp { language: Language::Python.into(), trouble: None });
         let _ = ctx;
     }, 0.8),
     ("G9-dark-code", |app, ctx| {
@@ -812,9 +813,47 @@ const SCENES: &[(&str, Step, f64)] = &[
         put_cursor(app, "higher_than");
     }, 1.0),
     ("GA-dark-explained", |app, ctx| app.run(ctx, Command::Explain), 0.8),
+    // The real rust-analyzer stays out of this. A small pretend one answers.
+    ("GB-rust-agree", |app, ctx| {
+        demo();
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1100.0, 720.0)));
+        app.run(ctx, Command::LightAppearance);
+        app.settings.show_agents = false;
+        app.chain.hands = Some(pretend_plain(true));
+        _ = std::fs::remove_dir_all(in_demo("Apps/Clinic Totals"));
+        let root = crate::project::create(&in_demo("Apps"), &clinic_totals()).expect("a project");
+        app.open_folder(ctx, root.clone());
+        app.help.step = help::Step::Agree;
+        app.dialog = Some(Dialog::CodeHelp { language: Tongue::Rust, trouble: None });
+    }, 1.6),
+    ("GC-rust-add", |app, _| app.help.step = help::Step::Add(Some(PathBuf::from("C:\\Users\\areyes\\.cargo\\bin\\rustup.exe"))), 0.6),
+    ("GD-rust-get", |app, _| app.help.step = help::Step::GetRust, 0.6),
+    ("GE-rust-reads", |app, ctx| {
+        app.dialog = None;
+        let folder = app.workspace.as_ref().unwrap().root.clone();
+        app.pretend_help(ctx, Tongue::Rust, &folder);
+        app.open(ctx, join(&folder, "src/lib.rs"));
+        app.pretend_state(true, None);
+    }, 1.0),
+    ("GF-rust-lost", |app, _| app.pretend_state(true, Some("Failed to load workspaces.")), 0.6),
+    ("GG-rust", |app, _| {
+        app.pretend_state(false, None);
+        put_cursor(app, "totals(");
+    }, 1.0),
+    ("GG-rust-explained", |app, ctx| app.run(ctx, Command::Explain), 0.8),
+    ("GH-low-menu", |app, ctx| {
+        app.leave_card();
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(900.0, 500.0)));
+        eframe::egui::Popup::open_id(ctx, Id::unique("more menu"));
+    }, 1.0),
+    ("GI-low-menu-dark", |app, ctx| {
+        app.run(ctx, Command::DarkAppearance);
+        eframe::egui::Popup::open_id(ctx, Id::unique("more menu"));
+    }, 1.0),
     // ---- Agents in the window. What they say here is made up, and nothing is asked.
     ("H0-agents-ready", |app, ctx| {
         demo();
+        eframe::egui::Popup::close_all(ctx);
         ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1280.0, 860.0)));
         app.run(ctx, Command::LightAppearance);
         app.settings.animations = false;
@@ -825,7 +864,12 @@ const SCENES: &[(&str, Step, f64)] = &[
         app.outside.links = made_up_links();
         app.choose_agents();
     }, 1.2),
-    ("H1-connect-agents", |app, _| app.dialog = Some(Dialog::Agents), 0.8),
+    ("H0a-who-should-answer", |app, _| app.dialog = Some(Dialog::AskWho), 0.8),
+    ("H0b-who-dark", |app, ctx| app.run(ctx, Command::DarkAppearance), 0.6),
+    ("H1-connect-agents", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        app.dialog = Some(Dialog::Agents);
+    }, 0.8),
     ("H2-copilot-switched-on", |app, ctx| app.let_agent_in(ctx, Agent::Copilot, true), 0.6),
     ("H3-ask", |app, ctx| {
         app.dialog = None;

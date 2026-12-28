@@ -2,7 +2,7 @@
 
 use eframe::egui::{Label, 
     self, Align, Align2, Area, CentralPanel, Color32, Context, Frame, Id, Key, Layout, Margin, Modal, Modifiers, ModifierNames,
-    Order, Panel, Popup, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, UiBuilder, ViewportCommand, pos2, vec2,
+    Order, Panel, Popup, Rect, Response, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, UiBuilder, ViewportCommand, pos2, vec2,
 };
 
 use crate::agent_view;
@@ -24,6 +24,7 @@ use crate::git::Repository;
 use crate::git_view;
 use crate::chain_view;
 use crate::guide_view;
+use crate::help::{Step, Tongue};
 use crate::help_view;
 use crate::history_view;
 use crate::document::{Document, file_name};
@@ -204,6 +205,81 @@ pub fn menu_item(ui: &mut Ui, command: Command) -> bool {
     ui.add(button).clicked()
 }
 
+/// The menu of a button. In a low window it scrolls, so that everything in it can be reached.
+pub fn menu<R>(button: &Response, content: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    low_menu(Popup::menu(button), f32::INFINITY, content)
+}
+
+/// A menu with a list that can get long, so it is never higher than `most`.
+pub fn list_menu<R>(button: &Response, most: f32, content: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    low_menu(Popup::menu(button), most, content)
+}
+
+/// The menu for the other mouse button.
+pub fn context_menu<R>(place: &Response, content: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    low_menu(Popup::context_menu(place), f32::INFINITY, content)
+}
+
+/// Any menu, in the space that there is.
+pub fn low_menu<R>(popup: Popup, most: f32, content: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    let ctx = popup.ctx().clone();
+    let screen = ctx.content_rect();
+    // It goes to the side of its button that has more room, and leaves the button in sight. The pointer needs no such
+    // care, so a menu there may cover its place.
+    let room = match popup.get_anchor() {
+        egui::PopupAnchor::ParentRect(button) => (screen.bottom() - button.bottom()).max(button.top() - screen.top()),
+        _ => screen.height(),
+    };
+    let around = ctx.global_style().spacing.menu_margin.sum().y + 16.0;
+    let shown = popup.show(|ui| {
+        let moved = ui.scope_id().with("moved");
+        let mut area = ScrollArea::vertical().max_height((room - around).clamp(60.0, most));
+        if let Some(at) = ui.data_mut(|d| d.remove_temp(moved)) {
+            area = area.vertical_scroll_offset(at);
+        }
+        let out = area.show(ui, |ui| {
+            let out = content(ui);
+            // The arrow keys also reach what is out of sight.
+            if let Some(chosen) = ui.memory(|m| m.focused()).and_then(|id| ui.ctx().read_response(id)).filter(|r| r.layer_id == ui.layer_id() && r.gained_focus()) {
+                ui.scroll_to_rect(chosen.rect.expand2(vec2(0.0, MORE)), None);
+            }
+            out
+        });
+        // Where something is cut off, an arrow says so. The menu moves for as long as the pointer is on it.
+        let look = theme::look(ui.ctx());
+        let (view, at) = (out.inner_rect, out.state.clamped_offset().y);
+        let below = out.content_size.y - view.height() - at;
+        for (hidden, strip, turn, way) in [(at, view.with_max_y(view.top() + MORE), -0.5, -1.0), (below, view.with_min_y(view.bottom() - MORE), 0.5, 1.0)] {
+            if hidden < 1.0 || ui.is_sizing_pass() {
+                continue;
+            }
+            let strip = strip.expand2(vec2(2.0, 0.0));
+            ui.painter().rect_filled(strip, 0.0, ui.visuals().window_fill);
+            arrow(ui.painter(), strip.center(), turn, look.soft);
+            // It takes clicks away from what is below it, but not the arrow keys.
+            let response = ui.interact(strip, moved.with(way > 0.0), Sense::CLICK);
+            describe(&response, false, if way > 0.0 { "More Below" } else { "More Above" });
+            if response.contains_pointer() {
+                let step = ui.input(|i| i.stable_dt.min(0.05)) * 420.0;
+                ui.data_mut(|d| d.insert_temp(moved, at + way * step.min(hidden)));
+                ui.ctx().request_repaint();
+            }
+        }
+        out.inner
+    });
+    shown.map(|s| s.inner)
+}
+
+/// How high the arrows are that say that a menu goes on.
+const MORE: f32 = 20.0;
+
+/// Up or down, in the same strokes as the other icons.
+fn arrow(p: &egui::Painter, at: egui::Pos2, turn: f32, colour: Color32) {
+    let down = turn.signum() * 2.5;
+    let points = [vec2(-5.0, -down), vec2(0.0, down), vec2(5.0, -down)].map(|v| at + v).to_vec();
+    p.add(egui::Shape::line(points, Stroke::new(1.5, colour)));
+}
+
 pub fn tip(command: Command) -> String {
     match keys(command) {
         keys if keys.is_empty() => command.label().into(),
@@ -241,7 +317,7 @@ fn top(app: &mut App, ui: &mut Ui, files_shown: bool, agents_shown: bool) {
             run = Some(Command::SplitScreen);
         }
         let more = icon_button(&mut right, Icon::More, "More");
-        Popup::menu(&more).show(|ui| {
+        low_menu(Popup::menu(&more).id(Id::unique("more menu")), f32::INFINITY, |ui| {
             ui.set_min_width(210.0);
             if runnable {
                 for command in [Command::RunStatement, Command::RunChunk, Command::RunFile, Command::DebugFile, Command::ToggleBreakpoint] {
@@ -638,7 +714,7 @@ fn files(app: &mut App, ui: &mut Ui) {
         icons.spacing_mut().item_spacing.x = 0.0;
         let hide = icon_button(&mut icons, Icon::Sidebar, "Hide Files").on_hover_text(tip(Command::ToggleFiles)).clicked();
         let add = icon_button(&mut icons, Icon::Add, "Add");
-        Popup::menu(&add).show(|ui| create(ui, &root));
+        menu(&add, |ui| create(ui, &root));
         let width = icons.min_rect().left() - header.left() - 24.0;
         // The project's name opens a list of all of them.
         let place = Rect::from_min_size(header.min + vec2(8.0, 7.0), vec2(width.max(20.0) + 14.0, TOP - 14.0));
@@ -650,7 +726,7 @@ fn files(app: &mut App, ui: &mut Ui) {
         let end = theme::write(ui.painter(), header.left_center() + vec2(18.0, 0.0), folder_name(&root), theme::title(22.0), look.text, width - 16.0);
         theme::disclosure(ui.painter(), pos2(end + 10.0, header.center().y + 2.0), 1.0, look.soft);
         let mut switch: Vec<Action> = Vec::new();
-        Popup::menu(&name).show(|ui| {
+        menu(&name, |ui| {
             ui.set_min_width(210.0);
             rooms_view::known(app, ui, &mut switch);
             ui.separator();
@@ -752,7 +828,7 @@ fn files(app: &mut App, ui: &mut Ui) {
                     clicked = Some((row.path.clone(), row.dir));
                 }
                 if !row.note {
-                    response.context_menu(|ui| {
+                    context_menu(&response, |ui| {
                         if row.dir {
                             create(ui, &row.path);
                         }
@@ -1024,14 +1100,14 @@ fn palette(app: &mut App, ctx: &Context) {
     let choices = app.choices();
     let has_folder = app.workspace.is_some();
     let Some(palette) = &mut app.palette else { return };
-    // The click that opened the palette must not close it again.
+    // The click that opened the palette must not close it again, and the Enter key must not choose something right away.
     let fresh = std::mem::take(&mut palette.fresh);
     let last = choices.len().saturating_sub(1);
     let (mut close, mut accept) = (false, false);
     let before = palette.selected;
     ctx.input_mut(|i| {
         close = i.consume_key(Modifiers::NONE, Key::Escape);
-        accept = i.consume_key(Modifiers::NONE, Key::Enter);
+        accept = i.consume_key(Modifiers::NONE, Key::Enter) && !fresh;
         if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
             palette.selected += 1;
         }
@@ -1143,7 +1219,7 @@ fn dialog(app: &mut App, ctx: &Context) {
     let frame = Frame::NONE.fill(look.card).stroke(Stroke::new(1.0, look.line)).corner_radius(16.0).inner_margin(24.0).shadow(shadow);
     let dimmed = Color32::from_black_alpha(if ctx.theme() == egui::Theme::Dark { 130 } else { 60 });
     let response = Modal::new(Id::unique("dialog")).frame(frame).backdrop_color(dimmed).show(ctx, |ui| {
-        let width = if matches!(dialog, Dialog::Project(_) | Dialog::Share(_) | Dialog::Deploy | Dialog::Left(_) | Dialog::Agents | Dialog::Card(_) | Dialog::Push(_) | Dialog::Adding(_) | Dialog::Sending(_) | Dialog::Integration(_) | Dialog::Packing(_) | Dialog::Picture(_) | Dialog::CodeHelp { .. }) { 560.0f32 } else { 440.0 };
+        let width = if matches!(dialog, Dialog::Project(_) | Dialog::Share(_) | Dialog::Deploy | Dialog::Left(_) | Dialog::Agents | Dialog::AskWho | Dialog::Card(_) | Dialog::Push(_) | Dialog::Adding(_) | Dialog::Sending(_) | Dialog::Integration(_) | Dialog::Packing(_) | Dialog::Picture(_) | Dialog::CodeHelp { .. }) { 560.0f32 } else { 440.0 };
         ui.set_width(width.min(ctx.content_rect().width() - 80.0).max(0.0));
         let heading = |ui: &mut Ui, title: &str, text: &str| {
             ui.label(RichText::new(title).font(theme::strong(17.0)));
@@ -1428,6 +1504,11 @@ fn dialog(app: &mut App, ctx: &Context) {
                 Reaction::Close => cancel = true,
                 Reaction::Do(act) => action = Some(act),
             },
+            Dialog::AskWho => match connect_view::who(app, ui, look) {
+                Reaction::Nothing => {}
+                Reaction::Close => cancel = true,
+                Reaction::Do(act) => action = Some(act),
+            },
             Dialog::Agents => match connect_view::sheet(app, ui, look) {
                 Reaction::Nothing => {}
                 Reaction::Close => cancel = true,
@@ -1442,13 +1523,32 @@ fn dialog(app: &mut App, ctx: &Context) {
             }
             Dialog::CodeHelp { language, trouble } => {
                 let language = *language;
-                let what = if language == Language::R { "languageserver, lintr and styler" } else { "python-lsp-server, pyflakes and black" };
-                heading(ui, &format!("Set up code help for {}?", language.name()), &format!("It offers names while you type, marks mistakes, explains functions, finds where they are used, and tidies up. This installs {what}."));
+                const ABOUT: &str = "It offers names while you type, marks mistakes, explains functions, finds where they are used, and tidies up.";
+                let what = match (language, &app.help.step) {
+                    (Tongue::Rust, Step::GetRust) => {
+                        heading(ui, "Rust is not on this computer", "Code help for Rust is a part of Rust itself, which needs no administrator. Install it from its own page, and try again.");
+                        let get: Action = Box::new(|app, ctx| {
+                            app.dialog = None;
+                            ctx.open_url(egui::OpenUrl::new_tab("https://rustup.rs"));
+                        });
+                        return buttons(ui, ("Get Rust", get), true, false, vec![]);
+                    }
+                    (Tongue::Rust, Step::Agree) => {
+                        heading(ui, "Start code help for Rust?", ABOUT);
+                        help_view::agree_fields(ui, look);
+                        return buttons(ui, ("Start", Box::new(|app, ctx| app.agree_to_analyzer(ctx))), true, false, vec![]);
+                    }
+                    (Tongue::Rust, Step::Add(_)) => "This adds rust-analyzer and the source code of Rust's own library.",
+                    (Tongue::R, _) => "This installs languageserver, lintr and styler.",
+                    (Tongue::Python, _) => "This installs python-lsp-server, pyflakes and black.",
+                };
+                heading(ui, &format!("Set up code help for {}?", language.name()), &format!("{ABOUT} {what}"));
                 help_view::install_fields(app, ui, look, language, trouble.as_deref());
+                let ready = app.help.installing.is_none() && !(language == Tongue::Rust && app.help.step == Step::Add(None));
                 buttons(ui, ("Install", Box::new(move |app, ctx| {
                     app.dialog = Some(Dialog::CodeHelp { language, trouble: None });
                     app.install_help(ctx, language);
-                })), app.help.installing.is_none(), false, vec![]);
+                })), ready, false, vec![]);
             }
             Dialog::Start(starting) => {
                 let name = starting.language.name();

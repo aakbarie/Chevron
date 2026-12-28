@@ -2,6 +2,7 @@
 //! and checks what ends up on screen and on disk.
 
 use std::fs;
+use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
 use dataflow::{Flow, Journal, Rules};
@@ -11,6 +12,7 @@ use crate::agent::{Agent, Entry, Message, Request, Verdict};
 use crate::app::{App, Command, Dialog, Pick};
 use crate::editor;
 use crate::explorer::{Done, Order, Preview, Which, Work};
+use crate::help::{Piece, Step, Tongue};
 use crate::history::{self, History};
 use crate::machine::Machine;
 use crate::machine::tests::TempDir;
@@ -1263,6 +1265,51 @@ fn menus_and_the_search_field_work_with_the_mouse() {
 }
 
 #[test]
+fn everything_in_a_menu_can_be_reached_in_a_low_window() {
+    let last = |ui: &Ui| ui.nodes.iter().rfind(|(l, _)| l.starts_with(Command::Commands.label())).map(|n| n.1).expect("the last command is there");
+    for size in [vec2(720.0, 460.0), vec2(720.0, 300.0), vec2(1280.0, 800.0)] {
+        let mut ui = Ui::new();
+        ui.size = size;
+        ui.settle();
+        ui.click("More");
+        let button = ui.nodes.iter().find(|(l, _)| l == "More").unwrap().1;
+        assert!(last(&ui).bottom() > size.y - 20.0, "it does not fit in {size}, or this test proves nothing");
+        // An arrow says that there is more, and leads there while the pointer is on it.
+        assert!(!ui.sees("More Above"));
+        let arrow = ui.nodes.iter().find(|(l, _)| l == "More Below").unwrap().1.center();
+        ui.frame(vec![Event::PointerMoved(arrow)]);
+        for _ in 0..400 {
+            ui.frame(vec![]);
+        }
+        assert!(last(&ui).bottom() < size.y, "{} in {size}", last(&ui));
+        assert!(ui.sees("More Above") && !ui.sees("More Below"));
+        ui.press(Modifiers::NONE, Key::Escape);
+        ui.click("More");
+
+        // With the wheel, over the menu.
+        ui.frame(vec![Event::PointerMoved(pos2(last(&ui).center().x, button.bottom() + 80.0))]);
+        for _ in 0..60 {
+            ui.frame(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -40.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Modifiers::NONE }]);
+        }
+        ui.rest();
+        let place = last(&ui);
+        assert!(place.top() > button.bottom() && place.bottom() < size.y, "{place} in {size}");
+        ui.click_at(place.center());
+        assert!(ui.app.palette.is_some(), "and it works there");
+
+        // With the arrow keys. Up goes to the end of the menu.
+        ui.press(Modifiers::NONE, Key::Escape);
+        ui.click("More");
+        ui.press(Modifiers::NONE, Key::ArrowUp);
+        ui.rest();
+        assert!(last(&ui).bottom() < size.y, "{} in {size}", last(&ui));
+        let chosen = ui.ctx.memory(|m| m.focused()).and_then(|id| ui.ctx.read_response(id)).map(|r| (r.rect, r.sense));
+        ui.press(Modifiers::NONE, Key::Enter);
+        assert!(ui.app.palette.is_some(), "{chosen:?}, not {} in {size}", last(&ui));
+    }
+}
+
+#[test]
 fn files_and_agents_make_room_for_each_other_in_a_narrow_window() {
     let mut ui = Ui::new();
     ui.size = vec2(760.0, 500.0);
@@ -2004,6 +2051,60 @@ fn agents_in_the_window_are_switched_on_and_off_by_the_user() {
     ui.app.let_agent_in(&ui.ctx.clone(), Agent::Claude, false);
     ui.settle();
     assert!(ui.app.agents.connected.is_empty() && !ui.sees("Send"));
+}
+
+#[test]
+fn asking_leads_to_an_agent_when_nobody_is_there_yet() {
+    let mut ui = Ui::with_worker(|_, _, say| say(crate::worker::pretend::text("Hello")));
+    let dir = TempDir::new();
+    ui.app.agents.connected.clear();
+    ui.app.outside.computer = Some(crate::connect::tests::made_up(&dir));
+    // The column is on show already, so without a sheet it would look as if nothing happened.
+    assert!(ui.app.settings.show_agents && !ui.sees("Send"));
+    ui.ctrl(Key::L);
+    ui.wait_for(|ui| ui.sees("Claude Code"));
+    assert!(ui.sees("Who should answer?") && !ui.sees("GitHub Copilot"), "only those that are there");
+    assert!(ui.app.settings.inside.is_empty(), "nothing starts until the user says so");
+    ui.click("Cancel");
+    assert!(ui.app.dialog.is_none() && !ui.sees("Send"));
+    // The button and the row of the agent lead to the same place.
+    ui.click("Claude Code: Ready to use");
+    ui.click("Cancel");
+    ui.click("Ask an Agent…");
+    ui.click("Claude Code");
+    assert_eq!(ui.app.settings.inside, [Agent::Claude]);
+    ui.typing("Hi");
+    ui.press(Modifiers::NONE, Key::Enter);
+    ui.answered();
+    assert!(ui.sees("Hello"), "the box had the keyboard");
+
+    // In a conversation where nobody answers, asking starts another one.
+    let root = ui.dir.0.to_string_lossy().into_owned();
+    ui.send(Letter { id: Mailbox::new_id(), agent: "Claude Code".into(), by: None, root, why: "Tidy.".into(), task: None, what: What::File { name: "b.txt".into(), text: "1\n".into() }, answer: Answer::Waiting, checks: None });
+    let outside = ui.app.agents.tasks.iter().find(|t| matches!(t.who, crate::agent::Who::Outside(_))).unwrap().id;
+    ui.app.agents.current = Some(outside);
+    ui.settle();
+    assert!(!ui.sees("Send"));
+    ui.ctrl(Key::L);
+    assert!(ui.sees("Send") && ui.app.agents.current.is_none());
+}
+
+#[test]
+fn without_a_project_or_an_agent_asking_says_what_is_missing() {
+    let mut ui = Ui::empty();
+    ui.app.run(&ui.ctx.clone(), Command::AskAgent);
+    ui.settle();
+    assert_eq!((ui.message(), ui.app.dialog.is_none()), ("Open a project first. Agents work in one.".into(), true));
+
+    let mut ui = Ui::new();
+    let dir = TempDir::new();
+    let computer = crate::connect::tests::made_up(&dir);
+    fs::remove_dir_all(&computer.home).unwrap();
+    ui.app.outside.computer = Some(computer);
+    ui.app.run(&ui.ctx.clone(), Command::AskAgent);
+    ui.wait_for(|ui| ui.sees_part("Neither Claude Code nor GitHub Copilot was found"));
+    ui.click("More Ways…");
+    assert!(ui.sees("Connect Agents"));
 }
 
 #[test]
@@ -5432,6 +5533,134 @@ fn code_help_is_set_up_after_a_click_and_can_be_turned_off() {
     assert!(!ui.sees("Set Up Code Help…"));
 }
 
+/// A page of Rust with a small server beside it.
+fn with_rust_help(text: &str) -> Ui {
+    let mut ui = Ui::new();
+    ui.write("Cargo.toml", "[package]\nname = \"clinic-totals\"\n");
+    ui.write("lib.rs", text);
+    ui.open("lib.rs");
+    let folder = ui.dir.0.to_string_lossy().into_owned();
+    ui.app.pretend_help(&ui.ctx.clone(), Tongue::Rust, &folder);
+    ui.settle();
+    ui
+}
+
+#[test]
+fn help_for_rust_waits_until_the_user_trusts_the_project() {
+    let mut ui = Ui::new();
+    ui.write("Cargo.toml", "[package]\nname = \"clinic-totals\"\n");
+    ui.write("lib.rs", "fn totals() {}\n");
+    // A Rust that is only there by name, so that nothing runs.
+    let end = std::env::consts::EXE_SUFFIX;
+    let (cargo, rustup) = (format!("Rust/cargo{end}"), format!("Rust/rustup{end}"));
+    ui.make(&cargo, "not a program");
+    ui.app.help.cargo = Some(PathBuf::from(ui.at(&cargo)));
+    ui.open("lib.rs");
+    assert!(!ui.app.help.is_running(), "nothing starts by itself");
+    ui.click("Set Up Code Help…");
+    assert!(ui.sees("Start code help for Rust?") && ui.sees_part("only for a project that you trust"));
+    ui.click("Cancel");
+    assert!(ui.app.settings.analyzed.is_empty() && !ui.app.help.is_running());
+
+    // With the user's word it looks for the helper, which is not a part of this Rust.
+    ui.click("Set Up Code Help…");
+    ui.click("Start");
+    ui.settle();
+    assert_eq!(ui.app.settings.analyzed, [ui.dir.0.to_string_lossy().into_owned()]);
+    assert!(ui.sees("Set up code help for Rust?") && ui.sees_part("did not come from rustup"));
+    ui.click("Install");
+    assert!(ui.app.help.installing.is_none(), "there is nothing to install it with");
+    ui.click("Cancel");
+
+    ui.make(&rustup, "not a program");
+    ui.click("Set Up Code Help…");
+    assert!(!ui.sees("Start code help for Rust?"), "it asks only once");
+    assert!(ui.sees_part("component add rust-analyzer rust-src") && !ui.sees_part("did not come from rustup"));
+    ui.click("Install");
+    ui.settle();
+    assert!(matches!(&ui.app.dialog, Some(Dialog::CodeHelp { trouble: Some(_), .. })), "this is no rustup, and it says so");
+    ui.click("Cancel");
+
+    // Another project needs a yes of its own.
+    let other = ui.dir.0.join("Other");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("main.rs"), "fn main() {}\n").unwrap();
+    ui.app.open_folder(&ui.ctx.clone(), other.to_string_lossy().into_owned());
+    ui.settle();
+    ui.app.open(&ui.ctx.clone(), other.join("main.rs").to_string_lossy().into_owned());
+    ui.settle();
+    ui.click("Set Up Code Help…");
+    assert!(ui.sees("Start code help for Rust?"));
+}
+
+#[test]
+fn without_rust_the_sheet_leads_to_it() {
+    let mut ui = with_rust_help("fn totals() {}\n");
+    ui.app.help.step = Step::GetRust;
+    ui.app.dialog = Some(Dialog::CodeHelp { language: Tongue::Rust, trouble: None });
+    ui.settle();
+    assert!(ui.sees("Rust is not on this computer") && ui.sees("Get Rust"), "{:?}", ui.nodes);
+}
+
+#[test]
+fn rust_is_checked_when_it_is_saved() {
+    let mut ui = with_rust_help("fn totals() {\n    oops();\n}\n");
+    assert_eq!(ui.app.marks_of(ui.app.active).len(), 1, "a file that was just opened is as good as saved");
+    ui.go(0);
+    ui.typing("// Counts");
+    ui.press(Modifiers::NONE, Key::Enter);
+    let mark = ui.app.marks_of(ui.app.active)[0].clone();
+    assert_eq!((mark.line, mark.cols), (2, 4..8), "it moves with the text, although the compiler has not seen that yet");
+    ui.go(0);
+    ui.typing("fn more() { oops() }");
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert_eq!(ui.app.marks_of(ui.app.active).len(), 1, "a new mistake shows after saving");
+    ui.app.run(&ui.ctx.clone(), Command::Save);
+    ui.settle();
+    assert_eq!(ui.app.marks_of(ui.app.active)[0].line, 0, "and the small server only looks for the first one");
+}
+
+#[test]
+fn rust_names_are_offered_after_a_dot_and_two_colons() {
+    let mut ui = with_rust_help("fn totals() {\n    \n}\n");
+    ui.go(18);
+    ui.typing("weeks.");
+    assert!(ui.app.help.names.is_some());
+    ui.press(Modifiers::NONE, Key::Escape);
+    ui.typing(" let all:");
+    assert!(ui.app.help.names.is_none(), "one colon says what kind of thing it is");
+    ui.typing(" Vec:");
+    ui.press(Modifiers::NONE, Key::Escape);
+    ui.typing(":");
+    assert!(ui.app.help.names.is_some());
+    ui.press(Modifiers::NONE, Key::Escape);
+    ui.typing(" // co");
+    assert!(ui.app.help.names.is_none(), "comments are left alone");
+}
+
+#[test]
+fn the_line_below_a_rust_page_says_how_far_it_is() {
+    let mut ui = with_rust_help("fn totals() {}\n");
+    ui.go(4);
+    ui.app.pretend_state(true, None);
+    ui.app.run(&ui.ctx.clone(), Command::Definition);
+    // It is busy for as long as it reads, so waiting for it would never end here.
+    ui.frame(vec![]);
+    ui.frame(vec![]);
+    assert!(ui.sees("Reading the project…"));
+    assert_eq!(ui.message(), "Code help is still reading the project");
+    ui.app.pretend_state(true, Some("Failed to load workspaces."));
+    ui.settle();
+    assert!(ui.sees("Code Help Can't Read This Project") && !ui.sees("Reading the project…"));
+    ui.app.pretend_state(false, None);
+    ui.settle();
+    assert!(!ui.sees("Code Help Can't Read This Project") && !ui.sees("Reading the project…"));
+    // An explanation begins with what the thing looks like.
+    ui.press(Modifiers::NONE, Key::F1);
+    let about = ui.app.help.card.as_ref().map(|c| c.about.clone()).unwrap_or_default();
+    assert_eq!(about[..2], [Piece::Code("fn totals(visits)".into()), Piece::Words("In clinic_totals".into())]);
+}
+
 /// The whole way with a real language: the sheet, the installation, the server and its answers.
 fn with_a_real_server(language: Language, name: &str, text: &str, places: [&str; 2]) {
     let kept = std::env::current_dir().unwrap().join("target").join("servers");
@@ -5445,7 +5674,7 @@ fn with_a_real_server(language: Language, name: &str, text: &str, places: [&str;
     ui.open(name);
     if ui.sees("Set Up Code Help…") {
         ui.click("Set Up Code Help…");
-        ui.app.install_help(&ui.ctx.clone(), language);
+        ui.app.install_help(&ui.ctx.clone(), language.into());
         let start = Instant::now();
         while ui.app.help.installing.is_some() {
             assert!(start.elapsed() < Duration::from_secs(400), "the installation takes too long");
@@ -5510,6 +5739,94 @@ fn real_r_help_from_the_sheet_to_the_answers() {
 }
 
 #[test]
+#[ignore = "builds a small project in target/servers with the installed Rust and rust-analyzer"]
+fn real_rust_help_from_the_sheet_to_the_answers() {
+    let root = std::env::current_dir().unwrap().join("target/servers/tried-in-the-window");
+    for (name, text) in crate::starter::plain("tried-in-the-window") {
+        fs::create_dir_all(root.join(&name).parent().unwrap()).unwrap();
+        fs::write(root.join(&name), text).unwrap();
+    }
+    let page = root.join("src/lib.rs").to_string_lossy().into_owned();
+    let before = fs::read_to_string(&page).unwrap().replace("\r\n", "\n");
+    let mut ui = Ui::empty();
+    ui.app.open_folder(&ui.ctx.clone(), root.to_string_lossy().into_owned());
+    ui.settle();
+    ui.app.open(&ui.ctx.clone(), page.clone());
+    ui.settle();
+    ui.click("Set Up Code Help…");
+    assert!(ui.sees("Start code help for Rust?"));
+    let until = |ui: &mut Ui, what: &str, done: &dyn Fn(&Ui) -> bool| {
+        let start = Instant::now();
+        while !done(ui) {
+            assert!(start.elapsed() < Duration::from_secs(60), "{what}: {}, {:?}", ui.message(), ui.app.marks_of(ui.app.active));
+            std::thread::sleep(Duration::from_millis(10));
+            ui.frame(vec![]);
+        }
+        println!("{what} after {:?}", start.elapsed());
+    };
+    // Waiting for quiet would take as long as the first reading.
+    let place = ui.nodes.iter().rfind(|(l, _)| l == "Start").unwrap().1.center();
+    let button = |pressed| Event::PointerButton { pos: place, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    for event in [Event::PointerMoved(place), button(true), button(false)] {
+        ui.frame(vec![event]);
+    }
+    until(&mut ui, "a word about reading", &|ui| ui.sees("Reading the project…"));
+    until(&mut ui, "the end of reading", &|ui| !ui.app.help_is_busy());
+    assert!(ui.app.dialog.is_none() && !ui.sees("Reading the project…"), "{:?}", ui.app.standing());
+
+    // A file that Chevron has made is tidy.
+    ui.press(Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    until(&mut ui, "tidying", &|ui| !ui.message().is_empty());
+    assert_eq!(ui.message(), "It is tidy already");
+    assert_eq!(ui.text(), before);
+
+    // Names while typing, also after two colons.
+    ui.go(before.chars().count());
+    ui.typing("\nfn tried(all: &[Visits]) -> String {");
+    ui.press(Modifiers::NONE, Key::Enter);
+    ui.typing("let sums = tot");
+    until(&mut ui, "names", &|ui| ui.offered().contains(&"totals"));
+    ui.press(Modifiers::NONE, Key::Escape);
+    ui.typing("als(all); sums.");
+    until(&mut ui, "names after a dot", &|ui| ui.offered().contains(&"len"));
+    ui.press(Modifiers::NONE, Key::Escape);
+    ui.typing("len()");
+    ui.press(Modifiers::NONE, Key::Enter);
+    ui.typing("}");
+
+    // The compiler looks when the file is saved.
+    ui.app.run(&ui.ctx.clone(), Command::Save);
+    until(&mut ui, "a mistake from the compiler", &|ui| ui.app.marks_of(ui.app.active).iter().any(|m| m.source == "rustc" && m.text.contains("mismatched types")));
+    let line = |ui: &Ui| ui.app.marks_of(ui.app.active).iter().find(|m| m.text.contains("mismatched types")).map(|m| m.line);
+    let at = line(&ui).unwrap();
+    ui.go(0);
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert_eq!(line(&ui), Some(at + 1), "it moves with the text");
+
+    // Explained, found, and renamed in the other files as well.
+    let used = ui.text()[..ui.text().find("= totals(").unwrap()].chars().count() + 3;
+    ui.go(used);
+    ui.rest();
+    ui.press(Modifiers::NONE, Key::F1);
+    until(&mut ui, "explanation", &|ui| ui.app.help.card.as_ref().is_some_and(|c| !c.about.is_empty()));
+    let about = &ui.app.help.card.as_ref().unwrap().about;
+    assert!(matches!(&about[0], Piece::Code(c) if c.starts_with("pub fn totals(")), "{about:?}");
+    let defined = ui.text()[..ui.text().find("fn totals(").unwrap()].chars().count() + 3;
+    ui.press(Modifiers::NONE, Key::F12);
+    until(&mut ui, "definition", &|ui| ui.app.docs[0].cursor.start == defined);
+    ui.press(Modifiers::SHIFT, Key::F12);
+    until(&mut ui, "uses", &|ui| ui.app.search.shown);
+    assert!(found(&ui).len() > 3, "{:?}", found(&ui));
+    ui.press(Modifiers::NONE, Key::Escape);
+    ui.go(defined + 1);
+    ui.press(Modifiers::NONE, Key::F2);
+    ui.typing("sums_of");
+    ui.press(Modifiers::NONE, Key::Enter);
+    until(&mut ui, "renaming", &|ui| ui.app.dialog.is_none() && ui.app.docs[0].text.contains("fn sums_of("));
+    until(&mut ui, "the other files", &|_| fs::read_to_string(root.join("src/main.rs")).unwrap().contains("sums_of"));
+}
+
+#[test]
 fn smoke_code_help_at_every_size() {
     let mut ui = Ui::with_help(COUNTED);
     for size in [vec2(720.0, 460.0), vec2(300.0, 200.0), vec2(1400.0, 900.0)] {
@@ -5524,7 +5841,7 @@ fn smoke_code_help_at_every_size() {
         ui.go(6);
         ui.press(Modifiers::NONE, Key::F2);
         ui.press(Modifiers::NONE, Key::Escape);
-        ui.app.dialog = Some(Dialog::CodeHelp { language: Language::R, trouble: Some("It is not there".into()) });
+        ui.app.dialog = Some(Dialog::CodeHelp { language: Language::R.into(), trouble: Some("It is not there".into()) });
         ui.settle();
         ui.app.dialog = None;
     }

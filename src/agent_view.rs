@@ -1,7 +1,7 @@
 //! The column where you work with agents, and the page where you review what they propose.
 
 use eframe::egui::{
-    self, Align, Align2, Frame, Id, Key, Label, Layout, Modifiers, Panel, Popup, Rect, RichText, ScrollArea, Sense, TextEdit, Ui,
+    self, Align, Align2, Frame, Id, Key, Label, Layout, Modifiers, Panel, Rect, RichText, ScrollArea, Sense, TextEdit, Ui,
     UiBuilder, pos2,
     text::{LayoutJob, TextFormat},
     vec2,
@@ -18,7 +18,7 @@ use crate::memory::Source;
 use crate::document::file_name;
 use crate::help::{Piece, pieces};
 use crate::theme::{self, Icon, Kind, Look, button, describe, icon_button};
-use crate::view::{Action, TOP, Tab, marked_tab, quiet, row, tip};
+use crate::view::{Action, Tab, TOP, list_menu, marked_tab, menu, quiet, row, tip};
 
 const PAD: f32 = 18.0;
 
@@ -121,9 +121,15 @@ fn introduction(app: &App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) 
         ui.label(RichText::new(text).font(theme::prose(19.0)).line_height(Some(27.0)));
         ui.add_space(22.0);
         for link in &app.outside.links {
-            let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
             let (name, text) = (link.client.name(), connect_view::state(link));
             let ready = agent::Agent::ALL.iter().any(|a| a.client() == link.client) && link.program.is_some() && link.state == State::Off;
+            let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), if ready { Sense::click() } else { Sense::hover() });
+            if ready && (response.hovered() || response.has_focus()) {
+                ui.painter().rect_filled(rect.expand2(vec2(8.0, -1.0)), 9.0, look.fill);
+            }
+            if response.clicked() {
+                actions.push(Box::new(|app, ctx| app.ask_an_agent(ctx)));
+            }
             let text = if ready { "Ready to use" } else { text };
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, format!("{name}: {text}")));
             let p = ui.painter();
@@ -135,10 +141,15 @@ fn introduction(app: &App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) 
         ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), egui::Stroke::new(1.0, look.line));
         ui.add_space(16.0);
         let connected = app.outside.links.iter().any(|l| l.state == State::On);
-        // It is there all the time, next to the user's own work, so it does not call for attention.
-        if button(ui, "Connect Agents…", Kind::Plain).clicked() {
-            actions.push(Box::new(|app, ctx| app.run(ctx, Command::ConnectAgents)));
-        }
+        // They are there all the time, next to the user's own work, so they do not call for attention.
+        ui.horizontal(|ui| {
+            for command in [Command::AskAgent, Command::ConnectAgents] {
+                let pressed = if command == Command::AskAgent { button(ui, command.label(), Kind::Plain) } else { quiet(ui, look, command.label()) };
+                if pressed.on_hover_text(tip(command)).clicked() {
+                    actions.push(Box::new(move |app, ctx| app.run(ctx, command)));
+                }
+            }
+        });
         if connected {
             ui.add_space(14.0);
             let text = "Let one work here, or start one in the folder of a project and tell it to use Chevron.";
@@ -231,17 +242,15 @@ fn put_away(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
         return;
     }
     let button = icon_button(ui, Icon::Down, "Other Conversations");
-    Popup::menu(&button).show(|ui| {
+    list_menu(&button, 420.0, |ui| {
         ui.set_min_width(210.0);
-        ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-            for task in rest {
-                let id = task.id;
-                let place = app.elsewhere(task).map(|_| format!("{}  ·  ", name_of(&task.root))).unwrap_or_default();
-                if ui.button(&task.title).on_hover_text(format!("{place}{}  ·  {}", task.who.name(), state(task))).clicked() {
-                    actions.push(Box::new(move |app, ctx| app.go_to_task(ctx, Some(id))));
-                }
+        for task in rest {
+            let id = task.id;
+            let place = app.elsewhere(task).map(|_| format!("{}  ·  ", name_of(&task.root))).unwrap_or_default();
+            if ui.button(&task.title).on_hover_text(format!("{place}{}  ·  {}", task.who.name(), state(task))).clicked() {
+                actions.push(Box::new(move |app, ctx| app.go_to_task(ctx, Some(id))));
             }
-        });
+        }
     });
     button.on_hover_text("Other Conversations");
 }
@@ -576,7 +585,7 @@ fn composer(app: &mut App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) 
                     ui.label(RichText::new(name).font(theme::body(12.0)).color(look.soft));
                 } else {
                     let chosen = quiet(ui, look, name(agents.chosen));
-                    Popup::menu(&chosen).show(|ui| {
+                    menu(&chosen, |ui| {
                         for i in 0..agents.connected.len() {
                             if ui.button(name(i)).clicked() {
                                 actions.push(Box::new(move |app, _| {
