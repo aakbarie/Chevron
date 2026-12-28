@@ -115,10 +115,6 @@ pub fn for_agents(epic: &Item, page: Option<&str>) -> String {
 }
 
 /// What an agent is told to do.
-pub fn plan_it(key: &str) -> String {
-    format!("Use Chevron to plan {key}: read it on the board together with its specification, ask me about what is still open, and then propose tasks for it.")
-}
-
 pub fn write_it(key: &str) -> String {
     format!("Use Chevron to write the specification of {key}: read it on the board, look at the code, ask me what you cannot find there, and then propose {}/{key}{}.md.", board::FOLDER, board::SPEC)
 }

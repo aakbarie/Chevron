@@ -360,24 +360,37 @@ impl App {
             return self.reply_elsewhere(ctx, id);
         }
         let text = self.agents.draft.trim().to_owned();
-        let Some(chosen) = self.agents.connected.get(self.agents.chosen).copied() else { return };
-        let Some((machine, root)) = self.workspace.as_ref().map(|w| (w.machine.clone(), w.root.clone())) else { return };
-        if text.is_empty() {
+        if text.is_empty() || self.agent_at_hand().is_none() || self.workspace.is_none() {
             return;
         }
-        self.agents.draft.clear();
         let current = self.agents.current.filter(|id| self.agents.tasks.iter().any(|t| t.id == *id && matches!(t.who, Who::Inside(_))));
-        let id = match current {
-            Some(id) => id,
-            None => {
-                let title = text.lines().next().unwrap_or_default().to_owned();
-                let id = self.agents.begin(Who::Inside(chosen), machine, root, title);
-                self.agents.current = Some(id);
-                id
-            }
-        };
+        let Some(id) = current.or_else(|| self.begin_here(text.lines().next().unwrap_or_default().to_owned())) else { return };
+        self.agents.draft.clear();
+        self.agents.current = Some(id);
+        self.send(ctx, id, &text, None);
+    }
+
+    /// Start a conversation of its own with this question. What the user is writing at the moment stays where it is.
+    /// Memory Alpha looks for what it is about.
+    pub fn ask_anew(&mut self, ctx: &Context, title: String, text: &str, about: String) -> Option<u64> {
+        let id = self.begin_here(title)?;
+        if self.agents.draft.trim().is_empty() {
+            self.agents.current = Some(id);
+        }
+        self.send(ctx, id, text, Some(about));
+        Some(id)
+    }
+
+    /// A new conversation about the open project, with the agent that is chosen.
+    fn begin_here(&mut self, title: String) -> Option<u64> {
+        let chosen = self.agents.connected.get(self.agents.chosen).copied()?;
+        let (machine, root) = self.workspace.as_ref().map(|w| (w.machine.clone(), w.root.clone()))?;
+        Some(self.agents.begin(Who::Inside(chosen), machine, root, title))
+    }
+
+    fn send(&mut self, ctx: &Context, id: u64, text: &str, about: Option<String>) {
         // The conversation shows what the agent really gets.
-        let clean = self.flow.clean(&text);
+        let clean = self.flow.clean(text);
         let Some(task) = self.agents.task(id) else { return };
         task.entries.push(Entry::You(clean.text.clone()));
         if !clean.left_out.is_empty() {
@@ -385,7 +398,7 @@ impl App {
             task.entries.push(Entry::Step(format!("Left out before sending: {}", together(&what))));
         }
         task.working = true;
-        self.gather(ctx, id, clean.text);
+        self.gather(ctx, id, clean.text, about);
     }
 
     /// Send a question on its way, together with what Memory Alpha adds and where that is from.

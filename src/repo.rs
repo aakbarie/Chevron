@@ -458,6 +458,7 @@ impl App {
                 }
                 self.look_for_projects(ctx);
                 self.planning.next = true;
+                self.planning.next_plan = self.first_wish(&draft);
                 self.open_folder(ctx, path);
             }
             Err(e) => {

@@ -457,11 +457,20 @@ fn smoke_every_screen_at_every_size() {
         ui.settle();
         ui.press(Modifiers::NONE, Key::Escape);
         assert!(ui.app.review.is_none());
-        for dialog in [Dialog::Close(id), Dialog::Quit, Dialog::Conflict(id), Dialog::Create { parent: "x".into(), folder: true, name: String::new() }] {
+        for dialog in [Dialog::Close(id), Dialog::Quit, Dialog::Conflict(id), Dialog::Create { parent: "x".into(), folder: true, name: String::new() }, Dialog::Wish(Default::default()), Dialog::AskWho { plan: Some(Default::default()) }] {
             ui.app.dialog = Some(dialog);
             ui.settle();
             ui.app.dialog = None;
         }
+        // An agent plans, first on an empty board and then with its last words on it.
+        ui.app.plan_with_agent(&ui.ctx.clone(), Default::default());
+        ui.settle();
+        let id = ui.app.planning.planners[0].task;
+        for message in [Message::Step("long ".repeat(200)), Message::Say("Why? ".repeat(200)), Message::Done] {
+            ui.app.hear(&ui.ctx.clone(), id, message);
+            ui.settle();
+        }
+        ui.wait_for(|ui| ui.app.planning.planners[0].stage == crate::planner::Stage::Silent);
     }
 }
 
@@ -3337,6 +3346,186 @@ fn a_plan_from_an_agent_needs_a_yes() {
     assert!(ui.app.planning.plans.is_empty());
 }
 
+/// A plan as an agent sends it: an epic with two tasks, or only tasks for something that is there.
+fn made_up_plan(below: Option<&str>) -> serde_json::Value {
+    use serde_json::json;
+    let task = |id: &str, title: &str, after: &[&str]| json!({ "id": id, "kind": "task", "title": title, "part_of": below.unwrap_or("data"), "done_when": ["It works"], "after": after });
+    let mut items = vec![task("load", "Load the visits", &[]), task("clean", "Clean the visits", &["load"])];
+    if below.is_none() {
+        items.insert(0, json!({ "id": "first", "kind": "milestone", "title": "A first report" }));
+        items.insert(1, json!({ "id": "data", "kind": "epic", "title": "Data", "part_of": "first" }));
+    }
+    json!({ "why": "Data first, as everything needs it.", "items": items })
+}
+
+#[test]
+fn an_agent_plans_and_the_user_only_accepts() {
+    use crate::worker::pretend::{text, tool};
+    let mut ui = Ui::with_worker(|asked, act, say| {
+        assert!(asked.contains("Plan this project for me. This is what I want: A report for three clinics.\n\n"), "{asked}");
+        say(tool("propose_plan", serde_json::json!({})));
+        let answer = act("propose_plan", made_up_plan(None));
+        assert!(answer.contains("It takes the place of this one"), "{answer}");
+        say(text("The plan is on your board."));
+    });
+    ui.make("Flu Watch/README.md", "# Flu Watch\n");
+    let folder = ui.at("Flu Watch");
+    ui.app.open_folder(&ui.ctx.clone(), folder);
+    ui.settle();
+    // What the user is writing to an agent stays there.
+    ui.app.agents.draft = "Something else".into();
+    ui.ctrl(Key::K);
+    ui.typing("A report for three clinics");
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert!(!ui.sees("What should be ready first?") && ui.app.planning.quick.is_empty(), "{:?}", ui.nodes);
+    ui.wait_for(|ui| ui.sees("Add 4 to Board"));
+    ui.answered();
+    assert!(ui.sees("Data first, as everything needs it.") && !ui.sees("Stop"));
+    assert!(!std::path::Path::new(&ui.at("Flu Watch/board")).exists(), "nothing is added yet");
+    assert_eq!((ui.app.agents.current, ui.app.agents.draft.as_str(), ui.app.agents.tasks[0].title.as_str()), (None, "Something else", "Plan Flu Watch"));
+    ui.click("Add 4 to Board");
+    assert!(ui.sees("FW-4 Clean the visits, Waits for FW-3"), "{:?}", ui.nodes);
+    assert!(ui.app.planning.planners.is_empty() && ui.sees("New Task…"));
+}
+
+#[test]
+fn an_agent_that_asks_back_gets_an_answer_and_plans_again() {
+    use crate::worker::pretend::text;
+    let mut ui = Ui::with_worker(|asked, act, say| {
+        let made = |plan| assert!(act("propose_plan", plan).contains("The user will see this"));
+        if asked.ends_with("Per week") {
+            made(made_up_plan(Some("FW-2")));
+        } else if asked.ends_with("Only one") {
+            let mut plan = made_up_plan(Some("FW-2"));
+            plan["items"].as_array_mut().unwrap().pop();
+            made(plan);
+        } else {
+            assert!(asked.contains("Plan FW-2 “Report” for me.\n\nRead it on the board together with its specification"), "{asked}");
+            say(text("Is the report per week or per day?"));
+        }
+    });
+    for (name, text) in [("README.md", "# Flu Watch\n"), ("board/FW-1.md", "---\nkind: milestone\n---\n\n# Spring\n"), ("board/FW-2.md", "---\nkind: epic\npart of: FW-1\n---\n\n# Report\n")] {
+        ui.make(&format!("Flu Watch/{name}"), text);
+    }
+    let folder = ui.at("Flu Watch");
+    ui.app.open_folder(&ui.ctx.clone(), folder);
+    ui.settle();
+    ui.ctrl(Key::K);
+    // A board without tasks says what comes next, and an epic can be planned by itself.
+    assert!(ui.sees("What has to be done for it?") && ui.sees("Plan with Claude Code"));
+    ui.click("Epic Report");
+    ui.click("Ask Claude Code to Plan It");
+    ui.wait_for(|ui| ui.sees("Answer…"));
+    assert!(ui.sees("Is the report per week or per day?"), "{:?}", ui.nodes);
+    ui.click("Answer…");
+    ui.typing("Per week");
+    ui.press(Modifiers::NONE, Key::Enter);
+    ui.wait_for(|ui| ui.sees("Add 2 to Board"));
+    ui.answered();
+    assert!(!ui.sees("Answer…") && !ui.sees("Stop") && ui.app.agents.tasks.len() == 1);
+    // The user wants it to be different. The new plan takes the place of the old one.
+    ui.click("Ask for Changes…");
+    ui.typing("Only one");
+    ui.press(Modifiers::NONE, Key::Enter);
+    ui.wait_for(|ui| ui.sees("Add 1 to Board"));
+    ui.answered();
+    assert!(!ui.sees("Add 2 to Board"));
+    ui.click("Add 1 to Board");
+    assert_eq!(ui.answers(), [Answer::Failed("Your newer plan took its place.".into()), Answer::Accepted]);
+    assert_eq!(ui.item("FW-3").part_of.as_deref(), Some("FW-2"));
+    assert!(!ui.sees("What has to be done for it?"));
+}
+
+#[test]
+fn a_new_project_is_planned_as_soon_as_it_is_there() {
+    let mut ui = Ui::with_worker(|asked, act, _| {
+        assert!(asked.contains("This is what I want: A first report."), "{asked}");
+        assert!(act("read_board", serde_json::json!({})).contains("A first report"), "the milestone is there already");
+        act("propose_plan", made_up_plan(Some("FW-1")));
+    });
+    let create = |ui: &mut Ui, name: &str| {
+        ui.app.run(&ui.ctx.clone(), Command::NewProject);
+        ui.settle();
+        ui.typing(name);
+        if let Some(Dialog::Project(draft)) = &mut ui.app.dialog {
+            draft.goal = "A first report".into();
+        }
+        ui.settle();
+    };
+    create(&mut ui, "Flu Watch");
+    assert!(ui.app.settings.plan_projects);
+    ui.click("Create Project");
+    ui.wait_for(|ui| ui.sees("Add 2 to Board"));
+    ui.answered();
+    ui.click("Add 2 to Board");
+    assert!(ui.sees("FW-3 Clean the visits, Waits for FW-2"), "{:?}", ui.nodes);
+    // Only as long as the user wants that.
+    create(&mut ui, "Rain");
+    ui.click("Claude Code proposes epics and tasks for it");
+    assert!(!ui.app.settings.plan_projects);
+    ui.click("Create Project");
+    assert!(ui.sees("Milestone A first report") && ui.sees("Plan with Claude Code"), "{:?}", ui.nodes);
+    assert_eq!(ui.app.agents.tasks.len(), 1);
+}
+
+#[test]
+fn a_plan_waits_until_the_user_says_who_makes_it() {
+    let mut ui = Ui::with_worker(|_, act, _| _ = act("propose_plan", made_up_plan(None)));
+    let dir = TempDir::new();
+    ui.app.agents.connected.clear();
+    ui.app.outside.computer = Some(crate::connect::tests::made_up(&dir));
+    ui.ctrl(Key::K);
+    ui.typing("A first report");
+    ui.click("Plan with an Agent…");
+    ui.wait_for(|ui| ui.sees("Claude Code"));
+    assert!(ui.sees("Who should plan this?") && ui.app.agents.tasks.is_empty());
+    ui.click("Cancel");
+    assert_eq!(ui.app.planning.quick, "A first report", "nothing that was typed is lost");
+    ui.click("Plan with an Agent…");
+    ui.click("Claude Code");
+    ui.wait_for(|ui| ui.sees("Add 4 to Board"));
+    ui.answered();
+    ui.click("Reject Plan");
+    assert!(ui.sees("What should be ready first?") && ui.app.planning.planners.is_empty());
+}
+
+#[test]
+fn planning_can_be_stopped_and_says_when_it_fails() {
+    let mut ui = Ui::with_worker(|_, _, _| {});
+    let root = ui.dir.0.to_string_lossy().into_owned();
+    ui.app.agents.start = None;
+    ui.ctrl(Key::K);
+    ui.click("Plan with Claude Code");
+    assert!(ui.sees("Stop") && ui.sees("Show Conversation") && !ui.sees("Plan with Claude Code"), "{:?}", ui.nodes);
+    ui.app.plan_with_agent(&ui.ctx.clone(), Default::default());
+    ui.settle();
+    assert_eq!((ui.message(), ui.app.agents.tasks.len()), ("Claude Code is planning this already", 1));
+    ui.click("Stop");
+    assert!(ui.sees("What should be ready first?") && !ui.app.agents.working());
+    // The user does not let agents see this project.
+    ui.app.agents.start = Some(Box::new(|_, _, _, _, _| Err("no".into())));
+    ui.app.settings.closed.push(root);
+    ui.click("Plan with Claude Code");
+    ui.wait_for(|ui| ui.sees("Try Again"));
+    assert!(ui.sees_part("You do not let agents use"), "{:?}", ui.nodes);
+    ui.click("Try Again");
+    ui.wait_for(|ui| ui.sees("Try Again"));
+    assert_eq!(ui.app.planning.planners.len(), 1, "it takes the place of the first");
+    ui.click("Hide");
+    assert!(!ui.sees("Try Again") && ui.sees("What should be ready first?"));
+    // With something on the board, the command asks what comes next.
+    ui.app.planning.quick = "First".into();
+    ui.app.add_quickly(&ui.ctx.clone(), crate::board::Kind::Milestone);
+    ui.settle();
+    ui.app.run(&ui.ctx.clone(), Command::PlanProject);
+    ui.settle();
+    assert!(ui.sees("What comes next?"));
+    ui.typing("Faster");
+    assert!(matches!(&ui.app.dialog, Some(Dialog::Wish(w)) if w.text == "Faster"));
+    ui.click("Cancel");
+    assert!(ui.app.dialog.is_none());
+}
+
 #[test]
 fn an_epic_has_one_page_that_says_what_it_is_for() {
     let mut ui = Ui::with_board(&["kind: epic|Report", "kind: task; part of: FW-1|Plot them", "kind: milestone|Spring"]);
@@ -3361,10 +3550,10 @@ fn an_epic_has_one_page_that_says_what_it_is_for() {
     let board = ui.app.planning.board.clone();
     assert!(board.brief(board.get("FW-2").unwrap()).contains("Clinics see the week on Monday."));
 
+    // A page that is there is not written again.
     ui.app.agents.connected = vec![Agent::Claude];
     ui.settle();
-    ui.click("Ask Claude Code to Plan It");
-    assert!(ui.app.agents.draft.starts_with("Use Chevron to plan FW-1:") && ui.app.agents.tasks.is_empty(), "the user sends it");
+    assert!(ui.sees("Ask Claude Code to Plan It") && !ui.sees("Ask Claude Code to Write It"));
 
     // The same page from the sheet, with what was changed there.
     ui.app.open_card("FW-1");

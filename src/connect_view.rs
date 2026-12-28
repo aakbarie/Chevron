@@ -7,6 +7,7 @@ use crate::app::{App, Dialog};
 use crate::connect::{Client, Link, State};
 use crate::deploy_view::{Reaction, body, buttons, copyable, heading, small};
 use crate::errand_view;
+use crate::planner::Wish;
 use crate::services_view::choice;
 use crate::theme::{self, Kind, Look, button, describe};
 use crate::view::{Action, row};
@@ -74,7 +75,7 @@ pub fn sheet(app: &App, ui: &mut Ui, look: &Look) -> Reaction {
 }
 
 /// Comes up when somebody wants to ask, and nobody may work here yet.
-pub fn who(app: &App, ui: &mut Ui, look: &Look) -> Reaction {
+pub fn who(app: &App, ui: &mut Ui, look: &Look, plan: &Option<Wish>) -> Reaction {
     let mut out = Reaction::Nothing;
     let links = &app.outside.links;
     let there: Vec<_> = Agent::ALL.into_iter().filter_map(|a| Some((a, links.iter().find(|l| l.client == a.client())?.program.as_ref()?))).collect();
@@ -83,14 +84,15 @@ pub fn who(app: &App, ui: &mut Ui, look: &Look) -> Reaction {
         () if there.is_empty() => "Neither Claude Code nor GitHub Copilot was found on this computer. Install one of them and try again.",
         () => "Chevron starts the program that is installed here, and it works with your own account. It gets Chevron's tools and no others. You see each change before it is saved, and you decide.",
     };
-    heading(ui, look, "Who should answer?", text);
+    heading(ui, look, if plan.is_some() { "Who should plan this?" } else { "Who should answer?" }, text);
     ui.add_space(12.0);
     body(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         for (agent, program) in &there {
             let agent = *agent;
             if choice(ui, look, agent.name(), &program.to_string_lossy(), "") {
-                out = Reaction::Do(Box::new(move |app, ctx| app.work_with(ctx, agent)));
+                let plan = plan.clone();
+                out = Reaction::Do(Box::new(move |app, ctx| app.work_with(ctx, agent, plan)));
             }
         }
         if there.iter().any(|t| t.0 == Agent::Copilot) {

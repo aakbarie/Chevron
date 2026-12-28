@@ -19,6 +19,7 @@ use crate::requests_view;
 use crate::server_view;
 use crate::services_view;
 use crate::connect_view;
+use crate::planner_view;
 use crate::flow_view;
 use crate::git::Repository;
 use crate::git_view;
@@ -1219,7 +1220,7 @@ fn dialog(app: &mut App, ctx: &Context) {
     let frame = Frame::NONE.fill(look.card).stroke(Stroke::new(1.0, look.line)).corner_radius(16.0).inner_margin(24.0).shadow(shadow);
     let dimmed = Color32::from_black_alpha(if ctx.theme() == egui::Theme::Dark { 130 } else { 60 });
     let response = Modal::new(Id::unique("dialog")).frame(frame).backdrop_color(dimmed).show(ctx, |ui| {
-        let width = if matches!(dialog, Dialog::Project(_) | Dialog::Share(_) | Dialog::Deploy | Dialog::Left(_) | Dialog::Agents | Dialog::AskWho | Dialog::Card(_) | Dialog::Push(_) | Dialog::Adding(_) | Dialog::Sending(_) | Dialog::Integration(_) | Dialog::Packing(_) | Dialog::Picture(_) | Dialog::CodeHelp { .. }) { 560.0f32 } else { 440.0 };
+        let width = if matches!(dialog, Dialog::Project(_) | Dialog::Share(_) | Dialog::Deploy | Dialog::Left(_) | Dialog::Agents | Dialog::AskWho { .. } | Dialog::Wish(_) | Dialog::Card(_) | Dialog::Push(_) | Dialog::Adding(_) | Dialog::Sending(_) | Dialog::Integration(_) | Dialog::Packing(_) | Dialog::Picture(_) | Dialog::CodeHelp { .. }) { 560.0f32 } else { 440.0 };
         ui.set_width(width.min(ctx.content_rect().width() - 80.0).max(0.0));
         let heading = |ui: &mut Ui, title: &str, text: &str| {
             ui.label(RichText::new(title).font(theme::strong(17.0)));
@@ -1504,7 +1505,12 @@ fn dialog(app: &mut App, ctx: &Context) {
                 Reaction::Close => cancel = true,
                 Reaction::Do(act) => action = Some(act),
             },
-            Dialog::AskWho => match connect_view::who(app, ui, look) {
+            Dialog::Wish(wish) => match planner_view::sheet(app, ui, look, wish) {
+                Reaction::Nothing => {}
+                Reaction::Close => cancel = true,
+                Reaction::Do(act) => action = Some(act),
+            },
+            Dialog::AskWho { plan } => match connect_view::who(app, ui, look, plan) {
                 Reaction::Nothing => {}
                 Reaction::Close => cancel = true,
                 Reaction::Do(act) => action = Some(act),
@@ -1707,7 +1713,19 @@ fn project_fields(app: &mut App, ui: &mut Ui, look: &Look, draft: &mut Draft) ->
     }
     ui.add_space(4.0);
     field(ui, &mut draft.goal, "What should be ready first? This becomes the first milestone.", false);
-    ui.add_space(12.0);
+    if let Some(agent) = app.agent_at_hand().filter(|_| draft.request.is_none()) {
+        ui.add_space(6.0);
+        let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+        let (text, on) = (format!("{agent} proposes epics and tasks for it"), app.settings.plan_projects);
+        theme::write(ui.painter(), line.left_center() + vec2(2.0, 0.0), &text, theme::body(13.5), look.text, line.width() - 60.0);
+        if theme::switch(ui, pos2(line.right() - 19.0, line.center().y), on, &text).on_hover_text("You see the plan on the board, and choose what is added").clicked() {
+            app.settings.plan_projects = !on;
+            app.save_settings(ui.ctx());
+        }
+        ui.add_space(6.0);
+    } else {
+        ui.add_space(12.0);
+    }
 
     // What kind on the left, and exactly what that creates on the right.
     let tall = if ui.ctx().content_rect().height() < 700.0 { 38.0 } else { 48.0 };

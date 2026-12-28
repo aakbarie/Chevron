@@ -358,6 +358,7 @@ impl App {
                 self.look_for_projects(ctx);
                 // A project starts with what it should reach.
                 self.planning.next = true;
+                self.planning.next_plan = self.first_wish(&draft);
                 self.requests.next = draft.request;
                 self.open_folder(ctx, path);
             }

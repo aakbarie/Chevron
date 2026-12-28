@@ -107,6 +107,8 @@ pub struct Settings {
     pub closed: Vec<String>,
     /// Whether tasks for agents start with what Memory Alpha knows.
     pub use_memory: bool,
+    /// Whether an agent plans a new project as soon as it is there.
+    pub plan_projects: bool,
     /// The agents that the user wants to work in the window.
     pub inside: Vec<Agent>,
     /// Agents that run somewhere else. The keys are never in this file.
@@ -153,6 +155,7 @@ impl Default for Settings {
             projects: Vec::new(),
             closed: Vec::new(),
             use_memory: true,
+            plan_projects: true,
             inside: Vec::new(),
             elsewhere: Vec::new(),
             tested: Vec::new(),

@@ -12,7 +12,9 @@ use crate::board::{self, Board, Idea, Item, Kind, State};
 use crate::explorer::name_of;
 use crate::history::Decision;
 use crate::mail::{Answer, Letter, What};
+use crate::machine::Machine;
 use crate::memory::same_path;
+use crate::planner::{Planner, Stage, Wish};
 use crate::services::leave_out;
 #[cfg(test)]
 use crate::places::bin_for_tests as to_bin;
@@ -38,6 +40,10 @@ pub struct Planning {
     pub next: bool,
     /// And this item, as soon as the board is there.
     pub next_card: Option<String>,
+    /// What an agent should plan there.
+    pub next_plan: Option<Wish>,
+    /// Conversations that a plan for this project should come from.
+    pub planners: Vec<Planner>,
     loaded: bool,
     looking: bool,
     /// Something changed during the last look.
@@ -140,6 +146,7 @@ impl App {
             planning.loaded = false;
             planning.only = None;
             planning.quick.clear();
+            planning.planners.clear();
             self.watch_open_boards();
         }
         let planning = &mut self.planning;
@@ -335,6 +342,14 @@ impl App {
             self.tell(ctx, format!("{} proposes a plan{place}. It is on the board.", letter.agent));
         }
         self.call_the_user(ctx);
+        if let Some(task) = self.talk_of(&letter) {
+            // A conversation has one plan at a time: the latest one, which says everything.
+            let older: Vec<usize> = self.planning.plans.iter().enumerate().filter(|(_, p)| p.letter.by == letter.by && same_path(&p.letter.root, &letter.root)).map(|(i, _)| i).collect();
+            let ids: Vec<String> = older.into_iter().rev().map(|i| self.planning.plans.remove(i).letter.id).collect();
+            self.answer(ctx, &ids, &Answer::Failed("Your newer plan took its place.".into()));
+            let room = self.room_of(&Machine::Local, &letter.root).unwrap_or(self.rooms.front());
+            self.within(room, |app| app.planning.planners.iter_mut().filter(|p| p.task == task).for_each(|p| p.stage = Stage::Proposed));
+        }
         self.planning.plans.push(Plan { chosen: vec![true; ideas.len()], ideas, letter });
     }
 
@@ -348,6 +363,9 @@ impl App {
         let Some(at) = self.planning.plans.iter().position(|p| p.letter.id == id) else { return };
         let plan = self.planning.plans.remove(at);
         let ids = [plan.letter.id.clone()];
+        // Whatever was asked for has been decided.
+        let from = self.talk_of(&plan.letter);
+        self.planning.planners.retain(|p| Some(p.task) != from);
         if !accept || !plan.chosen.contains(&true) {
             self.remember_plan(ctx, &plan.letter, &plan.ideas, &plan.chosen, Decision::Rejected);
             return self.answer(ctx, &ids, &Answer::Rejected);

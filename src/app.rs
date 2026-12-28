@@ -35,6 +35,7 @@ use crate::errand::{self, Errands, Meeting, Packing};
 use crate::explorer::{Done, Explorer, Item, Picker, Preview, Which};
 use crate::network::Network;
 use crate::places::Place;
+use crate::planner::Wish;
 use crate::planning::{Card, Planning};
 use crate::repo::{self, Happened, Repo};
 use crate::project::{Draft, app_folder};
@@ -221,9 +222,11 @@ pub enum Dialog {
     Deploy,
     /// What left this computer, newest first.
     Left(Vec<dataflow::Entry>),
+    /// Nobody may work here yet, so the user says who should. What they wanted planned waits for that.
+    AskWho { plan: Option<Wish> },
+    /// What an agent should plan next.
+    Wish(Wish),
     /// Connects agents that are started elsewhere.
-    /// Nobody may work here yet, so the user says who should.
-    AskWho,
     Agents,
     /// Something on the board.
     Card(Box<Card>),
@@ -380,6 +383,8 @@ pub enum Event {
     Again { desk: Desk, files: Vec<Again> },
     /// One of our own changes is saved, and what to say about it.
     BoardSaved(Result<Option<String>, String>),
+    /// An agent that should plan has finished, and these are all letters there are.
+    PlannerDone { task: u64, letters: Vec<Letter> },
     Linked { client: Client, result: Result<(), String>, links: Vec<Link> },
 }
 
@@ -520,6 +525,7 @@ commands! {
     ShowGuide "Show or Hide Guide" key(CTRL_SHIFT, Key::U);
     ShowApp "Show or Hide App" key(CTRL_SHIFT, Key::A);
     ShowBoard "Show or Hide Board" key(CTRL, Key::K);
+    PlanProject "Plan with an Agent…" None;
     NewTask "New Task…" key(CTRL, Key::T);
     BringProjects "Add Projects from Azure DevOps, TeamDynamix or Wrike…" None;
     ConnectPlan "Connect a Plan to This Board…" None;
@@ -663,8 +669,8 @@ impl App {
                 self.handle(ctx, event);
             } else if let Event::Folder { .. } = event {
                 // What to show first there goes along, as another project may be in front by now.
-                let next = self.within(room, |app| (std::mem::take(&mut app.planning.next), app.planning.next_card.take()));
-                (self.planning.next, self.planning.next_card) = next;
+                let next = self.within(room, |app| (std::mem::take(&mut app.planning.next), app.planning.next_card.take(), app.planning.next_plan.take()));
+                (self.planning.next, self.planning.next_card, self.planning.next_plan) = next;
                 self.handle(ctx, event);
             } else {
                 self.within(room, |app| app.handle(ctx, event));
@@ -683,6 +689,7 @@ impl App {
     /// What goes on in one project, whether it is in front or not.
     pub fn follow_project(&mut self, ctx: &Context) {
         self.follow_deploy(ctx);
+        self.follow_planners(ctx);
         for session in &mut self.sessions {
             if session.poll() {
                 ctx.request_repaint();
@@ -698,7 +705,7 @@ impl App {
         match event {
             Event::Folder { machine, result: Ok(root) } => self.enter(ctx, machine, root),
             Event::Folder { result: Err(e), .. } => {
-                (self.planning.next, self.planning.next_card, self.requests.next) = (false, None, None);
+                (self.planning.next, self.planning.next_card, self.planning.next_plan, self.requests.next) = (false, None, None, None);
                 self.fail(ctx, format!("Could not open the folder: {e}"));
             }
             Event::Listed { machine, dir, result } => {
@@ -765,6 +772,7 @@ impl App {
             Event::Chain(what) => self.chain_happened(ctx, what),
             Event::Server(what) => self.server_happened(ctx, what),
             Event::BoardSaved(result) => self.finish_saving_board(ctx, result),
+            Event::PlannerDone { task, letters } => self.finish_planner(ctx, task, letters),
             Event::Links(links) => {
                 self.outside.links = links;
                 self.choose_agents();
@@ -863,7 +871,7 @@ impl App {
 
     /// Open a folder. The project that is open already goes on in its own tab.
     pub fn enter(&mut self, ctx: &Context, machine: Machine, root: String) {
-        let next = (std::mem::take(&mut self.planning.next), self.planning.next_card.take());
+        let (board, card, plan) = (std::mem::take(&mut self.planning.next), self.planning.next_card.take(), self.planning.next_plan.take());
         match self.room_of(&machine, &root) {
             Some(room) if room != self.rooms.front() => self.go_to(ctx, room),
             known => {
@@ -879,9 +887,12 @@ impl App {
                 self.remember_projects();
             }
         }
-        if next.0 {
-            self.planning.next_card = next.1;
+        if board {
+            self.planning.next_card = card;
             self.show_board(ctx);
+        }
+        if let Some(wish) = plan {
+            self.plan_with_agent(ctx, wish);
         }
         if let Some(id) = self.requests.next.take() {
             self.place_request(ctx, &id);
@@ -1616,6 +1627,7 @@ impl App {
             Command::Pull => self.pull(ctx),
             Command::Push => self.push(ctx),
             Command::NewTask => self.offer_card(ctx, Kind::Task),
+            Command::PlanProject => self.offer_plan(ctx),
             Command::ShowMemory if self.memory.shown => self.back(),
             Command::ShowMemory => self.show_memory(ctx),
             Command::AddProjects if self.memory_is_on() => self.pick = Some(Pick::Projects),

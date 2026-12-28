@@ -235,6 +235,7 @@ impl Server {
              - Data files and results are never available, by design. Ask the user about their structure instead.\n\
              - {LEFT_OUT} stands for a password, a key or a number that points at a person. Lines with it stay exactly as they are.\n\
              - read_board shows the plan. Take a task with take_task before you work on it, so that nobody else starts it too. Only the user adds to the board, through propose_plan, and says that something is done.\n\
+             - If the user asks for more than one change can hold, and the board has no tasks for it, send the milestones, epics and tasks with propose_plan first. The user accepts them, and then you start with the first task.\n\
              - A task comes with earlier proposals for it. Do not propose again what the user rejected, unless they ask.\n\
              - The specification of an epic comes with its tasks. Build what it says, and nothing it leaves out. Ask the user about what is still open, and propose a change to the page if it turns out wrong.\n\
              - search_memory finds what the user's other projects and notes know. Look there before solving something from scratch.",
@@ -534,7 +535,11 @@ impl Server {
         if let Some(why) = board::problem(&self.board(), &ideas) {
             return Err(why);
         }
-        self.post(to, given, What::Plan { ideas })
+        let mut said = self.post(to, given, What::Plan { ideas })?;
+        if self.by.is_some() {
+            said.push("If the user wants it to be different, send the whole plan again. It takes the place of this one.".into());
+        }
+        Ok(said)
     }
 
     fn take_task(&self, to: &To, given: &Value) -> Said {

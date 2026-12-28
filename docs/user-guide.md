@@ -169,7 +169,25 @@ Later, the page of the request shows how far the tasks for each requirement are.
 
 Agents see the tasks and the requirements. If a requirement quotes somebody, reword it before you approve it. Newer rules refuse the approval until you do.
 
-## How to plan the work
+## How to let an agent plan the work
+
+You say what you want, and an agent proposes the milestones, epics and tasks.
+
+1. On the left, select **Board**.
+2. If the board is empty, type what should be ready first. Then select the blue button that begins with "Plan with".
+3. If Chevron asks who should plan this, select Claude Code or GitHub Copilot.
+4. Wait for the plan. The board shows what the agent is doing.
+5. Untick what you don't want, and select the blue button that adds the rest to the board.
+
+   ![A plan from Claude Code on the board, with a tick beside each milestone, epic and task](images/plan.png)
+
+Nothing is added before the last step. To get a different plan, select **Ask for Changes…** and say what should be different.
+
+If the board has tasks already, select **Plan…** at the top. To plan only one milestone or epic, select it first.
+
+A new project is planned as soon as you create it, if an agent works in Chevron already. To plan it yourself, turn the switch off in the New Project window.
+
+## How to plan the work yourself
 
 1. On the left, select **Board**.
 2. Type a task into **Add a task…** and press Enter.

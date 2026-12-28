@@ -21,6 +21,7 @@ use crate::history;
 use crate::integrations;
 use crate::mail::{Answer, Letter, What};
 use crate::oauth;
+use crate::planner::Wish;
 use crate::project::{Draft, Kind};
 use crate::running::Starting;
 use crate::server::{Door, Question, Spot};
@@ -522,6 +523,66 @@ const SCENES: &[(&str, Step, f64)] = &[
         app.run(ctx, Command::LightAppearance);
         ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(720.0, 460.0)));
     }, 0.9),
+    // An agent plans. It is pretend: nothing is started, and its answers are made up.
+    ("BP0-plan-start", |app, ctx| {
+        demo_board();
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1280.0, 800.0)));
+        app.dialog = None;
+        app.run(ctx, Command::LightAppearance);
+        (app.settings.show_agents, app.settings.show_files) = (false, true);
+        app.agents = Default::default();
+        app.agents.connected = vec![Agent::Claude];
+        app.planning.next = true;
+        std::fs::create_dir_all(in_demo("Apps/Clinic Report")).expect("the demo can be written");
+        std::fs::write(in_demo("Apps/Clinic Report/README.md"), "# Clinic Report\n\nShows how many people visit the clinics with the flu.\n").expect("the demo can be written");
+        app.open_folder(ctx, in_demo("Apps/Clinic Report"));
+    }, 2.5),
+    ("BP1-plan-under-way", |app, ctx| {
+        app.plan_with_agent(ctx, Wish { text: "A first report for three clinics".into(), part: None });
+        let id = app.agents.tasks[0].id;
+        app.hear(ctx, id, Message::Step("Read README.md".into()));
+        app.hear(ctx, id, Message::Step("Searched Memory Alpha for “weekly report for clinics”".into()));
+    }, 0.8),
+    ("BP2-plan-under-way-dark", |app, ctx| app.run(ctx, Command::DarkAppearance), 0.6),
+    ("BP3-plan-question-dark", |app, ctx| {
+        let id = app.agents.tasks[0].id;
+        app.hear(ctx, id, Message::Say("Before I plan this: should the report show every clinic on its own, or all three in one picture? Both are possible with the data that the README describes.".into()));
+        app.hear(ctx, id, Message::Done);
+    }, 0.8),
+    ("BP4-plan-question", |app, ctx| app.run(ctx, Command::LightAppearance), 0.6),
+    ("BP5-plan-proposed", |app, ctx| {
+        let task = &app.agents.tasks[0];
+        let letter = Letter { by: Some(task.token.clone()), root: task.root.clone(), ..made_up_plan() };
+        app.receive(ctx, vec![letter]);
+    }, 0.8),
+    ("BP6-plan-proposed-small", |_, ctx| ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(720.0, 460.0))), 0.9),
+    ("BP7-milestones-only", |app, ctx| {
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1280.0, 800.0)));
+        app.planning.plans.clear();
+        app.planning.planners.clear();
+        std::fs::create_dir_all(in_demo("Apps/Only A Goal/board")).expect("the demo can be written");
+        std::fs::write(in_demo("Apps/Only A Goal/board/OA-1.md"), "---\nkind: milestone\n---\n\n# A first report for three clinics\n").expect("the demo can be written");
+        app.planning.next = true;
+        app.open_folder(ctx, in_demo("Apps/Only A Goal"));
+    }, 2.5),
+    ("BP8-milestones-only-dark", |app, ctx| app.run(ctx, Command::DarkAppearance), 0.6),
+    ("BP9-plan-next", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        app.planning.next = true;
+        app.open_folder(ctx, in_demo("Apps/Flu Report"));
+    }, 2.5),
+    ("BPA-plan-next-sheet", |app, ctx| app.offer_plan(ctx), 0.8),
+    ("BPB-epic", |app, _| {
+        app.dialog = None;
+        app.planning.only = Some("FR-3".into());
+    }, 0.7),
+    ("BPC-new-project", |app, _| app.dialog = Some(Dialog::Project(flu_season(Kind::R))), 0.8),
+    ("BPD-new-project-small", |_, ctx| ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(720.0, 460.0))), 0.9),
+    ("BPE-board-small", |app, _| {
+        app.dialog = None;
+        app.planning.only = None;
+        app.settings.show_files = false;
+    }, 0.8),
     // Git is never started here. What the page shows is made up.
     ("C0-choose-a-file", |app, ctx| {
         demo_board();
@@ -864,7 +925,7 @@ const SCENES: &[(&str, Step, f64)] = &[
         app.outside.links = made_up_links();
         app.choose_agents();
     }, 1.2),
-    ("H0a-who-should-answer", |app, _| app.dialog = Some(Dialog::AskWho), 0.8),
+    ("H0a-who-should-answer", |app, _| app.dialog = Some(Dialog::AskWho { plan: None }), 0.8),
     ("H0b-who-dark", |app, ctx| app.run(ctx, Command::DarkAppearance), 0.6),
     ("H1-connect-agents", |app, ctx| {
         app.run(ctx, Command::LightAppearance);
@@ -1164,7 +1225,7 @@ const SCENES: &[(&str, Step, f64)] = &[
     ("N4-specification-dark", |app, ctx| {
         app.run(ctx, Command::DarkAppearance);
         app.agents.connected = vec![Agent::Claude];
-        app.say_to_agent(ctx, crate::spec::plan_it("FR-4"));
+        app.say_to_agent(ctx, crate::spec::write_it("FR-4"));
     }, 0.9),
     ("N5-epic-dark", |app, _| {
         app.planning.shown = true;

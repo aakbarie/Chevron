@@ -65,6 +65,8 @@ mod outside;
 mod overview;
 mod overview_view;
 mod places;
+mod planner;
+mod planner_view;
 mod planning;
 mod project;
 mod prose;

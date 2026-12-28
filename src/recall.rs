@@ -20,6 +20,8 @@ const FRESH: f64 = 60.0;
 pub struct Asked {
     task: u64,
     text: String,
+    /// What to look for, if the text says more than that.
+    about: Option<String>,
     /// How often its task had been stopped by then.
     stops: usize,
 }
@@ -252,9 +254,9 @@ impl App {
     // ---- For agents
 
     /// Find what an agent should know, then pass the question on.
-    pub fn gather(&mut self, ctx: &Context, task: u64, text: String) {
+    pub fn gather(&mut self, ctx: &Context, task: u64, text: String, about: Option<String>) {
         let stops = self.agents.task(task).map_or(0, |t| t.stops);
-        self.memory.asked.push_back(Asked { task, text, stops });
+        self.memory.asked.push_back(Asked { task, text, about, stops });
         self.gather_next(ctx);
     }
 
@@ -283,7 +285,7 @@ impl App {
             let index = self.memory.index.clone();
             let allowed = open_places(&self.settings);
             self.quietly(ctx, move || {
-                let mut sources = index.gather(&asked.text, &root, &allowed);
+                let mut sources = index.gather(asked.about.as_ref().unwrap_or(&asked.text), &root, &allowed);
                 sources.retain(|s| !known.contains(&s.path));
                 let named = |p: &Place| first && allowed(p);
                 let projects = memory::others(&index, &root, named).len();

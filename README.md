@@ -427,17 +427,28 @@ An older req_auto has no checks. Then the page only shows what was drafted.
 Each project has a board with milestones, epics and tasks. It is made for work that you share with agents.
 
 - A **milestone** is a result that people can use, with a date if you like. An **epic** is a part of the work. A **task** is what one person or agent does in one go, and it says how to tell that it is finished.
-- The plan starts with the project. "What should be ready first?" in the New Project window becomes the first milestone, and the board opens.
+- The plan starts with the project. "What should be ready first?" in the New Project window becomes the first milestone, and the board opens. An agent that you have switched on proposes the epics and tasks for it right away, unless you switch that off in the same window.
 - Add a task in the first column, or press Ctrl+T. Drag tasks from column to column.
 
-**One page for each epic.** Choose an epic and press **Write Specification**. The page asks what the epic is for, what it does, what it leaves out and what is still open. An agent gets the page with every task of the epic, and is told to ask you about questions without an answer. **Ask Claude Code to Plan It** puts the request in the agents' column, and you send it. An agent can propose the page as well. It is a Markdown file such as `board/FS-3-spec.md`.
+**Let an agent plan.** You say what you want in one sentence, or nothing at all, and accept what comes back.
 
-**With an agent.** Tell a connected agent to plan the project, or copy the words for it from an empty board or a task.
+| What you want planned | Where |
+| --- | --- |
+| A project with an empty board, or with milestones but no tasks | **Plan with Claude Code** on the board |
+| One milestone or epic | Choose it, then **Ask Claude Code to Plan It** |
+| What comes next | **Plan…** at the top of the board, or the command **Plan with an Agent…** |
 
-1. It reads the project and proposes a plan. You tick what you want, and only that goes on the board.
-2. It takes a task. Nobody else can take the same one, and a task that waits for another one can't start.
-3. Its changes arrive together under the name of the task. The task's page shows what it says about its progress.
-4. It hands the task over in the **Review** column. Only you can move it to **Done**.
+This starts a conversation of its own, and the board shows how far the agent is. It reads the README, the code, the board and what Memory Alpha knows, and sends one plan. Untick what you don't want, then press **Add … to Board**. Nothing is on the board before that. **Ask for Changes…** leads to the conversation, and the new plan takes the place of the old one. If the agent has a question instead of a plan, the question is on the board. The first time, Chevron asks which agent should do it.
+
+**One page for each epic.** Choose an epic and press **Write Specification**. The page asks what the epic is for, what it does, what it leaves out and what is still open. An agent gets the page with every task of the epic, and is told to ask you about questions without an answer. **Ask Claude Code to Write It** puts a request for the page in the agents' column, and you send it. It is a Markdown file such as `board/FS-3-spec.md`.
+
+**Work on a task with an agent.** Tell a connected agent which one. The page of a task has the words for it.
+
+1. It takes the task. Nobody else can take the same one, and a task that waits for another one can't start.
+2. Its changes arrive together under the name of the task. The task's page shows what it says about its progress.
+3. It hands the task over in the **Review** column. Only you can move it to **Done**.
+
+Agents that you start elsewhere can propose plans, too. The tests for all of this use a pretend agent with Chevron's real tools. No real agent has planned a project in them.
 
 **The files.** Every item is a small Markdown file in the project's `board` folder, such as `board/FS-4.md`. The board therefore goes along when you share the project or push it to GitHub, and people without Chevron can read it. It stays behind when you deploy an app.
 

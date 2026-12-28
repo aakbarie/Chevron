@@ -12,6 +12,8 @@ use crate::board::{Board, Item, Kind, State};
 use crate::deploy_view::{Reaction, body, buttons, copyable, small};
 use crate::errand_view;
 use crate::memory_view::plural;
+use crate::planner::Wish;
+use crate::planner_view;
 use crate::planning::Card;
 use crate::rooms_view;
 use crate::services::count_waiting;
@@ -43,14 +45,20 @@ pub fn page(app: &mut App, ui: &mut Ui) {
             ui.spacing_mut().item_spacing.y = 0.0;
             heading(app, ui, look, &board, &mut actions);
             plans(app, ui, look, &board, &mut actions);
+            planner_view::progress(app, ui, look, &board, &mut actions);
             for at in app.plans_here() {
                 plan(app, ui, look, at, &mut actions);
             }
             if board.items.is_empty() {
-                start(app, ui, look, &mut actions);
+                if !planner_view::comes(app) {
+                    planner_view::start(app, ui, look, &mut actions);
+                }
             } else {
                 milestones(app, ui, look, &board, &mut actions);
                 epics(app, ui, look, &board, &mut actions);
+                if planner_view::needs_tasks(app, &board) {
+                    planner_view::offer(app, ui, look, &mut actions);
+                }
                 ScrollArea::horizontal().id_salt(rooms_view::own(app, "columns")).auto_shrink([false, true]).show(ui, |ui| columns(app, ui, look, &board, &mut actions));
             }
             ui.add_space(28.0);
@@ -68,7 +76,9 @@ fn heading(app: &App, ui: &mut Ui, look: &Look, board: &Board, actions: &mut Vec
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 92.0), Sense::hover());
     let mut right = row(ui, Rect::from_min_size(pos2(rect.left(), rect.top() + 22.0), vec2(rect.width(), 40.0)), Layout::right_to_left(Align::Center));
     if !board.items.is_empty() {
-        if button(&mut right, "New Task…", Style::Main).clicked() {
+        // One thing at a time: a plan comes first.
+        let first = if planner_view::needs_tasks(app, board) || planner_view::waits(app) { Style::Plain } else { Style::Main };
+        if button(&mut right, "New Task…", first).clicked() {
             actions.push(Box::new(|app, ctx| app.offer_card(ctx, Kind::Task)));
         }
         right.add_space(4.0);
@@ -76,6 +86,9 @@ fn heading(app: &App, ui: &mut Ui, look: &Look, board: &Board, actions: &mut Vec
             if quiet(&mut right, look, &format!("New {}…", kind.name())).clicked() {
                 actions.push(Box::new(move |app, ctx| app.offer_card(ctx, kind)));
             }
+        }
+        if quiet(&mut right, look, "Plan…").on_hover_text("Let an agent propose what comes next").clicked() {
+            actions.push(Box::new(|app, ctx| app.offer_plan(ctx)));
         }
     }
     let limit = right.min_rect().left() - rect.left() - 12.0;
@@ -146,68 +159,22 @@ fn plans(app: &mut App, ui: &mut Ui, look: &Look, board: &Board, actions: &mut V
     });
 }
 
-/// What agents are told, for as long as they are started elsewhere.
-const PLAN_IT: &str = "Use Chevron to plan this project: read the README and the code, then propose milestones, epics and tasks.";
-
+/// What an agent is told that was started elsewhere.
 pub fn work_on(key: &str) -> String {
     format!("Use Chevron to work on {key}: take the task, propose the changes for it, and hand it over for review.")
-}
-
-/// An empty board asks only one question.
-fn start(app: &mut App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) {
-    ui.add_space(18.0);
-    ui.scope(|ui| {
-        ui.set_max_width(560.0);
-        ui.label(RichText::new("What should be ready first?").font(theme::prose(24.0)));
-        ui.add_space(6.0);
-        ui.add(Label::new(RichText::new("That is your first milestone. Break it down into tasks yourself, or let an agent propose a plan.").font(theme::body(13.5)).color(look.soft)).wrap());
-        ui.add_space(16.0);
-        let hint = RichText::new("Such as: a first version that my team can try").color(look.soft);
-        let input = ui.add(TextEdit::singleline(&mut app.planning.quick).hint_text(hint).font(theme::body(15.0)).margin(Margin::symmetric(12, 9)).desired_width(f32::INFINITY));
-        if std::mem::take(&mut app.planning.focus) {
-            input.request_focus();
-        }
-        let enter = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-        ui.add_space(12.0);
-        let ready = !app.planning.quick.trim().is_empty();
-        if ui.add_enabled_ui(ready, |ui| button(ui, "Create Milestone", Style::Main)).inner.clicked() || enter && ready {
-            actions.push(Box::new(|app, ctx| app.add_quickly(ctx, Kind::Milestone)));
-        }
-        ui.add_space(34.0);
-        ui.label(RichText::new("Or say this to an agent").font(theme::body(12.5)).color(look.soft));
-        ui.add_space(6.0);
-        if copyable(ui, look, "instruction", PLAN_IT) {
-            ui.ctx().copy_text(PLAN_IT.into());
-        }
-        ui.add_space(8.0);
-        ui.add(Label::new(RichText::new("It has to be connected, and started in the folder of this project. You see the plan here before anything is added.").font(theme::body(12.5)).color(look.soft)).wrap());
-        if board_is_free(app) {
-            ui.add_space(26.0);
-            ui.label(RichText::new("Or use a plan that exists already").font(theme::body(12.5)).color(look.soft));
-            ui.add_space(8.0);
-            if button(ui, "Connect a Plan…", Style::Plain).on_hover_text("From Azure DevOps, TeamDynamix or Wrike").clicked() {
-                actions.push(Box::new(|app, ctx| app.connect_plan(ctx)));
-            }
-        }
-    });
-}
-
-fn board_is_free(app: &App) -> bool {
-    app.planning.board.sources.is_empty()
 }
 
 // ---- A plan from an agent
 
 fn plan(app: &mut App, ui: &mut Ui, look: &Look, at: usize, actions: &mut Vec<Action>) {
+    let talk = app.planning.plans.get(at).and_then(|p| app.talk_of(&p.letter));
     let Some(plan) = app.planning.plans.get_mut(at) else { return };
     let id = plan.letter.id.clone();
     let frame = Frame::NONE.fill(look.side).corner_radius(14.0).inner_margin(Margin::symmetric(18, 14));
     frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
-        let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
         let chosen = plan.chosen.iter().filter(|c| **c).count();
-        let mut right = row(ui, line, Layout::right_to_left(Align::Center));
-        right.spacing_mut().item_spacing.x = 8.0;
+        let (line, mut right) = planner_view::top(ui);
         if right.add_enabled_ui(chosen > 0, |ui| button(ui, &format!("Add {chosen} to Board"), Style::Main)).inner.clicked() {
             let id = id.clone();
             actions.push(Box::new(move |app, ctx| app.decide_plan(ctx, &id, true)));
@@ -216,7 +183,12 @@ fn plan(app: &mut App, ui: &mut Ui, look: &Look, at: usize, actions: &mut Vec<Ac
             let id = id.clone();
             actions.push(Box::new(move |app, ctx| app.decide_plan(ctx, &id, false)));
         }
-        let limit = right.min_rect().left() - line.left() - 24.0;
+        if let Some(talk) = talk
+            && quiet(&mut right, look, "Ask for Changes…").on_hover_text("Say what should be different. The new plan takes the place of this one.").clicked()
+        {
+            actions.push(Box::new(move |app, ctx| app.answer_agent(ctx, talk)));
+        }
+        let limit = planner_view::beside(line, &right);
         ui.painter().circle_filled(line.left_center() + vec2(4.0, 0.0), 3.5, look.spark);
         theme::write(ui.painter(), line.left_center() + vec2(16.0, 0.0), &format!("{} proposes a plan", plan.letter.agent), theme::strong(14.0), look.text, limit);
         if !plan.letter.why.is_empty() {
@@ -439,6 +411,11 @@ fn epics(app: &App, ui: &mut Ui, look: &Look, board: &Board, actions: &mut Vec<A
             if quiet(ui, look, &format!("Edit {}…", item.kind.name())).clicked() {
                 actions.push(Box::new(move |app, _| app.open_card(&key)));
             }
+            let label = app.agent_at_hand().map_or("Ask an Agent to Plan It…".into(), |a| format!("Ask {a} to Plan It"));
+            if quiet(ui, look, &label).on_hover_text("You see the tasks here first, and choose what is added").clicked() {
+                let part = Some(item.key.clone());
+                actions.push(Box::new(move |app, ctx| app.plan_with_agent(ctx, Wish { part, ..Default::default() })));
+            }
             if quiet(ui, look, "Show Everything").clicked() {
                 actions.push(Box::new(|app, _| app.planning.only = None));
             }
@@ -472,11 +449,12 @@ fn specification(app: &App, ui: &mut Ui, look: &Look, board: &Board, epic: &Item
         if quiet(ui, look, if page.is_some() { "Open Specification" } else { "Write Specification" }).clicked() {
             actions.push(Box::new(move |app, ctx| app.open_spec(ctx, &key)));
         }
-        let agent = app.agent_at_hand();
-        let (what, words) = if written { ("Plan It", spec::plan_it(&epic.key)) } else { ("Write It", spec::write_it(&epic.key)) };
-        let label = agent.map_or_else(|| "Copy the Request for an Agent".into(), |a| format!("Ask {a} to {what}"));
-        if quiet(ui, look, &label).on_hover_text(&words).clicked() {
-            actions.push(Box::new(move |app, ctx| app.say_to_agent(ctx, words)));
+        if !written {
+            let words = spec::write_it(&epic.key);
+            let label = app.agent_at_hand().map_or_else(|| "Copy the Request for an Agent".into(), |a| format!("Ask {a} to Write It"));
+            if quiet(ui, look, &label).on_hover_text(&words).clicked() {
+                actions.push(Box::new(move |app, ctx| app.say_to_agent(ctx, words)));
+            }
         }
     });
 }
