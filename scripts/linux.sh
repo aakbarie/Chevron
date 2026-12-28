@@ -4,6 +4,7 @@
 #   scripts/linux.sh            run the smoke and regression tests, then build
 #   scripts/linux.sh test       only run the tests
 #   scripts/linux.sh build      only build
+#   scripts/linux.sh projects   create new projects in Rust, then build and test them (loads libraries from crates.io)
 #   scripts/linux.sh uat        photograph every screen into uat/ (uses Xvfb without a display)
 #   scripts/linux.sh install    build and install for the current user, under ~/.local
 #
@@ -19,7 +20,7 @@ cd "$(dirname "$0")/.."
 run_tests() {
     local log=target/linux-tests.log failed=0
     cargo test --workspace --no-run
-    timeout 900 cargo test --workspace --no-fail-fast 2>&1 | tee "$log" || failed=1
+    timeout 900 cargo test --workspace --no-fail-fast "$@" 2>&1 | tee "$log" || failed=1
     [ "$failed" = 0 ] && return
     # GitHub shows lines like these beside the run, for everybody who can see the repository.
     if [ -n "${GITHUB_ACTIONS:-}" ]; then
@@ -37,6 +38,10 @@ for step in "$@"; do
         ;;
     build)
         cargo build --release
+        ;;
+    projects)
+        rustup target add wasm32-unknown-unknown
+        run_tests -- --ignored a_new_app_works a_new_rust_program_works tests_with_cargo rust_reads_code
         ;;
     uat)
         cargo build --features shot

@@ -1,12 +1,12 @@
 # How to Use Chevron
 
-Chevron is an editor for R and Python. You write and run code in it, and coding agents can work beside you. Nothing that an agent writes is saved before you have accepted it.
+Chevron is an editor for R, Python and Rust. You write and run code in it, and coding agents can work beside you. Nothing that an agent writes is saved before you have accepted it.
 
 ## What you need
 
 - Windows 10 or 11, a Mac, or Linux
 - R or Python, if you want to run code. Requests need R as well.
-- Rust and R, if you want to build a scientific app. Rust needs no administrator.
+- Rust, if you want to write a program in it. A scientific app needs R as well. Rust needs no administrator.
 - Git, if you want to work with GitHub
 - Claude Code or GitHub Copilot with an account of your own, if you want to work with an agent
 
@@ -216,6 +216,20 @@ Memory Alpha is best for a question, such as how you handled something before. F
 
 4. Select **Deploy**. At first, only you can open the result.
 
+## How to write a program in Rust
+
+1. Select **New Project…** and the kind **Rust Program**. Type a name, and select **Create Project**.
+2. On the left, select **App**.
+
+   ![The page App with the parts Code and Program, and the sentence: All 2 tests pass](images/rust.png)
+
+3. If the page offers **Get Rust**, select it, and follow the page that opens in your browser. Then come back to Chevron.
+4. Select **Check**. Wait for the sentence that says whether the tests pass. If one fails, select the line beside it to go there.
+5. Select **Run**. The terminal below shows what the program prints.
+6. To give the program to somebody else, select **Build for Others**. The page then says where it is.
+
+If you have a project in Rust already, open its folder. The page **App** is there as well.
+
 ## How to turn research into an app
 
 Use this when a calculation in R should become a page or a program for other people. One version of it stays right: the one in R.
@@ -225,7 +239,7 @@ Use this when a calculation in R should become a page or a program for other peo
 
    ![The page App, with Research, Core, App and Shared Data below each other](images/app.png)
 
-3. If the page offers **Get Rust**, select it, and follow the page that opens in your browser. Then start Chevron again.
+3. If the page offers **Get Rust**, select it, and follow the page that opens in your browser. Then come back to Chevron.
 4. Select **Check**. The first time takes some minutes, because everything is built. Wait for the sentence “It finds the same as R”.
 5. Select **Open in Browser**. If the page offers **Get It** first, select that. It adds what Rust needs to build for browsers.
 6. To give the app to somebody else, select **Build for Others**. Then hand over the folder `desktop` together with `shared` and the data.

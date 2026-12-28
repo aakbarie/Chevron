@@ -1337,6 +1337,40 @@ const SCENES: &[(&str, Step, f64)] = &[
         app.settings.show_files = false;
         ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(520.0, 900.0)));
     }, 1.0),
+    // A program in Rust
+    ("T0-new-rust", |app, ctx| {
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1100.0, 720.0)));
+        app.settings.home = Some("C:\\Projects".into());
+        app.dialog = Some(Dialog::Project(clinic_totals()));
+    }, 1.2),
+    ("T1-rust-project", |app, ctx| {
+        app.dialog = None;
+        app.settings.home = Some(in_demo("Apps"));
+        app.settings.show_files = true;
+        app.settings.show_agents = false;
+        app.agents.connected = vec![Agent::Claude];
+        app.chain.hands = Some(pretend_plain(true));
+        _ = std::fs::remove_dir_all(in_demo("Apps/Clinic Totals"));
+        let root = crate::project::create(&in_demo("Apps"), &clinic_totals()).expect("a project");
+        app.open_folder(ctx, root);
+    }, 1.8),
+    ("T1a-rust", |app, ctx| app.show_app(ctx), 1.0),
+    ("T2-rust-checked", |app, ctx| app.check_core(ctx), 1.6),
+    ("T3-rust-runs", |app, _| {
+        let Some(id) = app.chain.seen.as_ref().and_then(|s| s.programs.first()).map(|p| p.id) else { return };
+        let way = crate::chain::Way::Program(id);
+        app.pretend_way(way, "   Compiling clinic-totals v0.1.0\r\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.71s\r\n     Running `target\\debug\\clinic-totals.exe`\r\n    31  Harbour\r\n    24  Hill\r\n     9  Market\r\n");
+        if let Some(id) = app.chain.terminal_of(way) {
+            app.go_to_terminal(id);
+        }
+    }, 0.9),
+    ("T4-rust-broken-dark", |app, ctx| {
+        app.results.shown = false;
+        app.chain.hands = Some(pretend_plain(false));
+        app.check_core(ctx);
+        app.run(ctx, Command::DarkAppearance);
+    }, 1.4),
+    ("T5-rust-broken", |app, ctx| app.run(ctx, Command::LightAppearance), 0.7),
     // The rules below are pretend, and so are the people. Nothing starts R.
     ("U0-requests-project", |app, ctx| {
         demo_requests();
@@ -1678,6 +1712,28 @@ fn demo_requests() {
 }
 
 /// Cargo as it would answer, in the time that a person needs to read it.
+fn pretend_plain(right: bool) -> crate::chain::Hands {
+    crate::chain::Hands {
+        test: std::sync::Arc::new(move |_, _, _, hear| {
+            if right {
+                hear("     Running unittests src\\lib.rs (target\\debug\\deps\\clinic_totals-1.exe)");
+                hear("test tests::a_mistake_in_the_table_is_told_with_its_line ... ok");
+                hear("     Running tests\\example.rs (target\\debug\\deps\\example-1.exe)");
+                hear("test the_example_is_added_up ... ok");
+            } else {
+                hear("error[E0308]: mismatched types");
+                hear("  --> src\\lib.rs:34:45");
+            }
+            Ok(())
+        }),
+        ..pretend_cargo(right)
+    }
+}
+
+fn clinic_totals() -> crate::project::Draft {
+    crate::project::Draft { name: "Clinic Totals".into(), about: "Adds up the visits of each clinic".into(), goal: String::new(), kind: Kind::Rust, ..Default::default() }
+}
+
 fn pretend_cargo(right: bool) -> crate::chain::Hands {
     crate::chain::Hands {
         look: Arc::new(|_| crate::chain::Tools { cargo: Some("cargo".into()), browser: true }),

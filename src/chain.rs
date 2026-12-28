@@ -1,11 +1,15 @@
-//! A scientific app from one end to the other: the research, the core in Rust that has to agree with it, the three
-//! ways to use it, and the shared data that all of it relies on.
+//! What a project in Rust is made of, whether its tests pass, and how to start what comes out of it.
 //!
-//! The project says in its `Cargo.toml` where these parts are. What this page shows comes from the files themselves:
-//! when R last wrote down what it finds, whether the core has changed since its tests, and whether each table still
-//! fits its description. Nothing is built, tested or started before the user asks for it.
+//! A plain one has code with tests, and programs. A scientific app goes from one end to the other: the research, the
+//! core that has to agree with it, the three ways to use it, and the shared data that all of it relies on. Such a
+//! project says in its `Cargo.toml` where these parts are.
+//!
+//! What the page shows comes from the files themselves: when R last wrote down what it finds, whether the code has
+//! changed since its tests, and whether each table still fits its description. Nothing is built, tested or started
+//! before the user asks for it.
 
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -44,13 +48,25 @@ pub struct Parts {
     pub agrees: String,
 }
 
+/// What `Cargo.toml` says in the project's folder, or in one inside of it.
+fn manifest(root: &str, folder: &str) -> Option<toml::Value> {
+    toml::from_str(&dataflow::written(&at(root, folder).join(MANIFEST))?).ok()
+}
+
+fn at(root: &str, path: &str) -> PathBuf {
+    path.split(['/', '\\']).filter(|p| !p.is_empty()).fold(PathBuf::from(root), |all, part| all.join(part))
+}
+
+/// Whether a path stays in the project.
+fn is_inside(path: &str) -> bool {
+    !path.is_empty() && !path.contains(':') && !path.starts_with(['/', '\\']) && !path.split(['/', '\\']).any(|p| p == "..")
+}
+
 /// The parts of a project, if it is one with parts.
-pub fn parts(root: &str) -> Option<Parts> {
-    let manifest: toml::Value = toml::from_str(&dataflow::written(&Path::new(root).join(MANIFEST))?).ok()?;
+fn parts(manifest: &toml::Value) -> Option<Parts> {
     let parts: Parts = manifest.get("workspace")?.get("metadata")?.get("chevron")?.clone().try_into().ok()?;
     let all = [&parts.research, &parts.core, &parts.app, &parts.server, &parts.shared, &parts.expected, &parts.agrees];
-    let inside = |path: &str| !path.is_empty() && !path.contains(':') && !path.starts_with(['/', '\\']) && !path.split(['/', '\\']).any(|p| p == "..");
-    let fine = all.into_iter().all(|p| inside(p));
+    let fine = all.into_iter().all(|p| is_inside(p));
     fine.then_some(parts)
 }
 
@@ -89,11 +105,30 @@ pub struct Product {
     pub unsure: bool,
 }
 
-/// What the background found out about a project.
+/// Something that Cargo can start.
 #[derive(Clone, PartialEq, Debug)]
+pub struct Program {
+    pub id: u64,
+    pub name: String,
+    package: String,
+    /// The file where it begins, from the project's folder.
+    pub source: String,
+    /// What that file says about itself.
+    pub about: String,
+    /// The one for others, and when it was built.
+    pub release: String,
+    pub built: Option<SystemTime>,
+}
+
+/// What the background found out about a project.
+#[derive(Clone, Default, PartialEq, Debug)]
 pub struct Seen {
     root: String,
-    pub parts: Parts,
+    /// `None` for a plain project, which only has code and programs.
+    pub parts: Option<Parts>,
+    /// The file where somebody starts to read the code.
+    pub code: Option<String>,
+    pub programs: Vec<Program>,
     /// The script that writes down what R finds, and how many others there are.
     pub script: Option<String>,
     pub others: usize,
@@ -118,7 +153,7 @@ fn files(folder: &Path, out: &mut Vec<PathBuf>) {
     for entry in entries {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Ok(kind) = entry.file_type() else { continue };
-        if name.starts_with('.') || name == "target" || out.len() > 2_000 {
+        if name.starts_with('.') || matches!(name.as_str(), "target" | "node_modules") || out.len() > 2_000 {
             continue;
         }
         if kind.is_dir() {
@@ -130,8 +165,97 @@ fn files(folder: &Path, out: &mut Vec<PathBuf>) {
 }
 
 pub fn see(root: &str) -> Option<Seen> {
-    let parts = parts(root)?;
-    let at = |path: &str| path.split(['/', '\\']).fold(PathBuf::from(root), |all, part| all.join(part));
+    let manifest = manifest(root, "")?;
+    match parts(&manifest) {
+        Some(parts) => Some(see_parts(root, parts)),
+        None => see_plain(root, &manifest),
+    }
+}
+
+/// The code of a plain project, and the programs in it.
+fn see_plain(root: &str, whole: &toml::Value) -> Option<Seen> {
+    let mut packages = Vec::new();
+    if whole.get("package").is_some() {
+        packages.push((String::new(), whole.clone()));
+    }
+    for folder in members(root, whole) {
+        packages.extend(manifest(root, &folder).filter(|m| m.get("package").is_some()).map(|m| (folder, m)));
+    }
+    let first = |file: &str| packages.iter().map(|(folder, _)| join(folder, file)).find(|f| at(root, f).is_file());
+    let code = first("src/lib.rs").or_else(|| first("src/main.rs"));
+    let mut all = Vec::new();
+    files(Path::new(root), &mut all);
+    all.retain(|p| matches!(ending(&p.to_string_lossy()).as_str(), "rs" | "toml" | "lock") || p.components().any(|c| c.as_os_str() == "tests"));
+    (!packages.is_empty()).then(|| Seen {
+        root: root.to_owned(),
+        code,
+        programs: packages.iter().flat_map(|(folder, manifest)| programs(root, folder, manifest)).collect(),
+        tested: all.iter().filter_map(|f| changed(f)).max(),
+        ..Default::default()
+    })
+}
+
+fn join(folder: &str, file: &str) -> String {
+    if folder.is_empty() { file.to_owned() } else { format!("{folder}/{file}") }
+}
+
+/// The folders of the packages that belong to a project, besides its own.
+fn members(root: &str, whole: &toml::Value) -> Vec<String> {
+    let listed = whole.get("workspace").and_then(|w| w.get("members")?.as_array());
+    let named = listed.into_iter().flatten().filter_map(|m| m.as_str()).map(|m| m.trim_start_matches("./").trim_end_matches('/')).filter(|m| is_inside(m));
+    let mut out = Vec::new();
+    for name in named {
+        match name.strip_suffix("/*") {
+            Some(folder) if !folder.contains('*') => {
+                let mut inside: Vec<String> = fs::read_dir(at(root, folder)).into_iter().flatten().flatten().filter(|e| e.path().join(MANIFEST).is_file()).map(|e| join(folder, &e.file_name().to_string_lossy())).collect();
+                inside.sort();
+                out.extend(inside);
+            }
+            _ if name.contains('*') => {}
+            _ => out.push(name.to_owned()),
+        }
+    }
+    out
+}
+
+/// The programs of a package, found the way Cargo finds them.
+fn programs(root: &str, folder: &str, manifest: &toml::Value) -> Vec<Program> {
+    let text = |value: &toml::Value, name: &str| value.get(name).and_then(|v| v.as_str()).map(str::to_owned);
+    let Some(package) = manifest.get("package").and_then(|p| text(p, "name")) else { return Vec::new() };
+    let is_there = |file: &String| at(root, &join(folder, file)).is_file();
+    let usual = |name: &str| [format!("src/bin/{name}.rs"), format!("src/bin/{name}/main.rs")];
+    // Each with its file, and whether it can be started without more ado.
+    let mut found: Vec<(String, String, bool)> = Vec::new();
+    for bin in manifest.get("bin").and_then(|b| b.as_array()).into_iter().flatten() {
+        let Some(name) = text(bin, "name") else { continue };
+        let file = text(bin, "path").or_else(|| usual(&name).into_iter().find(&is_there)).unwrap_or_else(|| "src/main.rs".into());
+        let needs = bin.get("required-features").and_then(|f| f.as_array()).is_some_and(|f| !f.is_empty());
+        found.push((name, file.replace('\\', "/"), !needs));
+    }
+    if manifest.get("package").and_then(|p| p.get("autobins")?.as_bool()) != Some(false) {
+        let mut more = vec![(package.clone(), "src/main.rs".to_owned())];
+        let mut names: Vec<String> = fs::read_dir(at(root, &join(folder, "src/bin"))).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().trim_end_matches(".rs").to_owned()).collect();
+        names.sort();
+        more.extend(names.into_iter().flat_map(|name| usual(&name).map(|file| (name.clone(), file))));
+        for (name, file) in more.into_iter().filter(|m| is_there(&m.1)) {
+            if !found.iter().any(|f| f.1 == file || f.0 == name) {
+                found.push((name, file, true));
+            }
+        }
+    }
+    found.retain(|(name, file, starts)| *starts && is_there(file) && !name.starts_with('-'));
+    found.into_iter().map(|(name, file, _)| {
+        let mut id = DefaultHasher::new();
+        (&package, &name).hash(&mut id);
+        let source = join(folder, &file);
+        let release = format!("target/release/{name}{}", std::env::consts::EXE_SUFFIX);
+        let about = dataflow::written(&at(root, &source)).map(|t| crate::guide::purpose(&source, &t)).unwrap_or_default();
+        Program { id: id.finish(), about, built: changed(&at(root, &release)), release, package: package.clone(), source, name }
+    }).collect()
+}
+
+fn see_parts(root: &str, parts: Parts) -> Seen {
+    let at = |path: &str| at(root, path);
     let below = |folder: &str| {
         let mut out = Vec::new();
         files(&at(folder), &mut out);
@@ -149,7 +273,7 @@ pub fn see(root: &str) -> Option<Seen> {
     let shared = parts.shared.split(['/', '\\']).next().unwrap_or_default();
     let mut tested = [sources(&parts.core), sources(shared), sources(&parts.server)].concat();
     tested.push(at(&parts.expected));
-    Some(Seen {
+    Seen {
         others: scripts.len().saturating_sub(1),
         script,
         found: changed(&at(&parts.expected)),
@@ -158,8 +282,10 @@ pub fn see(root: &str) -> Option<Seen> {
         handed: changed(&at("desktop")),
         products: products(root, &parts.shared),
         root: root.to_owned(),
-        parts,
-    })
+        code: Some(format!("{}/src/lib.rs", parts.core)),
+        programs: Vec::new(),
+        parts: Some(parts),
+    }
 }
 
 fn products(root: &str, folder: &str) -> Vec<Product> {
@@ -245,10 +371,19 @@ pub struct Check {
     pub tests: Vec<Test>,
     /// Code that does not compile.
     pub wrong: Vec<Fault>,
+    /// Whether R decides what is right, or the tests alone.
+    compares: bool,
     /// Whether the core finds the same as R. `None` if no test has compared them.
     agrees: Option<bool>,
     began: SystemTime,
     brake: Arc<Brake>,
+}
+
+impl Seen {
+    /// The ways to use it, as the page lists them.
+    pub fn ways(&self) -> Vec<Way> {
+        if self.parts.is_some() { Way::SHOWN.into() } else { self.programs.iter().map(|p| Way::Program(p.id)).collect() }
+    }
 }
 
 impl Drop for Check {
@@ -270,11 +405,11 @@ impl Check {
         self.tests.iter().filter(|t| t.outcome == Outcome::Failed)
     }
 
-    fn new(id: u64, brake: Arc<Brake>) -> Self {
-        Self { id, state: State::Building(None), tests: Vec::new(), wrong: Vec::new(), agrees: None, began: SystemTime::now(), brake }
+    fn new(id: u64, compares: bool, brake: Arc<Brake>) -> Self {
+        Self { id, state: State::Building(None), tests: Vec::new(), wrong: Vec::new(), compares, agrees: None, began: SystemTime::now(), brake }
     }
 
-    fn hear(&mut self, news: News, parts: &Parts) {
+    fn hear(&mut self, news: News, parts: Option<&Parts>) {
         match news {
             News::Progress(done, all) if self.state != State::Testing => self.state = State::Building(Some((done, all))),
             News::Wrong(fault) if !self.wrong.contains(&fault) => self.wrong.push(fault),
@@ -282,7 +417,7 @@ impl Check {
             News::Test(_) | News::Says { .. } => {
                 self.state = State::Testing;
                 // Its place may turn out to be in the core, so this is the moment to see which one it is.
-                if let News::Test(test) = &news
+                if let (News::Test(test), Some(parts)) = (&news, parts)
                     && test.outcome != Outcome::Skipped
                     && Path::new(&parts.agrees).ends_with(&test.file)
                     && !test.file.is_empty()
@@ -296,7 +431,7 @@ impl Check {
     }
 
     pub fn is_right(&self) -> bool {
-        self.state == State::Done && self.wrong.is_empty() && self.count(Outcome::Failed) == 0 && self.agrees == Some(true)
+        self.state == State::Done && self.wrong.is_empty() && self.count(Outcome::Failed) == 0 && (!self.compares || self.agrees == Some(true))
     }
 
     /// The result in a sentence or two.
@@ -311,8 +446,15 @@ impl Check {
             State::Stopped => return ("You stopped the tests.".into(), Tone::Plain),
             State::Failed(why) => return (why.clone(), Tone::Bad),
             State::Done if !self.wrong.is_empty() => return ("The code does not compile.".into(), Tone::Bad),
-            State::Done if ran == 0 => return ("There was no test to run.".into(), Tone::Plain),
+            State::Done if ran == 0 => return ("It compiles, but no test ran.".into(), Tone::Plain),
             State::Done => {}
+        }
+        if !self.compares {
+            return match failed {
+                0 if ran == 1 => ("The only test passes.".into(), Tone::Good),
+                0 => (format!("All {} pass.", tests(ran)), Tone::Good),
+                _ => (format!("{failed} of {} fail{}.", tests(ran), if failed == 1 { "s" } else { "" }), Tone::Bad),
+            };
         }
         match (self.agrees, failed) {
             (Some(true), 0) if ran == 1 => ("It finds the same as R.".into(), Tone::Good),
@@ -334,27 +476,26 @@ pub enum Way {
     Server,
     /// Puts the window into a folder for others.
     Folder,
+    /// One of the programs of a plain project, by its number.
+    Program(u64),
+    /// Builds that one for others.
+    Release(u64),
 }
 
 impl Way {
     pub const SHOWN: [Self; 3] = [Self::Browser, Self::Window, Self::Server];
 
-    /// What its terminal is called.
-    fn terminal(self) -> &'static str {
+    /// What its terminal is called, and what Cargo has to do. `None` if there is no such program any more.
+    fn order(self, programs: &[Program]) -> Option<(String, Vec<String>)> {
+        let words = |name: &str, all: &[&str]| Some((name.to_owned(), all.iter().map(|w| (*w).to_owned()).collect()));
+        let program = |id: u64| programs.iter().find(|p| p.id == id);
         match self {
-            Self::Browser => "Browser",
-            Self::Window => "Window",
-            Self::Server => "Server",
-            Self::Folder => "Build Window",
-        }
-    }
-
-    fn arguments(self) -> &'static [&'static str] {
-        match self {
-            Self::Browser => &["run", "-p", "build-app", "--", "serve"],
-            Self::Window => &["run", "-p", "project-app", "--features", "desktop"],
-            Self::Server => &["run", "-p", "project-server"],
-            Self::Folder => &["run", "-p", "build-app", "--", "desktop"],
+            Self::Browser => words("Browser", &["run", "-p", "build-app", "--", "serve"]),
+            Self::Window => words("Window", &["run", "-p", "project-app", "--features", "desktop"]),
+            Self::Server => words("Server", &["run", "-p", "project-server"]),
+            Self::Folder => words("Build Window", &["run", "-p", "build-app", "--", "desktop"]),
+            Self::Program(id) => program(id).and_then(|p| words(&p.name, &["run", "-p", &p.package, "--bin", &p.name])),
+            Self::Release(id) => program(id).and_then(|p| words(&format!("Build {}", p.name), &["build", "--release", "-p", &p.package, "--bin", &p.name])),
         }
     }
 
@@ -392,7 +533,7 @@ fn phase(way: Way, lines: &[String], ended: Option<&str>) -> Phase {
         if let Some(address) = address.filter(|a| a.starts_with("http://127.0.0.1:") && !a.contains(char::is_whitespace)) {
             return Phase::Ready(address.to_owned());
         }
-    } else if way == Way::Window && lines.iter().any(|l| l.trim_start().starts_with("Running `")) {
+    } else if matches!(way, Way::Window | Way::Program(_)) && lines.iter().any(|l| l.trim_start().starts_with("Running `")) {
         return Phase::Open;
     }
     Phase::Building(lines.iter().rev().find_map(|l| cargo::progress(l)))
@@ -454,6 +595,8 @@ pub struct Chain {
     greeted: Vec<u64>,
     /// The research runs.
     pub running: bool,
+    /// Start this program as soon as it is clear where Cargo is.
+    wanted: Option<Way>,
 }
 
 /// What makes sense to do next.
@@ -495,7 +638,8 @@ impl Chain {
             None => Next::Nothing,
             Some(tools) if tools.cargo.is_none() => Next::GetRust,
             Some(_) if !self.is_right() => Next::Check,
-            Some(_) if Way::SHOWN.iter().any(|w| self.phase(*w, terminals).runs()) => Next::Nothing,
+            Some(_) if seen.ways().iter().any(|w| self.phase(*w, terminals).runs()) => Next::Nothing,
+            Some(_) if seen.ways().is_empty() => Next::Nothing,
             Some(_) => Next::Open,
         }
     }
@@ -524,7 +668,7 @@ impl App {
             return;
         }
         if self.chain.seen.is_none() {
-            return self.tell(ctx, "This project has no parts for this page. New Project… makes one that has them: Scientific App");
+            return self.tell(ctx, "This page is for projects in Rust. New Project… makes one: Rust Program or Scientific App");
         }
         self.front();
         self.chain.shown = true;
@@ -547,7 +691,10 @@ impl App {
             return;
         }
         self.chain.looking = true;
-        let look = self.chain.hands.as_ref().filter(|_| self.chain.shown && self.chain.tools.is_none()).map(|h| h.look.clone());
+        let asked = self.chain.shown || self.chain.wanted.is_some();
+        // Somebody may have installed Rust in the meantime.
+        let unknown = self.chain.tools.as_ref().is_none_or(|t| t.cargo.is_none());
+        let look = self.chain.hands.as_ref().filter(|_| asked && unknown).map(|h| h.look.clone());
         self.quietly(ctx, move || {
             let seen = see(&root).map(Box::new);
             let tools = look.filter(|_| seen.is_some()).map(|look| look(&root));
@@ -571,6 +718,9 @@ impl App {
                     if self.chain.seen.is_none() && self.chain.shown {
                         self.back();
                     }
+                    if self.chain.tools.is_some() && let Some(way) = self.chain.wanted.take() {
+                        self.start_way(ctx, way);
+                    }
                 }
                 if std::mem::take(&mut self.chain.again) || !here || (self.chain.shown && self.chain.tools.is_none() && self.chain.hands.is_some()) {
                     self.look_at_chain(ctx);
@@ -579,7 +729,7 @@ impl App {
             Happened::Heard { check, news } => {
                 let run = self.chain.check.as_mut().filter(|c| c.id == check && c.runs());
                 if let Some((run, seen)) = run.zip(self.chain.seen.as_ref()) {
-                    news.into_iter().for_each(|new| run.hear(new, &seen.parts));
+                    news.into_iter().for_each(|new| run.hear(new, seen.parts.as_ref()));
                 }
             }
             Happened::Over { check, result } => {
@@ -611,11 +761,11 @@ impl App {
 
     /// Run the tests, which compare the core with what R finds.
     pub fn check_core(&mut self, ctx: &Context) {
-        let Some(root) = self.chain.seen.as_ref().map(|s| s.root.clone()) else { return };
+        let Some((root, compares)) = self.chain.seen.as_ref().map(|s| (s.root.clone(), s.parts.is_some())) else { return };
         let Some((test, cargo)) = self.chain.hands.as_ref().map(|h| h.test.clone()).zip(self.chain.tools.as_ref().and_then(|t| t.cargo.clone())) else { return };
         self.chain.last += 1;
         let (id, brake) = (self.chain.last, Arc::new(Brake::default()));
-        self.chain.check = Some(Check::new(id, brake.clone()));
+        self.chain.check = Some(Check::new(id, compares, brake.clone()));
         let tell = self.posting(ctx);
         std::thread::spawn(move || {
             let mut listener = Listener::default();
@@ -644,10 +794,17 @@ impl App {
     /// Something for the user's agent to do. What the tests say can have numbers from data in it, so that stays out.
     pub fn ask_to_fix_core(&mut self, ctx: &Context) {
         let Some((seen, check)) = self.chain.seen.as_ref().zip(self.chain.check.as_ref()) else { return };
-        let (parts, mut what) = (&seen.parts, Vec::new());
+        let mut what = Vec::new();
         what.extend(check.wrong.iter().take(5).map(|f| format!("- {}, line {}: {}", f.file, f.line, f.text)));
         what.extend(check.failures().take(10).map(|t| format!("- the test {} fails ({})", t.name, t.place())));
-        let text = format!("Use Chevron to make the core in {} right again:\n{}\n{} decides what is right, so leave {} as it is. Read AGENTS.md first.", parts.core, what.join("\n"), parts.research, parts.expected);
+        let what = what.join("\n");
+        let mut text = match &seen.parts {
+            Some(parts) => format!("Use Chevron to make the core in {} right again:\n{what}\n{} decides what is right, so leave {} as it is.", parts.core, parts.research, parts.expected),
+            None => format!("Use Chevron to make this right again:\n{what}\nThe tests say what is right, so leave them as they are. If one of them is wrong, tell me."),
+        };
+        if Path::new(&seen.root).join(crate::guide::RULES).is_file() {
+            text += " Read AGENTS.md first.";
+        }
         self.say_to_agent(ctx, text);
     }
 
@@ -657,9 +814,10 @@ impl App {
         if self.chain.phase(way, &self.terminals).runs() {
             return;
         }
+        let Some((name, arguments)) = way.order(self.chain.seen.as_ref().map_or(&[], |s| &s.programs)) else { return };
+        self.end_way(way);
         // Both answer at an address, and one server is enough.
-        let same = Way::SHOWN.into_iter().filter(|w| *w == way || w.serves() && way.serves());
-        for other in same.collect::<Vec<_>>() {
+        for other in Way::SHOWN.into_iter().filter(|w| w.serves() && way.serves()) {
             self.end_way(other);
         }
         let mut given = vec![("CARGO_TERM_PROGRESS_WHEN".to_owned(), "always".to_owned())];
@@ -667,15 +825,47 @@ impl App {
         if way.serves() {
             given.push(("PORT".into(), free_port().to_string()));
         }
-        self.begin_way(ctx, way, &cargo, way.arguments(), given);
+        self.begin_way(ctx, way, name, &cargo, arguments, given);
     }
 
-    fn begin_way(&mut self, ctx: &Context, way: Way, program: &Path, arguments: &[&str], given: Vec<(String, String)>) {
+    fn begin_way(&mut self, ctx: &Context, way: Way, name: String, program: &Path, args: Vec<String>, given: Vec<(String, String)>) {
         let Some(root) = self.local_root() else { return };
-        let start = Start { name: way.terminal().into(), program: program.to_string_lossy().into_owned(), args: arguments.iter().map(|a| (*a).to_owned()).collect(), folder: Some(root), given };
+        let start = Start { name, program: program.to_string_lossy().into_owned(), args, folder: Some(root), given };
         if let Some(id) = self.start_terminal(ctx, start) {
             self.chain.ways.retain(|w| w.0 != way);
             self.chain.ways.push((way, id));
+            // What it prints is what somebody wants to see, and it may ask for something.
+            if matches!(way, Way::Program(_)) {
+                self.go_to_terminal(id);
+            }
+        }
+    }
+
+    /// Run the program that a file belongs to. Rust builds what is on disk.
+    pub fn run_rust(&mut self, ctx: &Context, path: &str) {
+        let Some(seen) = &self.chain.seen else { return self.tell(ctx, "To run this file, open the folder with its Cargo.toml") };
+        let name = Machine::Local.relative(&seen.root, path).map(|n| n.replace('\\', "/")).unwrap_or_default();
+        // Its own program, or the one of the package that it is in.
+        let near = |p: &&Program| p.source.split_once("src/").is_some_and(|(folder, _)| name.starts_with(folder));
+        let program = seen.programs.iter().find(|p| p.source == name).or_else(|| seen.programs.iter().filter(near).max_by_key(|p| p.source.find("src/")));
+        let Some(way) = program.map(|p| Way::Program(p.id)) else {
+            let text = if seen.parts.is_some() { "The page App starts this project" } else { "There is no program here to run. The page App runs the tests" };
+            return self.tell(ctx, text);
+        };
+        if self.docs.iter().any(|d| d.dirty && d.extension() == "rs") {
+            return self.tell(ctx, "Save your work first. Rust builds what is on disk");
+        }
+        match &self.chain.tools {
+            Some(tools) if tools.cargo.is_some() => {
+                self.end_way(way);
+                self.start_way(ctx, way);
+            }
+            // The page says how to get it.
+            Some(_) => self.show_app(ctx),
+            None => {
+                self.chain.wanted = Some(way);
+                self.look_at_chain(ctx);
+            }
         }
     }
 
@@ -694,7 +884,8 @@ impl App {
             Some(id) => id,
             None => {
                 let id = self.new_id();
-                self.terminals.push(Terminal::pretend(id, way.terminal()));
+                let name = way.order(self.chain.seen.as_ref().map_or(&[], |s| &s.programs)).map_or_else(String::new, |o| o.0);
+                self.terminals.push(Terminal::pretend(id, &name));
                 self.chain.ways.push((way, id));
                 // The browser of this computer stays closed.
                 self.chain.greeted.push(id);
@@ -711,7 +902,7 @@ impl App {
         let Some(cargo) = self.chain.tools.as_ref().and_then(|t| t.cargo.clone()) else { return };
         let rustup = cargo.with_file_name(if cfg!(windows) { "rustup.exe" } else { "rustup" });
         self.end_way(Way::Browser);
-        self.begin_way(ctx, Way::Browser, &rustup, &["target", "add", cargo::BROWSER], Vec::new());
+        self.begin_way(ctx, Way::Browser, "Browser".into(), &rustup, ["target", "add", cargo::BROWSER].map(str::to_owned).into(), Vec::new());
     }
 
     /// Once in every frame: open the page as soon as something answers, and look again when something is over.
@@ -731,7 +922,7 @@ impl App {
             if terminal.ended.is_some() {
                 self.chain.greeted.push(id);
                 // It may have been about a missing part of Rust.
-                self.chain.tools = self.chain.tools.take().filter(|t| t.browser);
+                self.chain.tools = self.chain.tools.take().filter(|t| t.browser || way != Way::Browser);
                 self.look_at_chain(ctx);
             } else if way == Way::Browser && let Phase::Ready(address) = phase(way, &terminal.text(), None) {
                 self.chain.greeted.push(id);
@@ -766,11 +957,11 @@ mod tests {
     }
 
     fn checked(text: &str) -> Check {
-        let (mut listener, mut check) = (Listener::default(), Check::new(1, Default::default()));
+        let (mut listener, mut check) = (Listener::default(), Check::new(1, true, Default::default()));
         let paths = ["research", "core", "app", "server", "shared", "core/tests/from_r.csv", "core/tests/agrees_with_r.rs"].map(str::to_owned);
         let [research, core, app, server, shared, expected, agrees] = paths;
         let parts = Parts { research, core, app, server, shared, expected, agrees };
-        text.lines().flat_map(|l| listener.hear(l)).for_each(|news| check.hear(news, &parts));
+        text.lines().flat_map(|l| listener.hear(l)).for_each(|news| check.hear(news, Some(&parts)));
         if check.runs() {
             check.state = State::Done;
         }
@@ -792,9 +983,103 @@ mod tests {
         assert_eq!(chain.next(&[]), Next::GetRust);
         chain.tools = Some(Tools { cargo: Some("cargo".into()), browser: true });
         assert_eq!(chain.next(&[]), Next::Check);
-        for file in [&parts(&root).unwrap().expected, &parts(&root).unwrap().agrees] {
+        let parts = parts(&manifest(&root, "").unwrap()).unwrap();
+        for file in [&parts.expected, &parts.agrees] {
             assert!(Path::new(&root).join(file).is_file(), "{file}");
         }
+    }
+
+    #[test]
+    fn a_plain_project_has_code_and_a_program() {
+        let dir = TempDir::new();
+        let home = dir.0.join("Projects").to_string_lossy().into_owned();
+        let root = create(&home, &Draft { name: "Clinic Totals".into(), kind: Kind::Rust, ..Default::default() }).unwrap();
+        let seen = see(&root).unwrap();
+        assert!(seen.parts.is_none() && seen.products.is_empty() && seen.tested.is_some());
+        assert_eq!(seen.code.as_deref(), Some("src/lib.rs"));
+        let [program] = seen.programs.as_slice() else { panic!("{:?}", seen.programs) };
+        assert_eq!((program.name.as_str(), program.source.as_str(), program.built), ("clinic-totals", "src/main.rs", None));
+        assert_eq!(program.about, "The program: it reads a file, and prints what the library finds in it.");
+        let order = |way: Way| way.order(&seen.programs).unwrap();
+        assert_eq!(order(Way::Program(program.id)), ("clinic-totals".into(), ["run", "-p", "clinic-totals", "--bin", "clinic-totals"].map(str::to_owned).into()));
+        assert_eq!(order(Way::Release(program.id)).1[..2], ["build", "--release"]);
+        assert!(Way::Program(1).order(&seen.programs).is_none(), "one that is gone cannot be started");
+
+        // The tests alone say what is right, and then it can run.
+        let mut chain = Chain { tools: Some(Tools { cargo: Some("cargo".into()), browser: false }), seen: Some(seen), ..Default::default() };
+        assert_eq!(chain.next(&[]), Next::Check);
+        let mut check = Check::new(1, false, Default::default());
+        let mut listener = Listener::default();
+        cargo::tests::FAILING.replace("FAILED", "ok").lines().flat_map(|l| listener.hear(l)).for_each(|news| check.hear(news, None));
+        check.state = State::Done;
+        assert_eq!(check.verdict(), ("All 4 tests pass.".into(), Tone::Good));
+        chain.check = Some(check);
+        assert_eq!(chain.next(&[]), Next::Open);
+        put(&root, "tests/more.rs", "// new\n");
+        chain.check.as_mut().unwrap().began = SystemTime::now() - Duration::from_secs(60);
+        chain.seen = see(&root);
+        assert!(chain.is_stale() && chain.next(&[]) == Next::Check);
+    }
+
+    #[test]
+    fn programs_are_found_where_cargo_finds_them() {
+        let dir = TempDir::new();
+        let root = dir.0.to_string_lossy().into_owned();
+        assert!(see(&root).is_none());
+        put(&root, "Cargo.toml", "[workspace]\nmembers = [\"tool\", \"crates/*\", \"../elsewhere\", \"a*b/c\"]\n");
+        assert!(see(&root).is_none(), "there is no package yet");
+        put(&root, "tool/Cargo.toml", "[package]\nname = \"tool\"\n[[bin]]\nname = \"main-tool\"\npath = \"src/main.rs\"\n[[bin]]\nname = \"special\"\nrequired-features = [\"more\"]\n");
+        for file in ["src/main.rs", "src/bin/one.rs", "src/bin/two/main.rs", "src/bin/two/other.rs", "src/bin/special.rs", "src/bin/notes.txt"] {
+            put(&root, &format!("tool/{file}"), "fn main() {}\n");
+        }
+        put(&root, "crates/b/Cargo.toml", "[package]\nname = \"b\"\n");
+        put(&root, "crates/b/src/lib.rs", "\n");
+        put(&root, "crates/a/Cargo.toml", "[package]\nname = \"a\"\nautobins = false\n");
+        put(&root, "crates/a/src/main.rs", "\n");
+        put(&root, "crates/notes/README.md", "\n");
+        let seen = see(&root).unwrap();
+        assert_eq!(seen.code.as_deref(), Some("crates/b/src/lib.rs"));
+        let brief: Vec<_> = seen.programs.iter().map(|p| (p.name.as_str(), p.source.as_str())).collect();
+        assert_eq!(brief, [("main-tool", "tool/src/main.rs"), ("one", "tool/src/bin/one.rs"), ("two", "tool/src/bin/two/main.rs")]);
+        put(&root, "Cargo.toml", "[workspace\n");
+        assert!(see(&root).is_none());
+        // Chevron itself is one, too.
+        let own = see(env!("CARGO_MANIFEST_DIR")).unwrap();
+        assert_eq!(own.programs.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["chevron"]);
+    }
+
+    /// Builds in `target/rust-check`, which is inside this project.
+    #[test]
+    #[ignore = "builds and runs a small program with the installed Rust"]
+    fn a_new_rust_program_works() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("rust-check").join("clinic-totals");
+        _ = fs::remove_dir_all(&folder);
+        let root = folder.to_string_lossy().into_owned();
+        crate::starter::plain("clinic-totals").iter().for_each(|(name, text)| put(&root, name, text));
+        let seen = see(&root).unwrap();
+        let cargo = cargo::find().expect("Rust is installed");
+        let run = |args: &[&str]| {
+            let (mut said, mut check, mut listener) = (Vec::new(), Check::new(1, false, Default::default()), Listener::default());
+            let offline = |command: &mut std::process::Command| _ = command.env("CARGO_NET_OFFLINE", "true");
+            cargo::run(&cargo, &root, args, &offline, &Brake::default(), &mut |line| {
+                listener.hear(line).into_iter().for_each(|news| check.hear(news, None));
+                said.push(line.to_owned());
+            }).unwrap();
+            listener.end().into_iter().for_each(|news| check.hear(news, None));
+            if check.runs() {
+                check.state = State::Done;
+            }
+            assert!(!said.iter().any(|l| l.starts_with("warning")), "{said:?}");
+            (said, check)
+        };
+        let (_, check) = run(&["test", "--no-fail-fast", "--locked"]);
+        assert_eq!(check.verdict(), ("All 2 tests pass.".into(), Tone::Good), "{:?}", check.wrong);
+        let id = seen.programs[0].id;
+        let words = |way: Way| way.order(&seen.programs).unwrap().1;
+        let (said, _) = run(&words(Way::Program(id)).iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(said[said.len() - 3..], ["    31  Harbour", "    24  Hill", "     9  Market"]);
+        run(&words(Way::Release(id)).iter().map(String::as_str).collect::<Vec<_>>());
+        assert!(see(&root).unwrap().programs[0].built.is_some());
     }
 
     #[test]
@@ -835,7 +1120,7 @@ mod tests {
         assert_eq!(verdict(&other).0, "It finds the same as R, but 1 of 4 tests fails.");
         assert_eq!(verdict("test a ... ok\n").0, "1 test passes, but none compares it with R.");
         assert_eq!(verdict(cargo::tests::BROKEN).0, "The code does not compile.");
-        assert_eq!(verdict("").0, "There was no test to run.");
+        assert_eq!(verdict("").0, "It compiles, but no test ran.");
         assert!(!checked(cargo::tests::BROKEN).is_right() && !checked("test a ... ok\n").is_right());
         // The core itself gave up while it was compared with R.
         let inside = failing.replace(r"core\tests\agrees_with_r.rs:17:13", r"core\src\lib.rs:9:1");
@@ -843,9 +1128,22 @@ mod tests {
         assert_eq!(checked(&inside).failures().next().unwrap().place(), "core/src/lib.rs:9");
     }
 
+    #[test]
+    #[ignore = "runs the installed R"]
+    fn r_finds_the_numbers_that_a_new_app_comes_with() {
+        let (_dir, root) = project();
+        let numbers = || fs::read_to_string(Path::new(&root).join("core/tests/from_r.csv")).unwrap_or_default().replace('\r', "");
+        let came_with = numbers();
+        fs::remove_file(Path::new(&root).join("core/tests/from_r.csv")).unwrap();
+        let r = crate::session::find(Language::R, "").first().expect("R is installed").clone();
+        let ran = std::process::Command::new(r).args(["--no-echo", "--no-restore", "--file=research/estimate.R"]).current_dir(&root).stdin(std::process::Stdio::null()).output().unwrap();
+        assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+        assert_eq!(numbers(), came_with);
+    }
+
     /// Builds in `target/app-check`, which is inside this project. What was built there before is used again.
     #[test]
-    #[ignore = "builds a whole app with the installed Rust, and runs the installed R"]
+    #[ignore = "builds a whole app with the installed Rust"]
     fn a_new_app_works() {
         let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("app-check");
         for entry in fs::read_dir(&folder).into_iter().flatten().flatten().filter(|e| e.file_name() != "target") {
@@ -857,15 +1155,8 @@ mod tests {
         let tools = (hands.look)(&root);
         assert!(tools.browser, "rustup target add {}", cargo::BROWSER);
         let cargo = tools.cargo.expect("Rust is installed");
-
-        // R writes the same numbers that the project comes with.
         let expected = folder.join("core/tests/from_r.csv");
-        let came_with = fs::read_to_string(&expected).unwrap().replace('\r', "");
-        let r = crate::session::find(Language::R, "").first().expect("R is installed").clone();
-        let ran = std::process::Command::new(r).args(["--no-echo", "--no-restore", "--file=research/estimate.R"]).current_dir(&folder).stdin(std::process::Stdio::null()).output().unwrap();
-        assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
-        assert_eq!(fs::read_to_string(&expected).unwrap().replace('\r', ""), came_with);
-
+        let came_with = fs::read_to_string(&expected).unwrap();
         let check = || {
             let mut said = String::new();
             (hands.test)(&cargo, &root, &brake, &mut |line| said += &format!("{line}\n")).unwrap();
@@ -878,7 +1169,7 @@ mod tests {
         fs::write(&expected, came_with).unwrap();
 
         let mut said = Vec::new();
-        cargo::run(&cargo, &root, Way::Browser.arguments()[..4].iter().copied().chain(["web"]).collect::<Vec<_>>().as_slice(), &|_| {}, &brake, &mut |line| said.push(line.to_owned())).unwrap();
+        cargo::run(&cargo, &root, &["run", "-p", "build-app", "--", "web"], &|_| {}, &brake, &mut |line| said.push(line.to_owned())).unwrap();
         let size = |name: &str| fs::metadata(folder.join("web").join(name)).map_or(0, |m| m.len());
         assert!(size("index.html") > 0 && size("app.js") > 0 && size("app_bg.wasm") > 100_000, "{:?}", said.iter().rev().take(10).collect::<Vec<_>>());
     }
@@ -903,13 +1194,13 @@ mod tests {
     fn only_projects_that_say_so_have_parts() {
         let dir = TempDir::new();
         let root = dir.0.to_string_lossy().into_owned();
-        assert_eq!(parts(&root), None);
+        assert_eq!(manifest(&root, "").as_ref().and_then(parts), None);
         put(&root, "Cargo.toml", "[package]\nname = \"x\"\n");
-        assert_eq!(parts(&root), None);
+        assert_eq!(manifest(&root, "").as_ref().and_then(parts), None);
         // A project cannot point to other places on this computer.
         for path in ["../secret", "/etc", "C:/x", "a/../../b", ""] {
             put(&root, "Cargo.toml", &format!("[workspace.metadata.chevron]\nresearch = {path:?}\ncore = \"c\"\napp = \"a\"\nserver = \"s\"\nshared = \"d\"\nexpected = \"e\"\nagrees = \"t\"\n"));
-            assert_eq!(parts(&root), None, "{path}");
+            assert_eq!(manifest(&root, "").as_ref().and_then(parts), None, "{path}");
         }
         put(&root, "Cargo.toml", "[workspace.metadata.chevron]\nresearch = \"r\"\ncore = \"c\"\napp = \"a\"\nserver = \"s\"\nshared = \"d\"\nexpected = \"e\"\nagrees = \"t\"\n");
         let seen = see(&root).unwrap();

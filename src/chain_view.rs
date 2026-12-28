@@ -1,4 +1,6 @@
-//! The page for a scientific app: a fine line from the research to the data, with one thing to do next.
+//! The page for a project in Rust: a fine line from one part to the next, with one thing to do at a time.
+//!
+//! A scientific app has four parts, from the research to the data. A plain project has its code and its programs.
 
 use eframe::egui::{Align, Key, Label, Layout, Rect, RichText, ScrollArea, Sense, Stroke, Ui, UiBuilder, WidgetInfo, Role, pos2, vec2};
 
@@ -41,7 +43,12 @@ pub fn page(app: &mut App, ui: &mut Ui) {
             let name = app.local_root().map(|r| name_of(&r).to_owned()).unwrap_or_default();
             ui.add(Label::new(RichText::new(name).font(theme::title(34.0))).truncate());
             ui.add_space(6.0);
-            words(ui, "One calculation, from the research to the people who use it.", theme::prose(18.0), look.soft);
+            let about = match &app.chain.seen {
+                Some(seen) if seen.parts.is_none() && seen.programs.is_empty() => "Code with its tests.",
+                Some(seen) if seen.parts.is_none() => "Code with its tests, and what comes out of it.",
+                _ => "One calculation, from the research to the people who use it.",
+            };
+            words(ui, about, theme::prose(18.0), look.soft);
             ui.add_space(30.0);
             steps(app, ui, look, &mut actions);
             ui.add_space(60.0);
@@ -63,9 +70,16 @@ fn steps(app: &App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) {
     let line = ui.max_rect().left() + 6.0;
     let mut points = Vec::new();
     let next = app.chain.next(&app.terminals);
-    for part in [research, core, ways, data] {
+    let Some(seen) = &app.chain.seen else { return };
+    type Part = fn(&App, &mut Ui, &Look, Next, &mut Vec<Action>) -> Point;
+    let parts: &[Part] = match &seen.parts {
+        Some(_) => &[research, core, ways, data],
+        None if seen.programs.is_empty() => &[core],
+        None => &[core, programs],
+    };
+    for part in parts {
         let top = ui.cursor().top();
-        let place = Rect::from_min_size(pos2(line + STEP - 6.0, top), vec2(ui.available_width() - STEP, 0.0));
+        let place = Rect::from_min_size(pos2(line + STEP - 6.0, top), vec2((ui.available_width() - STEP).max(0.0), 0.0));
         let point = ui.scope_builder(UiBuilder::new().max_rect(place).layout(Layout::top_down(Align::Min)), |ui| {
             ui.set_width(place.width());
             part(app, ui, look, next, actions)
@@ -123,7 +137,7 @@ fn said(ui: &mut Ui, text: &str, colour: eframe::egui::Color32) {
 }
 
 fn research(app: &App, ui: &mut Ui, look: &Look, next: Next, actions: &mut Vec<Action>) -> Point {
-    let Some(seen) = &app.chain.seen else { return Point::Open };
+    let Some((seen, parts)) = app.chain.seen.as_ref().and_then(|s| Some((s, s.parts.as_ref()?))) else { return Point::Open };
     let mut choices: Vec<(String, &str, Action)> = Vec::new();
     if let Some(script) = &seen.script {
         if !app.chain.running {
@@ -135,14 +149,14 @@ fn research(app: &App, ui: &mut Ui, look: &Look, next: Next, actions: &mut Vec<A
     let now = std::time::SystemTime::now();
     let (text, point) = match (&seen.script, seen.found) {
         _ if app.chain.running => ("It runs now.".to_owned(), Point::Open),
-        (None, _) => (format!("There is no R or Python script in the folder {} yet.", seen.parts.research), Point::Open),
+        (None, _) => (format!("There is no R or Python script in the folder {} yet.", parts.research), Point::Open),
         (Some(_), None) => ("It has not run yet. Whatever it finds decides what is right.".into(), Point::Open),
-        (Some(script), Some(_)) if app.chain.is_older() => (format!("Something in {} has changed since {} ran.", seen.parts.research, file_name(script)), Point::Open),
+        (Some(script), Some(_)) if app.chain.is_older() => (format!("Something in {} has changed since {} ran.", parts.research, file_name(script)), Point::Open),
         (Some(_), Some(found)) => (format!("It decides what is right. {} wrote down what it finds {}.", language(seen), chain::ago(found, now)), Point::Done),
     };
     said(ui, &text, look.soft);
     if seen.others > 0 {
-        said(ui, &format!("{} more script{} in {}.", seen.others, if seen.others == 1 { " is" } else { "s are" }, seen.parts.research), look.soft);
+        said(ui, &format!("{} more script{} in {}.", seen.others, if seen.others == 1 { " is" } else { "s are" }, parts.research), look.soft);
     }
     point
 }
@@ -156,7 +170,6 @@ fn core(app: &App, ui: &mut Ui, look: &Look, next: Next, actions: &mut Vec<Actio
     let check = app.chain.check.as_ref();
     let runs = check.is_some_and(chain::Check::runs);
     let cargo = app.chain.tools.as_ref().map(|t| t.cargo.is_some());
-    let source = format!("{}/src/lib.rs", seen.parts.core);
     let mut choices: Vec<(String, &str, Action)> = Vec::new();
     match cargo {
         Some(true) if runs => choices.push(("Stop".into(), "", Box::new(|app, _| app.stop_check()))),
@@ -164,14 +177,21 @@ fn core(app: &App, ui: &mut Ui, look: &Look, next: Next, actions: &mut Vec<Actio
         Some(false) => choices.push(("Get Rust".into(), "Opens the page of Rust in your browser", Box::new(|_, ctx| ctx.open_url(eframe::egui::OpenUrl::new_tab("https://rustup.rs"))))),
         None => {}
     }
-    choices.push(("Open".into(), "", open(app, &source, None)));
-    heading(ui, look, "Core", matches!(next, Next::Check | Next::GetRust), choices, actions);
+    if let Some(code) = &seen.code {
+        choices.push(("Open".into(), "", open(app, code, None)));
+    }
+    let name = if seen.parts.is_some() { "Core" } else { "Code" };
+    heading(ui, look, name, matches!(next, Next::Check | Next::GetRust), choices, actions);
     if cargo == Some(false) {
         said(ui, "Rust is not installed on this computer. It needs no administrator.", look.soft);
         return Point::Open;
     }
     let Some(check) = check else {
-        said(ui, "The same calculation in Rust, which runs everywhere. Nobody has checked yet whether it finds the same as R.", look.soft);
+        let text = match seen.parts {
+            Some(_) => "The same calculation in Rust, which runs everywhere. Nobody has checked yet whether it finds the same as R.",
+            None => "Its tests have not run since you opened the project.",
+        };
+        said(ui, text, look.soft);
         return Point::Open;
     };
     let (text, tone) = check.verdict();
@@ -202,7 +222,7 @@ fn core(app: &App, ui: &mut Ui, look: &Look, next: Next, actions: &mut Vec<Actio
     }
     match tone {
         Tone::Bad if !stale => Point::Wrong,
-        _ if app.chain.is_right() => Point::Done,
+        Tone::Good if app.chain.is_right() => Point::Done,
         _ => Point::Open,
     }
 }
@@ -222,8 +242,8 @@ fn problem(app: &App, ui: &mut Ui, look: &Look, name: &str, message: &str, place
 }
 
 fn ways(app: &App, ui: &mut Ui, look: &Look, next: Next, actions: &mut Vec<Action>) -> Point {
-    let Some(seen) = &app.chain.seen else { return Point::Open };
-    heading(ui, look, "App", false, vec![("Open".into(), "", open(app, &format!("{}/src/main.rs", seen.parts.app), None))], actions);
+    let Some((seen, parts)) = app.chain.seen.as_ref().and_then(|s| Some((s, s.parts.as_ref()?))) else { return Point::Open };
+    heading(ui, look, "App", false, vec![("Open".into(), "", open(app, &format!("{}/src/main.rs", parts.app), None))], actions);
     said(ui, "The core in the hands of others. The first build takes some minutes.", look.soft);
     ui.add_space(6.0);
     let ready = app.chain.tools.as_ref().is_some_and(|t| t.cargo.is_some());
@@ -247,7 +267,7 @@ fn ways(app: &App, ui: &mut Ui, look: &Look, next: Next, actions: &mut Vec<Actio
             let (label, hint) = match way {
                 Way::Browser => ("Open in Browser", "Builds the page, starts the server, and opens the page as soon as it is there"),
                 Way::Server => ("Start Server", "Builds the server and starts it, only for this computer"),
-                Way::Window | Way::Folder => ("Open Window", "Builds the program and opens it"),
+                _ => ("Open Window", "Builds the program and opens it"),
             };
             choices.push((label.into(), hint, Box::new(move |app, ctx| app.start_way(ctx, way))));
         }
@@ -257,7 +277,7 @@ fn ways(app: &App, ui: &mut Ui, look: &Look, next: Next, actions: &mut Vec<Actio
         let (name, about) = match way {
             Way::Browser => ("In a browser", "For everybody who has the address."),
             Way::Server => ("On a server", "Answers other programs."),
-            Way::Window | Way::Folder => ("In a window", "The same page as a program of its own."),
+            _ => ("In a window", "The same page as a program of its own."),
         };
         let text = match (&phase, &handing) {
             _ if lacks_part => "Rust still needs its part for browsers.".to_owned(),
@@ -284,6 +304,53 @@ fn ways(app: &App, ui: &mut Ui, look: &Look, next: Next, actions: &mut Vec<Actio
     if any { Point::Done } else { Point::Open }
 }
 
+/// What comes out of a plain project. No longer list than others, as a workspace can have dozens.
+fn programs(app: &App, ui: &mut Ui, look: &Look, next: Next, actions: &mut Vec<Action>) -> Point {
+    let Some(seen) = &app.chain.seen else { return Point::Open };
+    let all = &seen.programs;
+    heading(ui, look, if all.len() == 1 { "Program" } else { "Programs" }, false, Vec::new(), actions);
+    let ready = app.chain.tools.as_ref().is_some_and(|t| t.cargo.is_some());
+    let mut any = false;
+    for (i, program) in all.iter().take(LISTED * 2).enumerate() {
+        let (way, release) = (Way::Program(program.id), Way::Release(program.id));
+        let (phase, handing) = (app.chain.phase(way, &app.terminals), app.chain.phase(release, &app.terminals));
+        let terminal = app.chain.terminal_of(way);
+        any |= terminal.is_some() && phase != Phase::Broken;
+        let mut choices: Vec<(String, &str, Action)> = Vec::new();
+        if phase.runs() {
+            choices.push(("Stop".into(), "", Box::new(move |app, _| app.end_way(way))));
+        } else if ready {
+            choices.push(("Run".into(), "Builds the program and runs it in the terminal, with cargo run", Box::new(move |app, ctx| app.start_way(ctx, way))));
+        }
+        if ready && !handing.runs() && !phase.runs() {
+            choices.push(("Build for Others".into(), "Builds the fast version, with cargo build --release", Box::new(move |app, ctx| app.start_way(ctx, release))));
+        }
+        choices.push(("Open".into(), &program.source, open(app, &program.source, None)));
+        let told = if matches!(handing, Phase::Building(_) | Phase::Broken) { app.chain.terminal_of(release) } else { terminal };
+        if let Some(id) = told {
+            choices.push(("Show Terminal".into(), "", Box::new(move |app, _| app.go_to_terminal(id))));
+        }
+        let text = match (&phase, &handing) {
+            (_, Phase::Building(_)) => format!("For others: {}", building(&handing).to_lowercase()),
+            (Phase::Building(_), _) => building(&phase),
+            (Phase::Open, _) => "It runs in the terminal.".into(),
+            (Phase::Broken, _) => "It ended with a problem. The terminal says which one.".into(),
+            (_, Phase::Broken) => "It could not be built. The terminal says why.".into(),
+            _ => match program.built {
+                Some(when) => format!("{} The one for others is {}, built {}.", program.about, program.release, chain::ago(when, std::time::SystemTime::now())).trim_start().to_owned(),
+                None if program.about.is_empty() => program.source.clone(),
+                None => program.about.clone(),
+            },
+        };
+        let bad = phase == Phase::Broken || handing == Phase::Broken && !phase.runs();
+        entry(ui, look, &program.name, &text, if bad { look.danger } else { look.soft }, next == Next::Open && i == 0, choices, actions);
+    }
+    if all.len() > LISTED * 2 {
+        said(ui, &format!("And {} more.", all.len() - LISTED * 2), look.soft);
+    }
+    if any { Point::Done } else { Point::Open }
+}
+
 fn building(phase: &Phase) -> String {
     match phase {
         Phase::Building(Some((done, all))) => format!("Building, {done} of {all} parts are done…"),
@@ -306,7 +373,8 @@ fn data(app: &App, ui: &mut Ui, look: &Look, _: Next, actions: &mut Vec<Action>)
     let Some(seen) = &app.chain.seen else { return Point::Open };
     heading(ui, look, "Shared Data", false, Vec::new(), actions);
     if seen.products.is_empty() {
-        said(ui, &format!("Nothing is described in {} yet. The app only reads tables that have a description there.", seen.parts.shared), look.soft);
+        let folder = seen.parts.as_ref().map_or("", |p| &p.shared);
+        said(ui, &format!("Nothing is described in {folder} yet. The app only reads tables that have a description there."), look.soft);
         return Point::Open;
     }
     said(ui, "What the app relies on. A table that stops fitting its description is refused.", look.soft);

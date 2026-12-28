@@ -1606,7 +1606,7 @@ fn project_fields(app: &mut App, ui: &mut Ui, look: &Look, draft: &mut Draft) ->
     ui.add_space(12.0);
 
     // What kind on the left, and exactly what that creates on the right.
-    let tall = if ui.ctx().content_rect().height() < 640.0 { 38.0 } else { 48.0 };
+    let tall = if ui.ctx().content_rect().height() < 700.0 { 38.0 } else { 48.0 };
     let kinds = project::Kind::ALL.len() as f32;
     let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), tall * kinds + 4.0 * (kinds - 1.0)), Sense::hover());
     let (left, right) = area.split_left_right_at_x(area.left() + area.width() * 0.46);

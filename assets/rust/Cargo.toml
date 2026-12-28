@@ -1,0 +1,11 @@
+[package]
+name = "%slug%"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Packages of others, each with a word on what it is for.
+[dependencies]
+
+# It stands on its own, also in a folder inside another project.
+[workspace]

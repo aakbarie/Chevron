@@ -1270,7 +1270,7 @@ impl App {
     pub fn list_request(&mut self, ctx: &Context, id: &str, root: &str) {
         let ids: Vec<String> = self.requests.agreed(id).iter().map(|r| r.id.clone()).collect();
         let root = root.to_owned();
-        self.quietly(ctx, move || Event::ListedForSlipway { result: delivery::list(&root, &ids), root });
+        self.job(ctx, move || Event::ListedForSlipway { result: delivery::list(&root, &ids), root });
     }
 
     /// What is in the project now, on the page and among its files.

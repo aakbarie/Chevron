@@ -27,6 +27,19 @@ jobs:
         run: cargo test --workspace --no-run
       - name: Run the tests
         run: bash scripts/linux.sh test
+  projects:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: projects-${{ hashFiles('Cargo.lock', 'assets/app/Cargo.lock') }}
+      - name: Create new projects in Rust, then build and test them
+        run: bash scripts/linux.sh projects
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 30

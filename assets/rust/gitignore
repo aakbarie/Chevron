@@ -1,0 +1,4 @@
+# Built again whenever it is needed.
+/target/
+# Data stays on this computer.
+/data/

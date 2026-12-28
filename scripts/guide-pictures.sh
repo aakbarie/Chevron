@@ -20,6 +20,7 @@ U7a-request-example example
 E2-integrations integrations
 93-deploy-files deploy
 S3-app-agrees app
+T2-rust-checked rust
 62-clusters memory-alpha
 F3a-search-all-projects search
 Q0a-guide guide

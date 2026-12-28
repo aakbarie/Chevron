@@ -1,6 +1,56 @@
-//! What a new scientific app starts with: the research in R, the same in Rust, and three ways to hand it out.
+//! What new projects in Rust start with. They work as they are, with an example in place of real data.
 //!
-//! The files are in `assets/app`. They work as they are, with an example in place of real data.
+//! A plain one is a library with its tests, and a program that uses it: see `assets/rust`. A scientific app has the
+//! research in R, the same in Rust, and three ways to hand it out: see `assets/app`.
+
+/// Every file of a plain project.
+const PLAIN: [(&str, &str); 8] = [
+    ("Cargo.toml", include_str!("../assets/rust/Cargo.toml")),
+    ("Cargo.lock", include_str!("../assets/rust/Cargo.lock")),
+    (".gitignore", include_str!("../assets/rust/gitignore")),
+    // Both kinds need the same linker on a laptop without other tools.
+    (".cargo/config.toml", include_str!("../assets/app/cargo-config.toml")),
+    ("src/lib.rs", include_str!("../assets/rust/src/lib.rs")),
+    ("src/main.rs", include_str!("../assets/rust/src/main.rs")),
+    ("tests/example.rs", include_str!("../assets/rust/tests/example.rs")),
+    ("tests/example.csv", include_str!("../assets/rust/tests/example.csv")),
+];
+
+pub const PLAIN_STEPS: &str = "\
+## How to run it
+
+In Chevron, the page **App** has a button for each of these steps. Elsewhere you need [Rust](https://rustup.rs).
+
+1. `cargo test` runs the tests.
+2. `cargo run -- path/to/table.csv` runs the program with a table. Without a path, it uses the example in `tests`.
+3. `cargo build --release` builds the program for others. It is in `target/release` then, and needs nothing else.
+
+";
+
+pub const PLAIN_FOLDERS: &str = "\
+## Folders
+
+| File          | What belongs there                                                          |
+|---------------|-----------------------------------------------------------------------------|
+| `src/lib.rs`  | What the program can do. It reads no files and prints nothing, so it is easy to test. |
+| `src/main.rs` | The program itself: it reads, calls the library, and prints.                |
+| `tests`       | Tests that use the library as others would, with made-up examples.          |
+| `Cargo.toml`  | The name of the program, and the packages that it uses.                     |
+
+Git leaves out `data`, so original data can stay there.
+";
+
+/// What agents have to know about a project like this.
+pub const PLAIN_RULES: &str = "\
+## How this project is built
+
+- `src/lib.rs` does the work. It reads no files, prints nothing and looks at no clock. `src/main.rs` does that, and hands over what it has read.
+- A mistake that a user can make comes back as an `Err` with a sentence that helps. `unwrap` and `panic!` are only for tests.
+- Whatever you add to the library gets a test. Examples in `tests` are made up, and never taken from real data.
+- After a change, run `cargo test`. Nothing may fail, and Rust may have no warnings left.
+- Before you add a package to `Cargo.toml`, say what it is for and why the standard library isn't enough.
+
+";
 
 /// Every file of a new project. The first one tells Chevron that the project has these parts.
 const FILES: [(&str, &str); 20] = [
@@ -91,7 +141,27 @@ pub const RULES: &str = "\
 
 ";
 
-/// The files for a project with this name. `folder` is what its folder is called.
+/// The files for a plain project. `folder` is what its folder is called.
+pub fn plain(folder: &str) -> Vec<(String, String)> {
+    let mut slug = slug(folder);
+    if is_taken(&slug) {
+        slug += "-program";
+    }
+    let fill = |text: &str| text.replace("%slug%", &slug).replace("%crate%", &slug.replace('-', "_"));
+    PLAIN.iter().map(|(path, text)| ((*path).to_owned(), fill(text))).collect()
+}
+
+/// Whether Rust or Windows needs a name for itself.
+fn is_taken(slug: &str) -> bool {
+    const TAKEN: [&str; 58] = [
+        "abstract", "alloc", "as", "async", "await", "become", "box", "break", "build", "const", "continue", "core", "crate", "deps", "do", "doc", "dyn", "else", "enum",
+        "examples", "extern", "false", "final", "fn", "for", "gen", "if", "impl", "in", "incremental", "let", "loop", "macro", "match", "mod", "move", "mut", "override",
+        "priv", "proc-macro", "pub", "ref", "return", "self", "static", "std", "struct", "super", "test", "trait", "true", "try", "type", "unsafe", "use", "where", "while", "yield",
+    ];
+    TAKEN.contains(&slug) || crate::project::is_device(slug)
+}
+
+/// The files for a scientific app with this name. `folder` is what its folder is called.
 pub fn files(name: &str, folder: &str) -> Vec<(String, String)> {
     let slug = slug(folder);
     // A title with a line break would be two titles.
@@ -122,6 +192,18 @@ mod tests {
             assert_eq!(slug(name), slug_);
         }
         assert!(slug(&"long name ".repeat(20)).len() <= 40);
+    }
+
+    #[test]
+    fn a_plain_project_is_filled_in_as_well() {
+        let files = plain("Clinic Totals");
+        let text = |name: &str| &files.iter().find(|f| f.0 == name).unwrap_or_else(|| panic!("{name} is missing")).1;
+        assert!(text("Cargo.toml").contains("name = \"clinic-totals\"") && text("Cargo.lock").contains("name = \"clinic-totals\""));
+        assert!(text("src/main.rs").contains("use clinic_totals::") && text("tests/example.rs").contains("use clinic_totals::"));
+        assert!(files.iter().all(|(_, text)| !text.is_empty() && !text.contains("%slug%") && !text.contains("%crate%")));
+        for (name, package) in [("Match", "match-program"), ("test", "test-program"), ("con-", "con-program"), ("matches", "matches")] {
+            assert!(plain(name)[0].1.contains(&format!("name = \"{package}\"")), "{name}");
+        }
     }
 
     #[test]

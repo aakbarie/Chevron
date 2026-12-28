@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
@@ -330,12 +330,10 @@ impl Brake {
         self.child.lock().unwrap_or_else(|e| e.into_inner()).as_mut().is_none_or(|c| !matches!(c.try_wait(), Ok(None)))
     }
 
-    /// Let go of the program, once it is over.
-    pub fn wait(&self) {
+    /// Let go of the program, once it is over. Says how it ended.
+    pub fn wait(&self) -> Option<ExitStatus> {
         let child = self.child.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(mut child) = child {
-            _ = child.wait();
-        }
+        child.and_then(|mut child| child.wait().ok())
     }
 }
 

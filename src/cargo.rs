@@ -100,9 +100,14 @@ pub fn run(cargo: &Path, folder: &str, args: &[&str], set: &dyn Fn(&mut Command)
             over = Some(Instant::now());
         }
     }
-    brake.wait();
+    if let Some(code) = brake.wait().filter(|s| !s.success() && !brake.is_pulled()).map(|s| s.code().unwrap_or(-1)) {
+        hear(&format!("{ENDED}{code}"));
+    }
     Ok(())
 }
+
+/// Chevron's own last line, if Cargo did not end well.
+const ENDED: &str = "Cargo ended with exit code ";
 
 /// Something new in what Cargo prints.
 #[derive(Clone, PartialEq, Debug)]
@@ -133,10 +138,18 @@ pub struct Listener {
     error: Option<String>,
     /// The same for a hint.
     hint: Option<String>,
+    /// Something was wrong, so nobody has to ask why Cargo did not end well.
+    explained: bool,
 }
 
 impl Listener {
     pub fn hear(&mut self, line: &str) -> Vec<News> {
+        let out = self.take(line);
+        self.explained |= self.error.is_some() || out.iter().any(|n| matches!(n, News::Wrong(_) | News::Trouble(_)) || matches!(n, News::Test(t) if t.outcome == Outcome::Failed));
+        out
+    }
+
+    fn take(&mut self, line: &str) -> Vec<News> {
         let mut out = Vec::new();
         let words = line.trim_start();
         if let Some((name, said)) = &mut self.says {
@@ -168,6 +181,10 @@ impl Listener {
             out.push(News::Test(Test { name, file: self.file.clone(), line: None, outcome, message: String::new(), before: false }));
         } else if line.starts_with("test result: ") {
             out.push(News::Ended);
+        } else if line.starts_with(ENDED) {
+            if !self.explained {
+                out.push(News::Trouble(format!("{line}, and did not say why.")));
+            }
         } else if let Some(place) = words.strip_prefix("--> ") {
             let (file, line) = place_of(place).unwrap_or((place.to_owned(), 1));
             if let Some(text) = self.error.take() {
@@ -362,6 +379,17 @@ error: could not compile `project-core` (lib test) due to 1 previous error
         ] {
             assert_eq!(heard(said), [News::Trouble(trouble.into())]);
         }
+    }
+
+    #[test]
+    fn a_bad_end_is_never_taken_for_a_good_one() {
+        let end = format!("{ENDED}101\n");
+        assert_eq!(heard(&end), [News::Trouble("Cargo ended with exit code 101, and did not say why.".into())]);
+        for said in [FAILING, BROKEN] {
+            assert_eq!(heard(&format!("{said}{end}")), heard(said), "that is explained already");
+        }
+        let nested = "error: current package believes it's in a workspace when it's not:\ncurrent:   C:\\a\\Cargo.toml\n";
+        assert_eq!(heard(&format!("{nested}{end}")), [News::Trouble("current package believes it's in a workspace when it's not:".into())]);
     }
 
     #[test]

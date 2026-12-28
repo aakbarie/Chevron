@@ -101,7 +101,8 @@ impl App {
                 None => "Open an R or Python file to run it",
                 Some(doc) if doc.path.is_none() => "Save the file as .R or .py first, so that Chevron knows its language",
                 Some(doc) if chunks::is_report(&doc.extension()) => "There is no R or Python code on this page. A chunk starts with ```{r} or ```{python}",
-                Some(_) => "Only R and Python files can run",
+                Some(doc) if doc.extension() == "rs" => "Rust runs as a whole. Press Ctrl+Shift+Enter",
+                Some(_) => "Only R, Python and Rust files can run",
             };
             self.tell(ctx, text);
             return None;
@@ -142,6 +143,10 @@ impl App {
     }
 
     pub fn run_file(&mut self, ctx: &Context) {
+        // Rust has no session. It builds the whole program, and that runs in a terminal.
+        if let Some(path) = self.active_doc().filter(|d| d.machine.is_local() && d.extension() == "rs").and_then(|d| d.path.clone()) {
+            return self.run_rust(ctx, &path);
+        }
         let Some((language, doc)) = self.page(ctx) else { return };
         let ending = doc.extension();
         if chunks::is_report(&ending) {

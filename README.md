@@ -65,7 +65,7 @@ The keys on Windows and Linux:
 | Ctrl+S | Save |
 | Ctrl+/ | Comment or uncomment |
 | Ctrl+Enter | Run the selection, or the statement at the cursor |
-| Ctrl+Shift+Enter | Run the whole file |
+| Ctrl+Shift+Enter | Run the whole file. In Rust, build and run the program |
 | Ctrl+Alt+Enter | Run the chunk at the cursor and go to the next |
 | Ctrl+. | Stop the running code |
 | F5, F9 | Debug the file, set or remove a breakpoint. [More](#finding-mistakes-step-by-step) |
@@ -78,7 +78,7 @@ The keys on Windows and Linux:
 | Ctrl+Shift+K | Show or hide all projects |
 | Ctrl+Shift+R | Show or hide requests |
 | Ctrl+K, Ctrl+T | Show or hide the board, add a task |
-| Ctrl+Shift+A | Show or hide the parts of a scientific app |
+| Ctrl+Shift+A | Show or hide the page of a project in Rust |
 | Ctrl+Shift+U | Show or hide the user guide |
 | Ctrl+Shift+G | Show or hide Git |
 | Ctrl+E | Show or hide the explorer |
@@ -524,7 +524,7 @@ It can't recognise people's names in a text. [dataflow/README.md](dataflow/READM
 
 ## Projects
 
-**New Project…** asks for a name, one sentence about it, what should be ready first, and a kind: R, Python, a [scientific app](#scientific-apps), empty or [from GitHub](#github). For all but the last it shows every folder and file it will create, writes only those and starts no program.
+**New Project…** asks for a name, one sentence about it, what should be ready first, and a kind: R, Python, [Rust](#rust), a [scientific app](#scientific-apps), empty or [from GitHub](#github). For all but the last it shows every folder and file it will create, writes only those and starts no program.
 
 | Created for R and Python | What belongs there |
 |---|---|
@@ -543,6 +543,26 @@ A Python project also gets a `requirements.txt`.
 Projects go into `Projects` in Chevron's own folder. That is the folder the program is in, or this folder while you build it from source. If Chevron is installed where programs usually go, such as `Program Files` or `/usr`, or if it is an app on a Mac, it uses `Chevron` in your home folder instead. **Change…** in the New Project window picks another folder.
 
 The project's name at the top of the files opens a list of all projects. The one you choose gets a tab [beside those that are open](#several-projects-at-once).
+
+## Rust
+
+A project of the kind **Rust Program** has a library with its tests, and a program that uses it. It works at once: the example adds up the visits of three made-up clinics.
+
+![The page App of a Rust program, with its code, its tests and the program](docs/images/rust.png)
+
+The page **App** (Ctrl+Shift+A) is there for every project with a `Cargo.toml` in its folder, also for one that you have already.
+
+- **Check** runs all tests with Cargo. If one fails, or if the code doesn't compile, the page shows the message and the line. One click asks your agent about it, without the messages of the tests, as those can hold data.
+- **Run** builds the program and runs it in the terminal. In a file that ends in `.rs`, Ctrl+Shift+Enter does the same. Save first, because Rust builds what is on disk.
+- **Build for Others** makes the fast version in `target/release`.
+- A workspace with several packages shows all their programs. Those that need extra features are left out.
+- What an agent proposes is [checked](#checks-before-you-review) with the compiler and the tests, as for R and Python.
+
+**What you need:** [Rust](https://rustup.rs), which needs no administrator. A new project uses no packages of others, so nothing is downloaded.
+
+**What it can't do yet:** there is no code help for Rust, no debugger, and no session that runs single lines. Projects on a server have no such page.
+
+**How far this is tested:** with the installed Rust 1.100 on Windows, from a new project to the program for others. Not yet on Linux or a Mac.
 
 ## Scientific apps
 
@@ -578,7 +598,7 @@ The project starts with a small example that works: visits before and after a ch
 - Chevron looks at the first line of CSV files. The columns of Parquet files are only checked by the server.
 - The page builds without `dx`, the tool of Dioxus. That is not a way that Dioxus describes.
 
-**How far this is tested:** on Windows, the example was built and used as a page, as a server, and as a window, also from the folder `desktop`. The window has not been tried on Linux, where it needs the packages for WebKitGTK, or on a Mac. No real method has been moved into such a project yet.
+**How far this is tested:** on Windows, the example was built and used as a page, as a server, and as a window, also from the folder `desktop`. Security software may stop the build of the page, because Rust starts many small programs that it has just built: on one laptop it removed two of them. If you see "Access is denied" there, ask whoever looks after your computer. For that reason, the page has not been built on Windows with the latest settings of the project. The window has not been tried on Linux, where it needs the packages for WebKitGTK, or on a Mac. No real method has been moved into such a project yet.
 
 ## README and user guide
 
@@ -752,7 +772,7 @@ On Windows, set `CHEVRON_SHOTS` to the full path of an existing folder, then run
 
 The Git tests need Git. They use settings and folders of their own, and no network.
 
-`cargo test tests_with_cargo -- --ignored` builds a small project in `target/rust-check` with the installed Rust, and `cargo test a_new_app_works -- --ignored` a whole scientific app in `target/app-check`. That one needs R and the network, and takes some minutes the first time.
+`cargo test a_new_rust_program_works -- --ignored` and `cargo test tests_with_cargo -- --ignored` build a small project in `target/rust-check` with the installed Rust, and `cargo test a_new_app_works -- --ignored` a whole scientific app in `target/app-check`. That one needs the network, and takes some minutes the first time. On Linux, `scripts/linux.sh projects` runs all of them, and so does GitHub for every push.
 
 Tests that start real programs, such as R, Python or a shell, are left out of a plain `cargo test`, because security software may report them. `cargo test -- --ignored with_the_installed` runs them. `with_the_installed_ssh` needs a `cargo build` before it.
 

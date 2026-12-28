@@ -19,6 +19,8 @@ pub enum Kind {
     #[default]
     R,
     Python,
+    /// A library with its tests, and a program that uses it.
+    Rust,
     /// The research in R, the same in Rust, and a page, a window and a server for it.
     App,
     Empty,
@@ -46,12 +48,13 @@ pub struct Draft {
 }
 
 impl Kind {
-    pub const ALL: [Self; 5] = [Self::R, Self::Python, Self::App, Self::Empty, Self::Repository];
+    pub const ALL: [Self; 6] = [Self::R, Self::Python, Self::Rust, Self::App, Self::Empty, Self::Repository];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::R => "R Analysis",
             Self::Python => "Python Analysis",
+            Self::Rust => "Rust Program",
             Self::App => "Scientific App",
             Self::Empty => "Empty Project",
             Self::Repository => "From GitHub",
@@ -62,6 +65,7 @@ impl Kind {
         match self {
             Self::R => "Scripts, data and output",
             Self::Python => "Scripts and packages",
+            Self::Rust => "Fast code with its tests",
             Self::App => "From R to web, desktop and server",
             Self::Empty => "Only a README and a guide",
             Self::Repository => "A copy with its history",
@@ -78,7 +82,7 @@ pub fn safe_name(name: &str) -> String {
 }
 
 /// Windows keeps these names for devices, with or without an ending.
-fn is_device(name: &str) -> bool {
+pub fn is_device(name: &str) -> bool {
     let device = name.split('.').next().unwrap_or_default().trim_end().to_uppercase();
     let numbered = device.len() == 4 && (device.starts_with("COM") || device.starts_with("LPT")) && device.ends_with(|c: char| c.is_ascii_digit());
     numbered || matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL")
@@ -114,6 +118,7 @@ impl Draft {
             Kind::R => out.push(file("scripts/01-load.R", LOAD_R)),
             Kind::Python => out.push(file("scripts/01_load.py", LOAD_PYTHON)),
             Kind::App => out.extend(starter::files(self.name.trim(), &self.folder_name())),
+            Kind::Rust => out.extend(starter::plain(&self.folder_name())),
             Kind::Empty | Kind::Repository => {}
         }
         if analysis {
@@ -122,7 +127,11 @@ impl Draft {
         let readme = self.readme(&out);
         out.push((guide::README.into(), readme));
         out.push((guide::GUIDE.into(), guide::blank_guide(self.name.trim(), &self.sentence())));
-        let special = if self.kind == Kind::App { starter::RULES } else { "" };
+        let special = match self.kind {
+            Kind::App => starter::RULES,
+            Kind::Rust => starter::PLAIN_RULES,
+            _ => "",
+        };
         out.push((guide::RULES.into(), guide::rules(self.name.trim(), &self.sentence(), special)));
         if !self.goal.trim().is_empty() {
             let item = Item { key: format!("{}-1", board::letters_for(&self.folder_name())), kind: board::Kind::Milestone, title: self.goal.trim().into(), order: 1.0, ..Default::default() };
@@ -131,7 +140,7 @@ impl Draft {
         match self.kind {
             Kind::R => out.extend([file(".gitignore", "# Data stays on this computer.\n/data/\n.Rhistory\n.RData\n")]),
             Kind::Python => out.extend([file(".gitignore", "# Data stays on this computer.\n/data/\n__pycache__/\n.venv/\n.ipynb_checkpoints/\n"), file("requirements.txt", "# One package on each line, such as pandas==3.0.0\n")]),
-            Kind::App | Kind::Empty | Kind::Repository => {}
+            Kind::App | Kind::Rust | Kind::Empty | Kind::Repository => {}
         }
         out
     }
@@ -159,6 +168,7 @@ impl Draft {
     fn readme(&self, files: &[(String, String)]) -> String {
         let (steps, folders) = match self.kind {
             Kind::App => (starter::STEPS, starter::FOLDERS),
+            Kind::Rust => (starter::PLAIN_STEPS, starter::PLAIN_FOLDERS),
             Kind::Empty => ("", ""),
             _ => (STEPS, FOLDERS),
         };
@@ -203,7 +213,7 @@ Git and Memory Alpha leave out everything in `data`.
 
 /// Whether Chevron wrote this line into a new project.
 pub fn is_template(line: &str) -> bool {
-    !line.trim().is_empty() && ([STEPS, FOLDERS, LOAD_R, LOAD_PYTHON, starter::STEPS, starter::FOLDERS, starter::RULES].iter().any(|t| t.lines().any(|l| l == line)) || guide::is_template(line))
+    !line.trim().is_empty() && ([STEPS, FOLDERS, LOAD_R, LOAD_PYTHON, starter::STEPS, starter::FOLDERS, starter::RULES, starter::PLAIN_STEPS, starter::PLAIN_FOLDERS, starter::PLAIN_RULES].iter().any(|t| t.lines().any(|l| l == line)) || guide::is_template(line))
 }
 
 /// Create a project. Nothing that exists already is touched.

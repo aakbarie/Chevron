@@ -1641,7 +1641,9 @@ fn files_that_cannot_run_say_why() {
     assert_eq!(ui.message(), "Open an R or Python file to run it");
     ui.open("main.rs");
     ui.press(CTRL, Key::Enter);
-    assert_eq!(ui.message(), "Only R and Python files can run");
+    assert_eq!(ui.message(), "Rust runs as a whole. Press Ctrl+Shift+Enter");
+    ui.press(CTRL_SHIFT, Key::Enter);
+    assert_eq!(ui.message(), "To run this file, open the folder with its Cargo.toml");
     assert!(ui.text().starts_with("fn main() {\n    let a"), "no line break is typed instead");
     assert!(!ui.sees("Run File"));
     ui.ctrl(Key::N);
@@ -6427,7 +6429,7 @@ fn only_code_files_can_be_debugged() {
     assert!(ui.message().starts_with("Reports can't be debugged"), "{}", ui.message());
     ui.open("notes.txt");
     ui.press(Modifiers::NONE, Key::F5);
-    assert_eq!(ui.message(), "Only R and Python files can run");
+    assert_eq!(ui.message(), "Only R, Python and Rust files can run");
     // Without a program to choose from yet, the first line still counts once there is one.
     assert!(ui.app.sessions[0].runs.is_empty());
 }
@@ -8367,6 +8369,88 @@ fn what_is_missing_for_an_app_is_one_click_away() {
     ui.app.run(&ui.ctx.clone(), Command::ShowApp);
     ui.settle();
     assert!(!ui.app.chain.shown && ui.message().contains("Scientific App"), "{}", ui.message());
+}
+
+impl Ui {
+    /// A new project of the kind Rust Program, and its page on show. Its tests print this.
+    fn with_rust(said: &str, tools: crate::chain::Tools) -> Self {
+        let mut ui = Self::empty();
+        let home = ui.at("Projects");
+        let draft = crate::project::Draft { name: "Clinic Totals".into(), kind: crate::project::Kind::Rust, ..Default::default() };
+        let root = crate::project::create(&home, &draft).unwrap();
+        let said = said.to_owned();
+        ui.app.chain.hands = Some(crate::chain::Hands {
+            look: std::sync::Arc::new(move |_| tools.clone()),
+            test: std::sync::Arc::new(move |_, _, _, hear| {
+                said.lines().for_each(hear);
+                Ok(())
+            }),
+        });
+        ui.app.open_folder(&ui.ctx, root);
+        ui.settle();
+        ui
+    }
+}
+
+#[test]
+fn a_rust_program_is_checked_and_run() {
+    let mut ui = Ui::with_rust(&crate::cargo::tests::FAILING.replace("FAILED", "ok"), Ui::all_tools());
+    ui.click("App");
+    assert!(ui.sees("Code") && ui.sees("Program") && ui.sees("clinic-totals") && !ui.sees("Research") && !ui.sees("Shared Data"), "{:?}", ui.nodes);
+    assert!(ui.sees("Its tests have not run since you opened the project."));
+    ui.check_core();
+    assert!(ui.sees("All 4 tests pass."), "{:?}", ui.nodes);
+    ui.click("Run");
+    let start = &ui.app.terminals[0].start;
+    assert_eq!((start.name.as_str(), &start.args[..]), ("clinic-totals", &["run", "-p", "clinic-totals", "--bin", "clinic-totals"].map(str::to_owned)[..]));
+    assert!(ui.app.results.shown && ui.app.results.terminal == Some(ui.app.terminals[0].id), "what it prints is on show");
+    assert!(ui.app.chain.shown && ui.sees("Stop"), "{:?}", ui.nodes);
+    ui.click("Stop");
+    assert!(ui.app.terminals.is_empty());
+    ui.click("Build for Others");
+    assert_eq!(ui.app.terminals[0].start.args[..2], ["build", "--release"]);
+    assert!(ui.sees("For others: building…"), "{:?}", ui.nodes);
+}
+
+#[test]
+fn a_rust_file_runs_its_program() {
+    let mut ui = Ui::with_rust("", Ui::all_tools());
+    ui.open("Projects/Clinic Totals/src/lib.rs");
+    ui.press(CTRL, Key::Enter);
+    assert!(ui.message().contains("Rust runs as a whole"), "{}", ui.message());
+    // Nobody has looked for Cargo yet, so that comes first.
+    assert!(ui.app.chain.tools.is_none());
+    ui.press(CTRL_SHIFT, Key::Enter);
+    ui.settle();
+    assert_eq!(ui.app.terminals.len(), 1);
+    ui.press(CTRL_SHIFT, Key::Enter);
+    ui.settle();
+    assert_eq!(ui.app.terminals.len(), 1, "a second time takes the place of the first");
+    ui.open("Projects/Clinic Totals/src/lib.rs");
+    ui.typing("// not saved\n");
+    ui.press(CTRL_SHIFT, Key::Enter);
+    assert!(ui.message().contains("Save your work first"), "{}", ui.message());
+
+    // Without Rust, the page says how to get it.
+    let mut ui = Ui::with_rust("", crate::chain::Tools::default());
+    ui.open("Projects/Clinic Totals/src/main.rs");
+    ui.press(CTRL_SHIFT, Key::Enter);
+    ui.settle();
+    ui.press(CTRL_SHIFT, Key::Enter);
+    ui.settle();
+    assert!(ui.app.chain.shown && ui.sees("Get Rust") && ui.app.terminals.is_empty(), "{:?}", ui.nodes);
+}
+
+#[test]
+fn smoke_a_rust_program_at_every_size() {
+    for size in [vec2(720.0, 460.0), vec2(1280.0, 800.0), vec2(3840.0, 2160.0), vec2(200.0, 120.0)] {
+        let mut ui = Ui::with_rust(crate::cargo::tests::BROKEN, Ui::all_tools());
+        ui.app.run(&ui.ctx.clone(), Command::ShowApp);
+        ui.settle();
+        ui.check_core();
+        ui.size = size;
+        ui.settle();
+    }
 }
 
 #[test]
