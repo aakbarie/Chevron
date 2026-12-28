@@ -1,0 +1,18 @@
+[package]
+name = "project-server"
+description = "Answers browsers and other programs"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "%slug%-server"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+project-core.workspace = true
+project-shared.workspace = true
+serde.workspace = true
+tokio = { version = "1", default-features = false, features = ["macros", "net", "rt-multi-thread"] }
+tower-http = { version = "0.6", default-features = false, features = ["fs"] }

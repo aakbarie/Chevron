@@ -1,0 +1,4 @@
+# Only for Rust on Windows without the C++ tools of Microsoft. Rust brings a linker that needs nothing else.
+[target.x86_64-pc-windows-gnu]
+linker = "rust-lld"
+rustflags = ["-C", "linker-flavor=ld.lld", "-C", "link-self-contained=yes"]

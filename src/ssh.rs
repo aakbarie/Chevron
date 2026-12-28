@@ -154,7 +154,7 @@ impl Remote {
         let program = program().ok_or("This computer has no ssh program")?;
         let command = format!("cd {} && exec \"${{SHELL:-sh}}\" -l", quote(folder));
         let args = ["-tt", "-o", "ServerAliveInterval=15", "-o", "ClearAllForwardings=yes", "--", &self.target, &command];
-        Ok(Start { name: self.target.clone(), program, args: args.into_iter().map(str::to_owned).collect(), folder: None })
+        Ok(Start { name: self.target.clone(), program, args: args.into_iter().map(str::to_owned).collect(), folder: None, given: Vec::new() })
     }
 
     pub fn expand(&self, path: &str) -> String {

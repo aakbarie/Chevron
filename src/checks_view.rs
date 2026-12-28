@@ -59,7 +59,7 @@ pub fn section(app: &App, ui: &mut Ui, look: &Look, task: &Task, actions: &mut V
         });
         fact(ui, look, &format!("Tests run what {} wrote, on a copy of {}.", task.who.name(), name_of(&task.root)));
     }
-    let news = !report.wrong.is_empty() || !hidden.is_empty() || tests.is_some_and(|t| t.failures().iter().any(|t| !t.before) && !t.runs());
+    let news = !report.wrong.is_empty() || !hidden.is_empty() || tests.is_some_and(|t| (t.failures().iter().any(|t| !t.before) || !t.broken.is_empty() && !t.broken_before) && !t.runs());
     if news && !task.working {
         ui.add_space(12.0);
         let label = match &task.who {
@@ -168,9 +168,12 @@ fn result(app: &App, ui: &mut Ui, look: &Look, task: &Task, tests: &Tests, actio
         ui.add(Label::new(RichText::new(why).font(theme::code(12.0)).line_height(Some(18.0)).color(look.soft)).wrap());
     }
     // Nobody else would notice that.
+    if !tests.runs() && !tests.lacks.is_empty() && !tests.all.is_empty() {
+        fact(ui, look, &format!("Some tests did not run, because {} is not installed.", tests.lacks.join(" and ")));
+    }
     let changed = task.changed_tests();
     if !changed.is_empty() && !tests.runs() {
-        let names: Vec<&str> = changed.iter().map(|n| file_name(n)).collect();
+        let names: Vec<&str> = changed.iter().map(String::as_str).collect();
         fact(ui, look, &format!("{} changed {} as well, so look at {} yourself.", task.who.name(), crate::team::together(&names), if names.len() == 1 { "it" } else { "them" }));
     }
     if tests.runs() {
@@ -178,8 +181,9 @@ fn result(app: &App, ui: &mut Ui, look: &Look, task: &Task, tests: &Tests, actio
     }
 
     let failures = tests.failures();
-    if !failures.is_empty() {
+    if !tests.broken.is_empty() || !failures.is_empty() {
         ui.add_space(12.0);
+        faults(ui, look, task, &tests.broken, actions);
         for test in failures.iter().take(SHOWN) {
             failure(ui, look, task, test, actions);
         }

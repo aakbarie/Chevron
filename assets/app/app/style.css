@@ -1,0 +1,16 @@
+:root { color-scheme: light dark; --text: #1d1d1f; --soft: #6e6e73; --page: #ffffff; --side: #f5f5f7; --accent: #0066cc; --other: #8e8e93; }
+@media (prefers-color-scheme: dark) { :root { --text: #dededf; --soft: #98989d; --page: #1d1d1f; --side: #2a2a2c; --accent: #6cb0f5; --other: #8e8e93; } }
+body { margin: 0; background: var(--page); color: var(--text); font: 17px/1.5 system-ui, sans-serif; }
+main { max-width: 40rem; margin: 0 auto; padding: 4rem 1.5rem; }
+h1 { font: 400 2.6rem/1.15 ui-serif, Georgia, serif; margin: 0 0 .75rem; }
+p { margin: 0 0 1.5rem; }
+.soft { color: var(--soft); font-size: .9rem; }
+.levels { display: inline-flex; background: var(--side); border-radius: 9px; padding: 3px; margin-bottom: 1.5rem; }
+.levels button { font: inherit; font-size: .9rem; border: 0; border-radius: 7px; padding: .3rem .9rem; background: none; color: var(--soft); cursor: pointer; }
+.levels button[aria-pressed="true"] { background: var(--page); color: var(--text); font-weight: 600; }
+svg { width: 100%; height: auto; }
+svg text { fill: var(--soft); font-size: 13px; }
+svg .changed { stroke: var(--accent); fill: var(--accent); }
+svg .unchanged { stroke: var(--other); fill: var(--other); }
+svg line { stroke-width: 2.5; }
+svg circle { stroke: var(--page); stroke-width: 2; }

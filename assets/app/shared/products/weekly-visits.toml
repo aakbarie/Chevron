@@ -1,0 +1,27 @@
+# A table that others keep, and what this project relies on. The server refuses it if it does not fit.
+
+name = "Weekly visits"
+about = "Visits in each week, by group of clinics. These are made-up numbers."
+# Who to ask about it, and how often there is a new one, such as "every Monday".
+owner = ""
+renewed = ""
+
+# CSV or Parquet, from the project's folder or with a full path.
+file = "research/example.csv"
+
+[[columns]]
+name = "group"
+kind = "text"
+about = "Whether something changed in these clinics"
+values = ["changed", "unchanged"]
+
+[[columns]]
+name = "period"
+kind = "text"
+about = "Before or after the change"
+values = ["before", "after"]
+
+[[columns]]
+name = "visits"
+kind = "number"
+about = "How many people came in this week"

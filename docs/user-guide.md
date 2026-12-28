@@ -6,6 +6,7 @@ Chevron is an editor for R and Python. You write and run code in it, and coding 
 
 - Windows 10 or 11, a Mac, or Linux
 - R or Python, if you want to run code. Requests need R as well.
+- Rust and R, if you want to build a scientific app. Rust needs no administrator.
 - Git, if you want to work with GitHub
 - Claude Code or GitHub Copilot with an account of your own, if you want to work with an agent
 
@@ -19,7 +20,7 @@ On a Mac, press Cmd where this guide says Ctrl. If a key such as F5 does somethi
 2. Type a name, and one sentence about what the project is for. In the third field, type what should be ready first, or leave it empty.
 3. Select a kind, such as **R Analysis**. The list beside it shows every file that Chevron will create.
 
-   ![The window for a new project, with a name, a sentence, four kinds of projects and a list of files](images/new-project.png)
+   ![The window for a new project, with a name, a sentence, the kinds of projects and a list of files](images/new-project.png)
 
 4. Select **Create Project**. The project opens, with its files on the left.
 
@@ -215,6 +216,24 @@ Memory Alpha is best for a question, such as how you handled something before. F
 
 4. Select **Deploy**. At first, only you can open the result.
 
+## How to turn research into an app
+
+Use this when a calculation in R should become a page or a program for other people. One version of it stays right: the one in R.
+
+1. Select **New Project…** and the kind **Scientific App**. Type a name, and select **Create Project**.
+2. On the left, select **App**. The page shows four parts from top to bottom. The blue button is always the next step.
+
+   ![The page App, with Research, Core, App and Shared Data below each other](images/app.png)
+
+3. If the page offers **Get Rust**, select it, and follow the page that opens in your browser. Then start Chevron again.
+4. Select **Check**. The first time takes some minutes, because everything is built. Wait for the sentence “It finds the same as R”.
+5. Select **Open in Browser**. If the page offers **Get It** first, select that. It adds what Rust needs to build for browsers.
+6. To give the app to somebody else, select **Build for Others**. Then hand over the folder `desktop` together with `shared` and the data.
+
+The example has made-up numbers. To put your own method in its place, change `research/estimate.R` first, and run it with the button beside **Research**. Then change `core/src/lib.rs`, or let an agent do it, until **Check** says again that both find the same.
+
+If the numbers differ, the page shows what R has found and what the core has found. R is right.
+
 ## How to write a guide like this one
 
 1. On the left, select **Guide**.
@@ -235,11 +254,14 @@ Memory Alpha is best for a question, such as how you handled something before. F
 | Chevron or the computer stopped before you saved | Start Chevron again. It brings your text back. |
 | “The rules do not work” on the page with requests | Read the sentence below it. Often a package for R is missing, or the folder was moved. Then select **Try Again**. |
 | An agent in a terminal needs you, but the dot on its tab isn't amber | Chevron only notices if the agent rings the bell of the terminal. Look for “bell” or “notifications” in the agent's own settings. |
+| “Something has changed since these tests ran” on the page **App** | The code or the numbers of R are newer than the tests. Select **Check** again. |
+| A table under **Shared Data** has a red sentence | The file is missing, or it has other columns than its description. Ask whoever keeps the file, or correct the description. |
 | The wrong version of R or Python runs your code | Press Ctrl+Shift+P and select **Choose R or Python Version…**. |
 
 ## What the words mean
 
 - **Agent**: a program that reads your code, answers questions and proposes changes
+- **Core**: the part of a scientific app that calculates, and nothing else
 - **Epic**: a part of a project that takes several tasks
 - **Business owner**: the person who decides what an app has to do. This is not the person who asked for it.
 - **Milestone**: a result that people can use, often with a date

@@ -1,0 +1,37 @@
+# One calculation, checked against R, that runs in a browser, in a window and on a server.
+
+[workspace]
+resolver = "3"
+members = ["core", "shared", "app", "server", "build-app"]
+# What `cargo test` and `cargo build` are about if nobody says more. The page takes longer to build.
+default-members = ["core", "shared", "server"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+project-core = { path = "core" }
+project-shared = { path = "shared" }
+serde = { version = "1", features = ["derive"] }
+
+# Small, as every visitor has to load it.
+[profile.web]
+inherits = "release"
+opt-level = "s"
+lto = true
+panic = "abort"
+# Keeps what tells `build-app` which features the page needs.
+strip = "debuginfo"
+
+# Shows the parts of this project on the page “App” in Chevron.
+[workspace.metadata.chevron]
+research = "research"
+core = "core"
+app = "app"
+server = "server"
+shared = "shared/products"
+# What R finds, and the test that compares the core with it.
+expected = "core/tests/from_r.csv"
+agrees = "core/tests/agrees_with_r.rs"

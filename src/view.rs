@@ -22,6 +22,7 @@ use crate::connect_view;
 use crate::flow_view;
 use crate::git::Repository;
 use crate::git_view;
+use crate::chain_view;
 use crate::guide_view;
 use crate::help_view;
 use crate::history_view;
@@ -138,6 +139,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         () if app.review.is_some() => agent_view::review(app, ui),
         () if app.planning.shown => board_view::page(app, ui),
         () if app.guide.shown => guide_view::page(app, ui),
+        () if app.chain.shown => chain_view::page(app, ui),
         () if app.overview.shown => overview_view::page(app, ui),
         () if app.requests.shown => requests_view::page(app, ui),
         () if app.integrations.shown => integrations_view::page(app, ui),
@@ -271,6 +273,7 @@ fn top(app: &mut App, ui: &mut Ui, files_shown: bool, agents_shown: bool) {
                 Some(Command::ShowOverview),
                 Some(Command::ShowRequests),
                 Some(Command::ShowBoard),
+                Some(Command::ShowApp),
                 Some(Command::ShowGit),
                 Some(Command::ShowMemory),
                 Some(Command::ShowExplorer),
@@ -281,6 +284,7 @@ fn top(app: &mut App, ui: &mut Ui, files_shown: bool, agents_shown: bool) {
             ] {
                 match command {
                     None => _ = ui.separator(),
+                    Some(Command::ShowApp) if app.chain.seen.is_none() => {}
                     Some(c) => {
                         if menu_item(ui, c) {
                             run = Some(c);
@@ -698,7 +702,7 @@ fn files(app: &mut App, ui: &mut Ui) {
         let mut show: Vec<Action> = Vec::new();
         ui.spacing_mut().item_spacing.y = 0.0;
         let area = ui.available_rect_before_wrap();
-        let pages = [
+        let mut pages = vec![
             ("All Projects", Icon::Projects, Command::ShowOverview, app.overview.shown),
             ("Requests", Icon::Requests, Command::ShowRequests, app.requests.shown),
             ("Board", Icon::Board, Command::ShowBoard, app.planning.shown),
@@ -708,6 +712,10 @@ fn files(app: &mut App, ui: &mut Ui) {
             ("Memory Alpha", Icon::Memory, Command::ShowMemory, app.memory.shown),
             ("Integrations", Icon::Key, Command::ShowIntegrations, app.integrations.shown),
         ];
+        // Only some projects have parts to show there.
+        if app.chain.seen.is_some() {
+            pages.insert(2, ("App", Icon::App, Command::ShowApp, app.chain.shown));
+        }
         // In a low window they move together, so that there is room for files.
         let tall = (area.height() * 0.6 / pages.len() as f32).clamp(24.0, 37.0);
         let (area, footer) = area.split_top_bottom_at_y((area.bottom() - 8.0 - tall * pages.len() as f32).max(area.top()));
@@ -1599,7 +1607,8 @@ fn project_fields(app: &mut App, ui: &mut Ui, look: &Look, draft: &mut Draft) ->
 
     // What kind on the left, and exactly what that creates on the right.
     let tall = if ui.ctx().content_rect().height() < 640.0 { 38.0 } else { 48.0 };
-    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), tall * 4.0 + 12.0), Sense::hover());
+    let kinds = project::Kind::ALL.len() as f32;
+    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), tall * kinds + 4.0 * (kinds - 1.0)), Sense::hover());
     let (left, right) = area.split_left_right_at_x(area.left() + area.width() * 0.46);
     for (i, kind) in project::Kind::ALL.into_iter().enumerate() {
         let rect = Rect::from_min_size(left.min + vec2(0.0, i as f32 * (tall + 4.0)), vec2(left.width() - 14.0, tall));
@@ -1617,15 +1626,17 @@ fn project_fields(app: &mut App, ui: &mut Ui, look: &Look, draft: &mut Draft) ->
     if copy {
         about_copy(app, ui, look, draft, right);
     }
-    let files = draft.files();
+    let parts = draft.shown();
     let list = ui.interact(right, ui.scope_id().with("preview"), Sense::hover());
     if !copy {
-        list.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, format!("Creates {}", files.iter().map(|f| f.0.as_str()).collect::<Vec<_>>().join(", "))));
+        list.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, format!("Creates {}", parts.iter().map(|f| f.0.as_str()).collect::<Vec<_>>().join(", "))));
     }
-    let step = (right.height() / files.len().max(8) as f32).min(20.0);
-    for (i, (name, _)) in files.iter().enumerate() {
+    let step = (right.height() / parts.len().max(8) as f32).min(20.0);
+    for (i, (name, about)) in parts.iter().enumerate() {
         let at = pos2(right.left() + 6.0, right.top() + 10.0 + i as f32 * step);
-        theme::write(ui.painter(), at, name, theme::code(12.0), look.soft, right.width() - 6.0);
+        let room = if about.is_empty() { right.width() - 6.0 } else { 72.0 };
+        theme::write(ui.painter(), at, name, theme::code(12.0), look.soft, room);
+        theme::write(ui.painter(), at + vec2(80.0, 0.0), about, theme::body(12.5), look.soft, right.width() - 86.0);
     }
 
     ui.add_space(10.0);

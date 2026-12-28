@@ -164,6 +164,7 @@ impl App {
         if self.local_root().as_ref().is_some_and(inside) {
             self.keep_files_listed(ctx);
             self.look_at_guide(ctx);
+            self.look_at_chain(ctx);
         }
         if let Some(folder) = self.settings.notes.iter().chain(&self.settings.projects).filter(|f| inside(f)).max_by_key(|f| f.len()).cloned() {
             self.learn(ctx, Some(folder));

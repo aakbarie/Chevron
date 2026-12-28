@@ -12,12 +12,15 @@ use crate::guide;
 use crate::memory::same_path;
 use crate::machine::Machine;
 use crate::repo::GITHUB;
+use crate::starter;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Kind {
     #[default]
     R,
     Python,
+    /// The research in R, the same in Rust, and a page, a window and a server for it.
+    App,
     Empty,
     /// A copy of a repository on GitHub.
     Repository,
@@ -43,12 +46,13 @@ pub struct Draft {
 }
 
 impl Kind {
-    pub const ALL: [Self; 4] = [Self::R, Self::Python, Self::Empty, Self::Repository];
+    pub const ALL: [Self; 5] = [Self::R, Self::Python, Self::App, Self::Empty, Self::Repository];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::R => "R Analysis",
             Self::Python => "Python Analysis",
+            Self::App => "Scientific App",
             Self::Empty => "Empty Project",
             Self::Repository => "From GitHub",
         }
@@ -58,6 +62,7 @@ impl Kind {
         match self {
             Self::R => "Scripts, data and output",
             Self::Python => "Scripts and packages",
+            Self::App => "From R to web, desktop and server",
             Self::Empty => "Only a README and a guide",
             Self::Repository => "A copy with its history",
         }
@@ -101,21 +106,24 @@ impl Draft {
         let folder = |path: &str| (path.to_owned(), String::new());
         let file = |path: &str, text: &str| (path.to_owned(), text.to_owned());
         let mut out = Vec::new();
-        if self.kind != Kind::Empty {
+        let analysis = matches!(self.kind, Kind::R | Kind::Python);
+        if analysis {
             out.extend([folder("data/raw/"), folder("data/clean/")]);
         }
         match self.kind {
             Kind::R => out.push(file("scripts/01-load.R", LOAD_R)),
             Kind::Python => out.push(file("scripts/01_load.py", LOAD_PYTHON)),
+            Kind::App => out.extend(starter::files(self.name.trim(), &self.folder_name())),
             Kind::Empty | Kind::Repository => {}
         }
-        if self.kind != Kind::Empty {
+        if analysis {
             out.push(folder("output/"));
         }
         let readme = self.readme(&out);
         out.push((guide::README.into(), readme));
         out.push((guide::GUIDE.into(), guide::blank_guide(self.name.trim(), &self.sentence())));
-        out.push((guide::RULES.into(), guide::rules(self.name.trim(), &self.sentence())));
+        let special = if self.kind == Kind::App { starter::RULES } else { "" };
+        out.push((guide::RULES.into(), guide::rules(self.name.trim(), &self.sentence(), special)));
         if !self.goal.trim().is_empty() {
             let item = Item { key: format!("{}-1", board::letters_for(&self.folder_name())), kind: board::Kind::Milestone, title: self.goal.trim().into(), order: 1.0, ..Default::default() };
             out.push((format!("{}/{}.md", board::FOLDER, item.key), item.print()));
@@ -123,9 +131,20 @@ impl Draft {
         match self.kind {
             Kind::R => out.extend([file(".gitignore", "# Data stays on this computer.\n/data/\n.Rhistory\n.RData\n")]),
             Kind::Python => out.extend([file(".gitignore", "# Data stays on this computer.\n/data/\n__pycache__/\n.venv/\n.ipynb_checkpoints/\n"), file("requirements.txt", "# One package on each line, such as pandas==3.0.0\n")]),
-            Kind::Empty | Kind::Repository => {}
+            Kind::App | Kind::Empty | Kind::Repository => {}
         }
         out
+    }
+
+    /// The same for people: every file, or the folders of a larger project with what is in them.
+    pub fn shown(&self) -> Vec<(String, &'static str)> {
+        let files = self.files().into_iter().map(|f| f.0);
+        if self.kind != Kind::App {
+            return files.map(|name| (name, "")).collect();
+        }
+        let folders = starter::FOLDERS_IN_SHORT.map(|(name, about)| (name.to_owned(), about));
+        let others = files.filter(|f| [guide::README, guide::RULES].contains(&f.as_str()) || f.starts_with(board::FOLDER));
+        folders.into_iter().chain([("docs/".to_owned(), "The user guide")]).chain(others.map(|name| (name, ""))).collect()
     }
 
     /// What it is for, with a full stop.
@@ -138,7 +157,11 @@ impl Draft {
     }
 
     fn readme(&self, files: &[(String, String)]) -> String {
-        let (steps, folders) = if self.kind == Kind::Empty { ("", "") } else { (STEPS, FOLDERS) };
+        let (steps, folders) = match self.kind {
+            Kind::App => (starter::STEPS, starter::FOLDERS),
+            Kind::Empty => ("", ""),
+            _ => (STEPS, FOLDERS),
+        };
         guide::readme(self.name.trim(), &self.sentence(), steps, folders, files)
     }
 }
@@ -180,7 +203,7 @@ Git and Memory Alpha leave out everything in `data`.
 
 /// Whether Chevron wrote this line into a new project.
 pub fn is_template(line: &str) -> bool {
-    !line.trim().is_empty() && ([STEPS, FOLDERS, LOAD_R, LOAD_PYTHON].iter().any(|t| t.lines().any(|l| l == line)) || guide::is_template(line))
+    !line.trim().is_empty() && ([STEPS, FOLDERS, LOAD_R, LOAD_PYTHON, starter::STEPS, starter::FOLDERS, starter::RULES].iter().any(|t| t.lines().any(|l| l == line)) || guide::is_template(line))
 }
 
 /// Create a project. Nothing that exists already is touched.

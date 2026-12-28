@@ -216,6 +216,11 @@ pub fn file_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
+/// The part after the last dot, in small letters.
+pub fn ending(path: &str) -> String {
+    file_name(path).rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

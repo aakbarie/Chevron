@@ -1,0 +1,8 @@
+# Built again whenever it is needed.
+/target/
+/web/
+/desktop/
+# Data stays on this computer.
+/data/
+.Rhistory
+.RData

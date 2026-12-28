@@ -1,16 +1,51 @@
 name: Linux
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
 permissions:
   contents: read
+# A newer change makes the run for the one before it pointless.
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - run: |
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: test-${{ hashFiles('Cargo.lock') }}
+      - name: Build the tests
+        run: cargo test --workspace --no-run
+      - name: Run the tests
+        run: bash scripts/linux.sh test
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: build-${{ hashFiles('Cargo.lock') }}
+      - name: Install what the window needs
+        run: |
           sudo apt-get update
           sudo apt-get install -y libgl1 libgl1-mesa-dri libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2 xvfb
-      - run: bash scripts/linux.sh uat
+      - name: Build the program
+        run: bash scripts/linux.sh build
+      - name: Photograph every screen
+        run: bash scripts/linux.sh uat
       - uses: actions/upload-artifact@v4
         if: always()
         with:

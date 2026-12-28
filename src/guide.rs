@@ -82,10 +82,10 @@ pub const WRITING: &str = "\
 - Show only the part that matters, in the light appearance.
 ";
 
-/// The file that tells agents how to work in this project.
-pub fn rules(name: &str, about: &str) -> String {
+/// The file that tells agents how to work in this project. `special` is what only holds for this kind of project.
+pub fn rules(name: &str, about: &str, special: &str) -> String {
     let about = if about.is_empty() { String::new() } else { format!("{about}\n\n") };
-    format!("# Instructions for Coding Agents\n\nThese are for every agent that works on {name}. Agents read them before they start, so add what they should know here.\n\n{about}{WORK}\n{WRITING}")
+    format!("# Instructions for Coding Agents\n\nThese are for every agent that works on {name}. Agents read them before they start, so add what they should know here.\n\n{about}{special}{WORK}\n{WRITING}")
 }
 
 pub fn blank_guide(name: &str, about: &str) -> String {
@@ -495,7 +495,7 @@ fn begin(root: &str) -> Result<(), String> {
         _ => None,
     });
     let about = about.unwrap_or_default();
-    for (file, text) in [(README, readme(name, "", "", "", &[])), (GUIDE, blank_guide(name, &about)), (RULES, rules(name, ""))] {
+    for (file, text) in [(README, readme(name, "", "", "", &[])), (GUIDE, blank_guide(name, &about)), (RULES, rules(name, "", ""))] {
         match put(root, file, text.as_bytes(), &Expect::New) {
             Ok(()) | Err(Fault::Exists | Fault::Changed) => {}
             Err(Fault::Other(e)) => return Err(e),
@@ -864,12 +864,12 @@ mod tests {
         put(&root, "CLAUDE.md", b"Weeks start on Monday.", &Expect::New).unwrap();
         let (file, text) = instructions(&root);
         assert!(file == Some("CLAUDE.md") && text.starts_with("Weeks start on Monday.") && text.contains("part of the work"));
-        put(&root, RULES, rules("Flu", "").replace("## Pictures", "## Pictures of mine").as_bytes(), &Expect::New).unwrap();
+        put(&root, RULES, rules("Flu", "", "").replace("## Pictures", "## Pictures of mine").as_bytes(), &Expect::New).unwrap();
         let (file, text) = instructions(&root);
         assert!(file == Some(RULES) && text.contains("Pictures of mine") && text.matches("part of the work").count() == 1);
         fs::write(Path::new(&root).join(RULES), "é".repeat(20_000)).unwrap();
         assert!(instructions(&root).1.contains("It goes on in the file."));
-        for text in [rules("Flu", "Counts visits."), blank_guide("Flu", "Counts visits."), readme("Flu", "", "", "", &[])] {
+        for text in [rules("Flu", "Counts visits.", ""), blank_guide("Flu", "Counts visits."), readme("Flu", "", "", "", &[])] {
             let own: Vec<&str> = text.lines().filter(|l| !l.is_empty() && !is_template(l) && !l.contains("Flu")).collect();
             assert!(own.len() <= 2, "Memory Alpha would learn this from every project: {own:?}");
         }

@@ -134,7 +134,7 @@ impl Ui {
     fn settle(&mut self) {
         let start = Instant::now();
         self.frame(vec![]);
-        while self.app.busy > 0 || self.app.dial.is_some() || self.app.memory.busy() || self.app.team_is_busy() || self.app.board_is_busy() || self.app.overview_is_busy() || self.app.services_are_busy() || self.app.git_is_busy() || self.app.search_is_busy() || self.app.requests.busy() || self.app.help_is_busy() || self.app.errands.busy() || self.app.others_are_busy() || self.previewing() {
+        while self.app.busy > 0 || self.app.dial.is_some() || self.app.memory.busy() || self.app.team_is_busy() || self.app.board_is_busy() || self.app.overview_is_busy() || self.app.services_are_busy() || self.app.git_is_busy() || self.app.search_is_busy() || self.app.chain_is_busy() || self.app.requests.busy() || self.app.help_is_busy() || self.app.errands.busy() || self.app.others_are_busy() || self.previewing() {
             assert!(start.elapsed() < Duration::from_secs(60), "background work did not finish");
             // Each frame counts as a moment for messages that go away again, so long waits need longer pauses.
             std::thread::sleep(if start.elapsed() < Duration::from_millis(200) { Duration::from_millis(1) } else { Duration::from_millis(25) });
@@ -249,9 +249,14 @@ impl Ui {
 
     /// Open a file and put a pretend session behind it, which repeats each request as its result.
     fn echo(&mut self, language: Language, name: &str, text: &str) {
-        use std::io::{BufRead, BufReader, Write, pipe};
         self.write(name, text);
         self.open(name);
+        self.pretend(language);
+    }
+
+    /// A session that repeats each request as its result.
+    fn pretend(&mut self, language: Language) {
+        use std::io::{BufRead, BufReader, Write, pipe};
         let (requests, input) = pipe().unwrap();
         let (output, mut replies) = pipe().unwrap();
         std::thread::spawn(move || {
@@ -8221,4 +8226,170 @@ fn the_cloud_says_when_an_agent_writes() {
     ui.size = vec2(1280.0, 330.0);
     ui.ask("Go on");
     assert!(ui.sees("Claude Code is working") && ui.sees("Stop"));
+}
+
+// ---- A scientific app
+
+impl Ui {
+    /// A new project with a core and three ways to use it, and its page on show. Its tests print this.
+    fn with_parts(said: &str, tools: crate::chain::Tools) -> Self {
+        let mut ui = Self::empty();
+        let home = ui.at("Projects");
+        let draft = crate::project::Draft { name: "Flu Season".into(), kind: crate::project::Kind::App, ..Default::default() };
+        let root = crate::project::create(&home, &draft).unwrap();
+        let said = said.to_owned();
+        ui.app.chain.hands = Some(crate::chain::Hands {
+            look: std::sync::Arc::new(move |_| tools.clone()),
+            test: std::sync::Arc::new(move |_, _, _, hear| {
+                said.lines().for_each(hear);
+                Ok(())
+            }),
+        });
+        ui.app.open_folder(&ui.ctx, root);
+        ui.settle();
+        ui.click("App");
+        ui
+    }
+
+    fn all_tools() -> crate::chain::Tools {
+        crate::chain::Tools { cargo: Some("/tools/cargo".into()), browser: true }
+    }
+
+    /// The tests of the core, until they are over.
+    fn check_core(&mut self) {
+        self.click("Check");
+        self.wait_for(|ui| ui.app.chain.check.as_ref().is_some_and(|c| !c.runs()));
+    }
+}
+
+#[test]
+fn a_scientific_app_is_shown_from_the_research_to_the_data() {
+    let right = crate::cargo::tests::FAILING.replace("FAILED", "ok");
+    let mut ui = Ui::with_parts(&right, Ui::all_tools());
+    // Tall enough for all of it.
+    ui.size.y = 1100.0;
+    ui.settle();
+    for name in ["Research", "Core", "In a browser", "In a window", "On a server", "Shared Data", "Weekly visits", "Run estimate.R"] {
+        assert!(ui.sees(name), "{name}: {:?}", ui.nodes);
+    }
+    assert!(ui.sees("It decides what is right. R wrote down what it finds just now."), "{:?}", ui.nodes);
+    assert!(ui.sees("Nobody is named as its owner yet. The file changed just now."), "{:?}", ui.nodes);
+
+    // The core comes before anybody uses it.
+    ui.check_core();
+    assert!(ui.sees("It finds the same as R. All 4 tests pass."), "{:?}", ui.nodes);
+
+    // The page opens as soon as the server answers, and only once.
+    ui.click("Open in Browser");
+    let terminal = ui.app.terminals.last_mut().unwrap();
+    assert_eq!((terminal.name(), terminal.start.program.as_str(), terminal.start.args.join(" ").as_str()), ("Browser", "/tools/cargo", "run -p build-app -- serve"));
+    assert!(terminal.start.given.contains(&("PORT".into(), "3000".into())), "{:?}", terminal.start.given);
+    assert!(!terminal.focus, "the keyboard stays on the page");
+    terminal.print("    Building [==>   ] 12/231: arrow\r\n");
+    ui.settle();
+    assert!(ui.sees("Building, 12 of 231 parts are done…") && ui.opened.is_empty(), "{:?}", ui.nodes);
+    ui.app.terminals[0].print("Ready at http://127.0.0.1:3000\r\n");
+    ui.settle();
+    ui.settle();
+    assert_eq!(ui.opened, ["http://127.0.0.1:3000"]);
+    assert!(ui.sees("It answers at http://127.0.0.1:3000, only on this computer."), "{:?}", ui.nodes);
+
+    // One server is enough for both.
+    assert!(ui.sees("The server behind the page answers other programs, too.") && !ui.sees("Start Server"), "{:?}", ui.nodes);
+    ui.click("Stop");
+    assert!(ui.app.terminals.is_empty());
+    ui.click("Start Server");
+    ui.click("Open in Browser");
+    assert_eq!(ui.app.terminals.iter().map(|t| t.name()).collect::<Vec<_>>(), ["Browser"], "it takes the place of the other");
+    ui.click("Stop");
+
+    ui.click("Open Window");
+    ui.app.terminals[0].ended = Some("It has ended with exit code 101.".into());
+    ui.settle();
+    assert!(ui.sees("It did not work. The terminal says why.") && ui.sees("Show Terminal"), "{:?}", ui.nodes);
+    ui.click("Build for Others");
+    assert_eq!(ui.app.terminals.last().unwrap().start.args.last().unwrap(), "desktop");
+
+    // Escape goes back, and the shortcut comes here again.
+    ui.press(Modifiers::NONE, Key::Escape);
+    assert!(!ui.app.chain.shown);
+    ui.press(CTRL_SHIFT, Key::A);
+    assert!(ui.app.chain.shown && ui.sees("It finds the same as R. All 4 tests pass."), "the result is still there");
+}
+
+#[test]
+fn a_core_that_disagrees_with_r_is_a_task_for_the_agent() {
+    let mut ui = Ui::with_parts(crate::cargo::tests::FAILING, Ui::all_tools());
+    ui.check_core();
+    assert!(ui.sees("It does not find the same as R.") && ui.sees("the core finds the same as r"), "{:?}", ui.nodes);
+    assert!(ui.sees("effect at level 0.95: the core has 16.83333333333333, R has 17.5"), "{:?}", ui.nodes);
+    // The numbers may come from data, so they are not in the request.
+    ui.click("Copy a Request for Your Agent");
+    assert!(ui.copied.contains("the test the_core_finds_the_same_as_r fails (core/tests/agrees_with_r.rs:17)") && !ui.copied.contains("17.5"), "{}", ui.copied);
+    assert!(ui.copied.contains("research decides what is right, so leave core/tests/from_r.csv as it is"), "{}", ui.copied);
+    ui.click("agrees_with_r.rs, line 17");
+    assert!(ui.app.page_shown() && ui.front_doc().unwrap().path.as_ref().unwrap().ends_with("agrees_with_r.rs"));
+    let at = ui.cursor().start;
+    assert_eq!(ui.text().chars().take(at).filter(|c| *c == '\n').count(), 16);
+
+    let mut ui = Ui::with_parts(crate::cargo::tests::BROKEN, Ui::all_tools());
+    ui.check_core();
+    assert!(ui.sees("The code does not compile.") && ui.sees("mismatched types") && ui.sees("lib.rs, line 52"), "{:?}", ui.nodes);
+
+    // A change to the core makes the result old.
+    ui.app.chain.check = None;
+    let mut ui = Ui::with_parts(&crate::cargo::tests::FAILING.replace("FAILED", "ok"), Ui::all_tools());
+    ui.check_core();
+    std::thread::sleep(Duration::from_millis(30));
+    ui.make("Projects/Flu Season/core/src/lib.rs", "//! Another core.\n");
+    let ctx = ui.ctx.clone();
+    ui.app.check_files(&ctx);
+    ui.settle();
+    assert!(ui.sees("Something has changed since these tests ran."), "{:?}", ui.nodes);
+}
+
+#[test]
+fn what_is_missing_for_an_app_is_one_click_away() {
+    let mut ui = Ui::with_parts("", crate::chain::Tools::default());
+    assert!(ui.sees("Rust is not installed on this computer. It needs no administrator.") && !ui.sees("Open in Browser"), "{:?}", ui.nodes);
+    ui.click("Get Rust");
+    assert_eq!(ui.opened, ["https://rustup.rs"]);
+
+    let mut ui = Ui::with_parts("", crate::chain::Tools { browser: false, ..Ui::all_tools() });
+    assert!(ui.sees("Rust still needs its part for browsers.") && ui.sees("Open Window"), "{:?}", ui.nodes);
+    ui.click("Get It");
+    let start = &ui.app.terminals[0].start;
+    assert!(start.program.contains("rustup") && start.args == ["target", "add", "wasm32-unknown-unknown"], "{start:?}");
+
+    // Other projects have no such page.
+    let mut ui = Ui::new();
+    assert!(!ui.sees("App"));
+    ui.app.run(&ui.ctx.clone(), Command::ShowApp);
+    ui.settle();
+    assert!(!ui.app.chain.shown && ui.message().contains("Scientific App"), "{}", ui.message());
+}
+
+#[test]
+fn the_research_runs_in_the_usual_session() {
+    let mut ui = Ui::with_parts("", Ui::all_tools());
+    ui.pretend(Language::R);
+    ui.click("Run estimate.R");
+    ui.finish();
+    let run = ui.app.sessions[0].runs.last().unwrap();
+    assert!(run.code.text.contains("Difference in differences") && run.code.file.ends_with("estimate.R"), "{:?}", run.code);
+    ui.settle();
+    assert!(!ui.app.chain.running && ui.app.results.shown && ui.app.chain.shown);
+}
+
+#[test]
+fn smoke_a_scientific_app_at_every_size() {
+    for size in [vec2(720.0, 460.0), vec2(1280.0, 800.0), vec2(3840.0, 2160.0), vec2(200.0, 120.0)] {
+        let mut ui = Ui::with_parts(crate::cargo::tests::FAILING, Ui::all_tools());
+        ui.check_core();
+        ui.app.start_way(&ui.ctx.clone(), crate::chain::Way::Window);
+        ui.size = size;
+        ui.settle();
+        ui.press(Modifiers::NONE, Key::Escape);
+        assert!(!ui.app.chain.shown);
+    }
 }

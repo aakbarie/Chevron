@@ -1,4 +1,5 @@
 use super::*;
+use crate::cargo;
 use crate::machine::tests::TempDir;
 
 /// A project in R and Python, with things that must not go along.
@@ -30,7 +31,7 @@ fn project() -> TempDir {
 
 fn order(dir: &TempDir, copies: &TempDir, pieces: Vec<Piece>) -> Order {
     let programs = LANGUAGES.map(|l| (l, Some("pretend".to_owned()))).into();
-    Order { root: dir.0.to_string_lossy().into_owned(), pieces, programs, data: false, folder: copies.0.clone() }
+    Order { root: dir.0.to_string_lossy().into_owned(), pieces, programs, rust: None, data: false, folder: copies.0.clone() }
 }
 
 fn piece(name: &str, before: Option<&str>, after: &str) -> Piece {
@@ -162,7 +163,7 @@ fn the_sentence_says_what_matters() {
     let (good, bad, old, skip) = (test(Outcome::Passed, false), test(Outcome::Failed, false), test(Outcome::Failed, true), test(Outcome::Skipped, false));
     let say = |state: State, all: &[&Test]| {
         let mut tests = Tests {
-            id: 1, about: vec![], state, tools: vec![], all: all.iter().map(|t| (*t).clone()).collect(), remarks: vec![], left_out: vec![], lacks: vec![], began: Instant::now(), took: Duration::ZERO, brake: Arc::default(),
+            id: 1, about: vec![], state, tools: vec![], all: all.iter().map(|t| (*t).clone()).collect(), remarks: vec![], left_out: vec![], lacks: vec![], broken: vec![], broken_before: false, compiles: false, built: None, began: Instant::now(), took: Duration::ZERO, brake: Arc::default(),
         };
         if all.is_empty() {
             tests.lacks = vec!["pytest".into()];
@@ -207,7 +208,173 @@ fn code_of_an_agent_gets_no_keys() {
     }
 }
 
+/// A workspace in Rust, with the core that `cargo::tests` has the output of.
+fn rust_project() -> TempDir {
+    let dir = TempDir::new();
+    write(&dir, &[
+        ("Cargo.toml", "[workspace]\nmembers = [\"core\"]\nresolver = \"3\"\n\n[workspace.package]\nedition = \"2024\"\n"),
+        ("core/Cargo.toml", "[package]\nname = \"project-core\"\nversion = \"0.1.0\"\nedition.workspace = true\n"),
+        ("core/src/lib.rs", "//! One.\npub fn one() -> f64 { 1.0 }\n"),
+        ("core/tests/agrees_with_r.rs", "#[test]\nfn the_core_finds_the_same_as_r() { assert_eq!(project_core::one(), 1.0); }\n"),
+        (".cargo/config.toml", "[build]\n"),
+        ("target/debug/old.txt", "built\n"),
+    ]);
+    dir
+}
+
+type Jobs = Arc<Mutex<Vec<(Vec<String>, bool)>>>;
+
+/// Stands for Cargo: says something of its own for each text of the core.
+fn pretend_rust(said: &'static [(&'static str, &'static str)], jobs: &Jobs) -> rust::Hands {
+    let jobs = Arc::clone(jobs);
+    rust::Hands {
+        read: Arc::new(|_, _| Vec::new()),
+        run: Arc::new(move |job, _, hear| {
+            jobs.lock().unwrap().push((job.args.clone(), job.offline));
+            assert!(job.built.ends_with("target/checks") && !job.built.starts_with(&job.copy));
+            let core = fs::read_to_string(job.copy.join("core/src/lib.rs")).unwrap();
+            hear("cargo 1.95.0");
+            said.iter().find(|s| core.contains(s.0)).map_or("", |s| s.1).lines().for_each(hear);
+            Ok(())
+        }),
+    }
+}
+
+/// The core changes from one text to another. What the run tells, its failed tests, and those that failed before.
+fn core_becomes(before: &str, after: &str, more: Vec<Piece>, said: &'static [(&'static str, &'static str)]) -> (Vec<String>, Vec<Test>, Vec<(String, String)>, Jobs) {
+    let (dir, copies, jobs) = (rust_project(), TempDir::new(), Jobs::default());
+    write(&dir, &[("core/src/lib.rs", before)]);
+    let mut order = order(&dir, &copies, [vec![piece("core/src/lib.rs", Some(before), after)], more].concat());
+    order.rust = Some(pretend_rust(said, &jobs));
+    let (told, mut tests, earlier) = tell_of(&order, &pretend(Arc::default()));
+    tests.retain(|t| t.outcome == Outcome::Failed);
+    assert_eq!(fs::read_dir(&copies.0).unwrap().count(), 0);
+    (told, tests, earlier, jobs)
+}
+
+const SAID: &[(&str, &str)] = &[("wrong", cargo::tests::FAILING), ("odd", cargo::tests::BROKEN), ("lacking", "error: no matching package named `polar` found\n")];
+
+#[test]
+fn rust_tests_that_fail_have_a_place_and_a_past() {
+    let (told, tests, before, jobs) = core_becomes("fine", "wrong", vec![], SAID);
+    let failed: Vec<_> = tests.iter().map(|t| (t.name.as_str(), t.place())).collect();
+    assert_eq!(failed, [("the_core_finds_the_same_as_r", "core/tests/agrees_with_r.rs:17".to_owned())]);
+    assert!(tests[0].message.starts_with("effect at level 0.95") && before.is_empty());
+    assert!(told.contains(&"Tool(\"Cargo 1.95.0\")".into()) && told.contains(&"Progress(31, 154)".into()) && told.contains(&"Compiles".into()), "{told:?}");
+    let words = |all: &[&str]| all.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
+    assert_eq!(*jobs.lock().unwrap(), [(words(&["test", "--no-fail-fast"]), false), (words(&["test", "--no-fail-fast", "--", "--exact", "the_core_finds_the_same_as_r"]), false)]);
+    let (_, _, before, _) = core_becomes("wrong", "wrong as well", vec![], SAID);
+    assert_eq!(before, [("core/tests/agrees_with_r.rs".to_owned(), "the_core_finds_the_same_as_r".to_owned())]);
+}
+
+#[test]
+fn rust_code_that_does_not_compile_is_told_apart_as_well() {
+    let broken = |told: &[String]| told.iter().filter(|t| t.starts_with("Broken")).cloned().collect::<Vec<_>>();
+    let (told, tests, _, jobs) = core_becomes("fine", "odd", vec![], SAID);
+    assert_eq!(broken(&told), ["Broken(Fault { file: \"core/src/lib.rs\", line: 52, text: \"mismatched types\" })"]);
+    assert!(tests.is_empty() && !told.contains(&"Compiles".into()));
+    assert_eq!(jobs.lock().unwrap()[1].0, ["test", "--no-run"]);
+    let (told, ..) = core_becomes("odd", "odd as well", vec![], SAID);
+    assert_eq!(broken(&told).last().map(String::as_str), Some("BrokenBefore"));
+}
+
+#[test]
+fn packages_that_an_agent_chose_are_not_fetched() {
+    let (dir, copies, jobs) = (rust_project(), TempDir::new(), Jobs::default());
+    for (name, offline) in [("core/Cargo.toml", true), ("Cargo.lock", true), (".cargo/config.toml", true), ("core/src/lib.rs", false)] {
+        let mut order = order(&dir, &copies, vec![piece(name, Some(""), "lacking"), piece("core/src/lib.rs", Some(""), "lacking")]);
+        order.rust = Some(pretend_rust(SAID, &jobs));
+        let trouble = perform(&order, &pretend(Arc::default()), &Brake::default(), &|_| {}).unwrap_err();
+        assert!(trouble.starts_with("no matching package named `polar` found"));
+        assert_eq!((jobs.lock().unwrap().pop().unwrap().1, trouble.contains("does not fetch")), (offline, offline), "{name}");
+    }
+}
+
+#[test]
+fn the_copy_of_a_rust_project_is_new_for_cargo() {
+    let (dir, copies) = (rust_project(), TempDir::new());
+    let long_ago = SystemTime::now() - Duration::from_secs(7 * 24 * 3600);
+    fs::File::options().append(true).open(dir.0.join("core/src/lib.rs")).unwrap().set_modified(long_ago).unwrap();
+    let copy = Copy::make(&order(&dir, &copies, vec![]), &Brake::default()).unwrap();
+    assert_eq!(copy.names, [".cargo/config.toml", "Cargo.toml", "core/Cargo.toml", "core/src/lib.rs", "core/tests/agrees_with_r.rs"]);
+    let changed = copy.at.join("core/src/lib.rs").metadata().unwrap().modified().unwrap();
+    assert!(changed.elapsed().unwrap() < Duration::from_secs(60), "or it would test what it has built for other changes");
+}
+
+#[test]
+fn a_file_is_read_in_the_edition_of_its_package() {
+    let files = [
+        ("Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\", \"c\"]\n[workspace.package]\nedition = \"2021\"\n"),
+        ("a/Cargo.toml", "[package]\nname = \"a\"\nedition.workspace = true\n"),
+        ("b/Cargo.toml", "[package]\nname = \"b\"\nedition = \"2018\"\n"),
+        ("c/Cargo.toml", "[package]\nname = \"c\"\n"),
+        ("d/Cargo.toml", "[package]\nname = \"d\"\nedition.workspace = true\n[workspace.package]\nedition = \"2024\"\n"),
+    ];
+    let text_of = |name: &str| files.iter().find(|f| f.0 == name).map(|f| f.1.to_owned());
+    for (name, edition) in [("a/src/deep/x.rs", Some("2021")), ("b/build.rs", Some("2018")), ("c/src/lib.rs", Some("2015")), ("d/src/lib.rs", Some("2024")), ("loose.rs", None)] {
+        assert_eq!(rust::edition(name, &text_of).as_deref(), edition, "{name}");
+    }
+    assert!(rust::is_test("core/tests/a.rs") && !rust::is_test("core/src/tests.rs") && !rust::is_test("tests/a.R"));
+}
+
 // ---- With the real programs. These need `target/checks`, see the README.
+
+#[test]
+#[ignore = "starts the installed Rust"]
+fn rust_reads_code_without_running_it() {
+    let read = |edition: &str, text: &str| (rust::Hands::real().read)(edition, text).into_iter().map(|f| (f.line, f.text)).collect::<Vec<_>>();
+    for (edition, text) in [
+        ("2024", "mod missing;\nuse gone::Thing;\nfn main() { if let Some(x) = Some(1) && x > 0 { println!(\"{x}\") } }\n"),
+        ("2021", "pub fn gen() {}\n"),
+        ("2024", "#![no_such_thing]\nmacro_rules! m { () => { } }\nm!(anything );\n"),
+        ("2024", ""),
+    ] {
+        assert_eq!(read(edition, text), [], "{text}");
+    }
+    let wrong = read("2024", "fn a() {}\n\nfn b( {\n");
+    assert!(!wrong.is_empty() && wrong[0].0 == 3, "{wrong:?}");
+    let long = format!("{}fn b() {{ let x = ; }}\n", "/// Words that go on for a while, to fill what lies between the two programs.\npub fn a() {}\n".repeat(20_000));
+    assert_eq!(read("2024", &long).first().map(|f| f.0), Some(40_001));
+}
+
+/// Builds in `target/rust-check`, which is inside this project.
+#[test]
+#[ignore = "builds and runs a small project with the installed Rust"]
+fn tests_with_cargo() {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/rust-check");
+    let project = base.join("small-project");
+    _ = fs::create_dir_all(&project);
+    let dir = TempDir(project.clone());
+    let one = "pub fn one() -> f64 { 1.0 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn it_is_small() { assert!(super::one() < 5.0); }\n    #[test]\n    fn it_was_wrong_before() { assert!(super::one() < 0.0, \"far too large\"); }\n}\n";
+    write(&dir, &[
+        ("Cargo.toml", "[workspace]\nmembers = [\"core\"]\nresolver = \"3\"\n\n[workspace.package]\nedition = \"2024\"\n"),
+        ("core/Cargo.toml", "[package]\nname = \"small-core\"\nversion = \"0.1.0\"\nedition.workspace = true\n"),
+        ("core/src/lib.rs", one),
+        ("core/tests/agrees.rs", "#[test]\nfn it_is_one() { assert_eq!(small_core::one(), 1.0, \"it should be one\"); }\n"),
+    ]);
+    let linker = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/app/cargo-config.toml")).unwrap();
+    write(&dir, &[(".cargo/config.toml", &linker)]);
+    let copies = TempDir::new();
+    let with = |after: &str| {
+        let mut order = order(&dir, &copies, vec![piece("core/src/lib.rs", Some(one), after)]);
+        order.rust = Some(rust::Hands::real());
+        tell_of(&order, &pretend(Arc::default()))
+    };
+    // One after the other, so that each would find what the last one has built.
+    for _ in 0..2 {
+        let (told, tests, before) = with(&one.replace("1.0 }", "2.0 }\nfn unused() {}"));
+        let failed: Vec<String> = tests.iter().filter(|t| t.outcome == Outcome::Failed).map(|t| format!("{} {}", t.name, t.place())).collect();
+        assert_eq!(failed, ["tests::it_was_wrong_before core/src/lib.rs:9", "it_is_one core/tests/agrees.rs:2"], "{told:?}");
+        assert_eq!(before, [("core/src/lib.rs".to_owned(), "tests::it_was_wrong_before".to_owned())]);
+        assert!(told.iter().any(|t| t.contains("Remark") && t.contains("`unused` is never used")) && told.iter().any(|t| t.starts_with("Tool(\"Cargo 1.")), "{told:?}");
+        let (_, tests, _) = with(&format!("{one}\n"));
+        assert_eq!(tests.iter().filter(|t| t.outcome == Outcome::Passed).count(), 2, "nothing is left of the last change");
+        let (told, tests, _) = with(&one.replace("1.0 }", "\"one\" }"));
+        assert!(tests.is_empty() && told.iter().any(|t| t.contains("Broken(Fault { file: \"core/src/lib.rs\", line: 1, text: \"mismatched types\"")), "{told:?}");
+    }
+    assert_eq!(fs::read_dir(&copies.0).unwrap().count(), 0);
+    std::mem::forget(dir);
+}
 
 fn installed(language: Language) -> String {
     let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/checks");

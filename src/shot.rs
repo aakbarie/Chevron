@@ -1289,6 +1289,54 @@ const SCENES: &[(&str, Step, f64)] = &[
         app.settings.home = Some("C:\\Projects".into());
         app.dialog = Some(Dialog::Project(flu_season(Kind::R)));
     }, 0.9),
+    // A scientific app, from the research to the data
+    ("S0-new-app", |app, ctx| {
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1100.0, 720.0)));
+        app.settings.home = Some("C:\\Projects".into());
+        app.dialog = Some(Dialog::Project(flu_season(Kind::App)));
+    }, 1.2),
+    ("S1-app-project", |app, ctx| {
+        app.dialog = None;
+        app.settings.home = Some(in_demo("Apps"));
+        app.settings.show_files = true;
+        app.settings.show_agents = false;
+        app.agents.connected = vec![Agent::Claude];
+        app.chain.hands = Some(pretend_cargo(true));
+        _ = std::fs::remove_dir_all(in_demo("Apps/Flu Season"));
+        let root = crate::project::create(&in_demo("Apps"), &flu_season(Kind::App)).expect("a project");
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(1_300);
+        for name in ["core/tests/from_r.csv", "research/estimate.R", "research/example.csv"] {
+            _ = std::fs::File::options().write(true).open(PathBuf::from(&root).join(name)).and_then(|f| f.set_modified(old));
+        }
+        app.open_folder(ctx, root);
+    }, 1.8),
+    ("S1a-app", |app, ctx| app.show_app(ctx), 1.0),
+    ("S2-app-checks", |app, ctx| app.check_core(ctx), 0.6),
+    ("S3-app-agrees", |_, _| {}, 1.6),
+    ("S4-app-builds", |app, _| {
+        app.pretend_way(crate::chain::Way::Browser, "   Compiling dioxus-web v0.7.10\r\n   Compiling project-app v0.1.0\r\n    Building [=========>       ] 187/231: project-app\r\n");
+    }, 0.8),
+    ("S5-app-answers", |app, _| {
+        app.pretend_way(crate::chain::Way::Browser, "    Finished `web` profile [optimized] target(s) in 41.20s\r\nThe page is in the folder web. Visitors load 371 KB.\r\n     Running `target\\debug\\flu-season-server.exe`\r\nReady at http://127.0.0.1:3000\r\n");
+    }, 0.8),
+    ("S5a-app-dark", |app, ctx| app.run(ctx, Command::DarkAppearance), 0.7),
+    ("S6-app-disagrees-dark", |app, ctx| {
+        app.terminals.clear();
+        app.chain.hands = Some(pretend_cargo(false));
+        app.check_core(ctx);
+    }, 2.4),
+    ("S7-app-disagrees", |app, ctx| app.run(ctx, Command::LightAppearance), 0.7),
+    ("S8-app-table-does-not-fit", |app, ctx| {
+        let table = PathBuf::from(in_demo("Apps/Flu Season/shared/products/clinics.toml"));
+        _ = std::fs::write(table, "name = \"Clinics\"\nowner = \"the data team\"\nrenewed = \"every Monday\"\nfile = \"research/example.csv\"\n[[columns]]\nname = \"beds\"\nkind = \"number\"\n");
+        app.chain.tools = Some(crate::chain::Tools { cargo: Some("cargo".into()), browser: false });
+        app.look_at_chain(ctx);
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1100.0, 900.0)));
+    }, 1.0),
+    ("S9-app-narrow", |app, ctx| {
+        app.settings.show_files = false;
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(520.0, 900.0)));
+    }, 1.0),
     // The rules below are pretend, and so are the people. Nothing starts R.
     ("U0-requests-project", |app, ctx| {
         demo_requests();
@@ -1627,6 +1675,29 @@ fn demo_requests() {
     ]});
     let draft = json!({"summary": "The visits of all clinics are put together by hand every week.", "note": "", "requirements": decided, "open_issues": [{"question": "Which files can the clinics send?", "why": "The report reads them.", "owner": "Business owner", "blocks": ["REQ-002"]}]});
     request("RQ-20270111-140500-7be2", "2027-01-11T14:05:00-0800", "Kim Novak", "The visits of our clinics are in five different places.", "approved", json!({"draft": draft, "plan": plan, "approval": {"by": "Sam Rivera", "at": "2027-01-11T16:20:00-0800", "handoff_sha256": crate::delivery::seal(HANDOFF.as_bytes())}}));
+}
+
+/// Cargo as it would answer, in the time that a person needs to read it.
+fn pretend_cargo(right: bool) -> crate::chain::Hands {
+    crate::chain::Hands {
+        look: Arc::new(|_| crate::chain::Tools { cargo: Some("cargo".into()), browser: true }),
+        test: Arc::new(move |_, _, _, hear| {
+            hear("    Building [========>        ] 87/154: arrow-cast");
+            std::thread::sleep(std::time::Duration::from_millis(1_200));
+            hear("     Running unittests src\\lib.rs (target\\debug\\deps\\project_core-1.exe)");
+            hear("test tests::a_clear_change_is_found ... ok");
+            hear("test tests::what_cannot_be_computed_says_why ... ok");
+            hear("     Running tests\\agrees_with_r.rs (target\\debug\\deps\\agrees_with_r-1.exe)");
+            hear(&format!("test the_core_finds_the_same_as_r ... {}", if right { "ok" } else { "FAILED" }));
+            if !right {
+                hear("---- the_core_finds_the_same_as_r stdout ----");
+                hear("thread 'the_core_finds_the_same_as_r' (1) panicked at core\\tests\\agrees_with_r.rs:17:13:");
+                hear("standard_error at level 0.95: the core has 3.51, R has 3.667183159215302");
+                hear("test result: FAILED.");
+            }
+            Ok(())
+        }),
+    }
 }
 
 /// A guide as it should be, with one picture that is there and one that is missing.

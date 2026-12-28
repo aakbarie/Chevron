@@ -11,6 +11,7 @@ use eframe::egui::{ColorImage, Context, Key, KeyboardShortcut, Modifiers, Viewpo
 
 use crate::agent::{Agents, Change};
 use crate::board::{Board, Kind};
+use crate::chain::{self, Chain};
 use crate::checks::{self, Checks};
 use crate::connect::{Client, Link};
 use crate::git::Outgoing;
@@ -85,6 +86,8 @@ pub struct App {
     pub errands: Errands,
     /// The README and the user guide of the open project.
     pub guide: Guide,
+    /// The parts of the open project, if it is a scientific app.
+    pub chain: Chain,
     pub planning: Planning,
     pub overview: Overview,
     pub requests: Requests,
@@ -369,6 +372,7 @@ pub enum Event {
     Git(Happened),
     Search(search::Happened),
     Guide(guide::Happened),
+    Chain(chain::Happened),
     Help(help::Happened),
     /// The files of a project that was opened again.
     Again { desk: Desk, files: Vec<Again> },
@@ -512,6 +516,7 @@ commands! {
     PreviousPane "Go to Previous Pane" key(Modifiers::SHIFT, Key::F6);
     NextPane "Go to Next Pane" key(Modifiers::NONE, Key::F6);
     ShowGuide "Show or Hide Guide" key(CTRL_SHIFT, Key::U);
+    ShowApp "Show or Hide App" key(CTRL_SHIFT, Key::A);
     ShowBoard "Show or Hide Board" key(CTRL, Key::K);
     NewTask "New Task…" key(CTRL, Key::T);
     BringProjects "Add Projects from Azure DevOps, TeamDynamix or Wrike…" None;
@@ -558,6 +563,7 @@ impl App {
             agents: Agents::default(),
             errands: Errands::default(),
             guide: Guide::default(),
+            chain: Chain::default(),
             outside: Outside::default(),
             checks: Checks::default(),
             planning: Planning::default(),
@@ -683,6 +689,7 @@ impl App {
         self.follow_debugging(ctx);
         self.follow_tables();
         self.follow_terminals(ctx);
+        self.follow_chain(ctx);
     }
 
     fn handle(&mut self, ctx: &Context, event: Event) {
@@ -753,6 +760,7 @@ impl App {
             Event::Keys(what) => self.keys_happened(ctx, what),
             Event::Errand(what) => self.errand_happened(ctx, what),
             Event::Guide(what) => self.guide_happened(ctx, what),
+            Event::Chain(what) => self.chain_happened(ctx, what),
             Event::Server(what) => self.server_happened(ctx, what),
             Event::BoardSaved(result) => self.finish_saving_board(ctx, result),
             Event::Links(links) => {
@@ -905,6 +913,7 @@ impl App {
         self.look_at_board(ctx);
         self.look_at_git(ctx);
         self.keep_files_listed(ctx);
+        self.look_at_chain(ctx);
     }
 
     /// Read the visible folders again.
@@ -1030,7 +1039,7 @@ impl App {
 
     /// Whether documents are on show, and not something in place of them.
     pub fn page_shown(&self) -> bool {
-        self.review.is_none() && !self.memory.shown && !self.exploring && !self.planning.shown && !self.guide.shown && !self.overview.shown && !self.requests.shown && !self.repo.shown && !self.integrations.shown && !self.search.shown && !self.past.shown && self.table.is_none()
+        self.review.is_none() && !self.memory.shown && !self.exploring && !self.planning.shown && !self.guide.shown && !self.chain.shown && !self.overview.shown && !self.requests.shown && !self.repo.shown && !self.integrations.shown && !self.search.shown && !self.past.shown && self.table.is_none()
     }
 
     /// Close what lies over the documents, and go on typing.
@@ -1046,6 +1055,7 @@ impl App {
         self.review = None;
         self.planning.shown = false;
         self.guide.shown = false;
+        self.chain.shown = false;
         self.repo.shown = false;
         self.search.shown = false;
         self.table = None;
@@ -1160,6 +1170,7 @@ impl App {
         self.look_at_git(ctx);
         self.keep_files_listed(ctx);
         self.look_at_guide(ctx);
+        self.look_at_chain(ctx);
         self.look_for_projects(ctx);
         self.look_for_apps(ctx, false);
         self.learn_if_stale(ctx);
@@ -1588,6 +1599,8 @@ impl App {
             Command::SendChanges => self.offer_changes(ctx, None),
             Command::ShowGuide if self.guide.shown => self.back(),
             Command::ShowGuide => self.show_guide(ctx),
+            Command::ShowApp if self.chain.shown => self.back(),
+            Command::ShowApp => self.show_app(ctx),
             Command::ShowBoard if self.planning.shown => self.back(),
             Command::ShowBoard => self.show_board(ctx),
             Command::ShowGit if self.repo.shown => self.back(),

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::Context;
 
 use crate::app::{App, Dialog, Find, Workspace};
+use crate::chain::Chain;
 use crate::debug::Debugging;
 use crate::deploy::Deploy;
 use crate::document::{Document, file_name};
@@ -60,6 +61,8 @@ macro_rules! room {
                 swap(&mut self.draft, &mut app.agents.draft);
                 // Plans from agents are about any project, so they stay where they were.
                 swap(&mut self.planning.plans, &mut app.planning.plans);
+                // Cargo is the same for all of them.
+                swap(&mut self.chain.hands, &mut app.chain.hands);
             }
         }
     };
@@ -77,6 +80,7 @@ room! {
     search: Search = Search::default();
     help: Help = Help::default();
     guide: Guide = Guide::default();
+    chain: Chain = Chain::default();
     planning: Planning = Planning::default();
     repo: Repo = Repo::default();
     review: Option<u64> = None;
@@ -546,6 +550,7 @@ impl App {
         self.forget_passwords();
         self.look_at_board(ctx);
         self.look_at_git(ctx);
+        self.look_at_chain(ctx);
         self.front();
         self.drop_held();
         self.end_sessions();
@@ -816,7 +821,7 @@ impl App {
     /// What waits in projects behind the one in front.
     pub fn others_are_busy(&mut self) -> bool {
         let ids = self.rooms.others();
-        ids.into_iter().any(|id| self.within(id, |app| app.team_is_busy() || app.board_is_busy() || app.git_is_busy() || app.search_is_busy()))
+        ids.into_iter().any(|id| self.within(id, |app| app.team_is_busy() || app.board_is_busy() || app.git_is_busy() || app.search_is_busy() || app.chain_is_busy()))
     }
 
     pub fn within_number<T>(&mut self, number: usize, work: impl FnOnce(&mut Self) -> T) -> T {

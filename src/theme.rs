@@ -415,6 +415,8 @@ pub enum Icon {
     Board,
     /// An open book.
     Guide,
+    /// A window with something to read in it.
+    App,
     /// Four projects.
     Projects,
     /// Somebody says something.
@@ -518,6 +520,11 @@ pub fn draw_icon(p: &Painter, c: Pos2, icon: Icon, colour: Color32) {
                 p.line(page.iter().map(|at| c + *at).collect(), pen);
             }
             p.line_segment([c + vec2(0.0, -4.0), c + vec2(0.0, 5.2)], pen);
+        }
+        Icon::App => {
+            let pen = Stroke::new(1.3, colour);
+            p.rect_stroke(Rect::from_center_size(c, vec2(14.0, 11.5)), 2.6, pen, StrokeKind::Middle);
+            p.line_segment([c + vec2(-7.0, -2.2), c + vec2(7.0, -2.2)], pen);
         }
         Icon::Projects => {
             for at in [vec2(-3.7, -3.7), vec2(3.7, -3.7), vec2(-3.7, 3.7), vec2(3.7, 3.7)] {

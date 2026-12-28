@@ -2,8 +2,12 @@
 # Tests and builds Chevron on Linux.
 #
 #   scripts/linux.sh            run the smoke and regression tests, then build
-#   scripts/linux.sh uat        also photograph every screen into uat/ (uses Xvfb without a display)
-#   scripts/linux.sh install    also install for the current user, under ~/.local
+#   scripts/linux.sh test       only run the tests
+#   scripts/linux.sh build      only build
+#   scripts/linux.sh uat        photograph every screen into uat/ (uses Xvfb without a display)
+#   scripts/linux.sh install    build and install for the current user, under ~/.local
+#
+# Several steps can be named, such as `scripts/linux.sh test build uat`.
 #
 # Needs Rust (https://rustup.rs), a C linker, curl for deploying, and the rest for the window itself:
 #   Debian/Ubuntu: build-essential curl git libgl1 libgl1-mesa-dri libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2 xvfb
@@ -11,11 +15,29 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-cargo test --workspace
-cargo build --release
+# The tests take a few minutes. If one of them never ends, this says which one it was.
+run_tests() {
+    local log=target/linux-tests.log failed=0
+    cargo test --workspace --no-run
+    timeout 900 cargo test --workspace --no-fail-fast 2>&1 | tee "$log" || failed=1
+    [ "$failed" = 0 ] && return
+    # GitHub shows lines like these beside the run, for everybody who can see the repository.
+    if [ -n "${GITHUB_ACTIONS:-}" ]; then
+        grep -E "^test .* FAILED$|has been running for over|^test result: F|^error" "$log" | sort -u | head -40 | paste -sd'~' | sed 's/~/%0A/g; s/^/::error title=Tests::/'
+        grep -A6 -E "^thread '.*panicked at" "$log" | cut -c1-300 | head -90 | paste -sd'~' | sed 's/%/%25/g; s/~/%0A/g; s/^/::error title=Messages::/'
+    fi
+    return 1
+}
 
+[ $# = 0 ] && set -- test build
 for step in "$@"; do
     case $step in
+    test)
+        run_tests
+        ;;
+    build)
+        cargo build --release
+        ;;
     uat)
         cargo build --features shot
         mkdir -p uat
@@ -27,6 +49,7 @@ for step in "$@"; do
         "${run[@]}"
         ;;
     install)
+        cargo build --release
         install -Dm755 target/release/chevron ~/.local/bin/chevron
         install -Dm644 packaging/chevron.svg ~/.local/share/icons/hicolor/scalable/apps/chevron.svg
         mkdir -p ~/.local/share/applications

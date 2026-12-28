@@ -4,6 +4,8 @@
 //! the project do run it, so they start only when the user wants that, for one change or for a project from then on.
 //! They run on a copy of the project that has the changes in it. Tests that fail there run once more on a copy
 //! without the changes, which tells apart what the agent broke and what was broken before.
+//!
+//! Rust has a file of its own, because it compiles everything first and Chevron has no session for it.
 
 use std::collections::HashMap;
 use std::fs;
@@ -14,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use dataflow::Sort;
 use eframe::egui::Context;
@@ -69,6 +71,13 @@ pub struct Tests {
     pub left_out: Vec<String>,
     /// Packages that the tests cannot do without.
     pub lacks: Vec<String>,
+    /// What does not compile, and whether that was so before.
+    pub broken: Vec<Fault>,
+    pub broken_before: bool,
+    /// All of it could be compiled, for a language that needs that.
+    compiles: bool,
+    /// So many of all parts are built, while that goes on.
+    built: Option<(usize, usize)>,
     began: Instant,
     pub took: Duration,
     brake: Arc<Brake>,
@@ -145,13 +154,18 @@ impl Tests {
         let tests = |n: usize| format!("{n} test{}", if n == 1 { "" } else { "s" });
         match &self.state {
             State::Copying => return ("Copying the project…".into(), Tone::Plain),
+            State::Running if let Some((done, all)) = self.built => return (format!("Building, {done} of {all} parts are done…"), Tone::Plain),
             State::Running if self.all.is_empty() => return ("Starting the tests…".into(), Tone::Plain),
             State::Running if new > 0 => return (format!("{} so far, {new} of them failed", tests(ran)), Tone::Plain),
             State::Running => return (format!("{} passed so far", tests(ran)), Tone::Plain),
+            State::Comparing if !self.broken.is_empty() => return ("Looking whether it compiled before…".into(), Tone::Plain),
             State::Comparing => return ("Looking whether these failed before, too…".into(), Tone::Plain),
             State::Stopped => return ("You stopped the tests.".into(), Tone::Plain),
             State::Failed(_) => return ("The tests could not run.".into(), Tone::Bad),
+            State::Done if !self.broken.is_empty() && self.broken_before => return ("It does not compile, and did not before this change.".into(), Tone::Plain),
+            State::Done if !self.broken.is_empty() => return ("It does not compile with this change.".into(), Tone::Bad),
             State::Done if !self.lacks.is_empty() && ran == 0 => return (format!("The tests need {}, which is not installed.", self.lacks.join(" and ")), Tone::Bad),
+            State::Done if self.all.is_empty() && self.compiles => return ("It compiles, but there was no test to run.".into(), Tone::Plain),
             State::Done if self.all.is_empty() => return ("There was no test to run.".into(), Tone::Plain),
             State::Done => {}
         }
@@ -168,6 +182,11 @@ impl Tests {
 
     pub fn skipped(&self) -> usize {
         self.count(|t| t.outcome == Outcome::Skipped)
+    }
+
+    /// What does not compile because of the changes.
+    fn newly_broken(&self) -> &[Fault] {
+        if self.broken_before { &[] } else { &self.broken }
     }
 }
 
@@ -191,6 +210,7 @@ impl Report {
         }
         if let Some(tests) = self.fits(stands).filter(|t| t.state == State::Done) {
             out.push(tests.verdict().0);
+            out.extend(tests.newly_broken().iter().map(|b| format!("{}, line {}: {}", b.file, b.line, b.text)));
             out.extend(tests.failures().iter().filter(|t| !t.before).map(|t| format!("Fails: {} ({})", t.name, t.place())));
             out.extend(tests.remarks.iter().map(|r| format!("{}, line {}: {}", r.file, r.line, r.text)));
         }
@@ -246,8 +266,20 @@ impl Task {
     }
 
     /// Tests that the agent has changed itself.
-    pub fn changed_tests(&self) -> Vec<&str> {
-        self.changes.iter().filter(|c| c.verdict != Verdict::Rejected && c.before.is_some() && LANGUAGES.iter().any(|l| is_test(*l, &c.name))).map(|c| c.name.as_str()).collect()
+    pub fn changed_tests(&self) -> Vec<String> {
+        let changed = self.changes.iter().filter(|c| c.verdict != Verdict::Rejected);
+        let named = changed.filter_map(|c| {
+            let (before, file) = (c.before.as_ref()?, file_name(&c.name));
+            if rust::is_test(&c.name) || LANGUAGES.iter().any(|l| is_test(*l, &c.name)) {
+                return Some(file.to_owned());
+            }
+            // In Rust, tests are often in the same file as the code.
+            let from = if c.name.ends_with(".rs") { rust::tests_inside(before)? } else { return None };
+            let after = rust::tests_inside(&c.after).unwrap_or(usize::MAX);
+            let touched = c.lines.iter().any(|l| l.kind == Kind::Removed && l.number >= from || l.kind == Kind::Added && l.number >= after);
+            touched.then(|| format!("the tests in {file}"))
+        });
+        named.collect()
     }
 }
 
@@ -283,6 +315,27 @@ impl Brake {
 
     pub fn is_pulled(&self) -> bool {
         self.pulled.load(Ordering::Relaxed)
+    }
+
+    /// Take care of a program that was just started. If somebody has pulled already, it ends at once.
+    pub fn hold(&self, child: Child) {
+        *self.child.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
+        if self.is_pulled() {
+            self.pull();
+        }
+    }
+
+    /// Whether the program is gone.
+    pub fn is_over(&self) -> bool {
+        self.child.lock().unwrap_or_else(|e| e.into_inner()).as_mut().is_none_or(|c| !matches!(c.try_wait(), Ok(None)))
+    }
+
+    /// Let go of the program, once it is over.
+    pub fn wait(&self) {
+        let child = self.child.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(mut child) = child {
+            _ = child.wait();
+        }
     }
 }
 
@@ -326,10 +379,7 @@ pub fn runner(scripts: PathBuf) -> Runner {
 fn run(mut command: Command, input: &str, brake: &Brake, hear: &mut dyn FnMut(&str)) -> Result<(), String> {
     let mut child = hidden(&mut command).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
     let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
-    *brake.child.lock().unwrap() = Some(child);
-    if brake.is_pulled() {
-        brake.pull();
-    }
+    brake.hold(child);
     let input = format!("{input}\n");
     thread::spawn(move || stdin.map(|mut to| to.write_all(input.as_bytes())));
     let (tell, lines) = channel();
@@ -379,13 +429,11 @@ fn run(mut command: Command, input: &str, brake: &Brake, hear: &mut dyn FnMut(&s
             brake.pull();
             return Err(format!("This took longer than {} minutes.", PATIENCE.as_secs() / 60));
         }
-        if over.is_none() && brake.child.lock().unwrap().as_mut().is_none_or(|c| !matches!(c.try_wait(), Ok(None))) {
+        if over.is_none() && brake.is_over() {
             over = Some(Instant::now());
         }
     }
-    if let Some(mut child) = brake.child.lock().unwrap().take() {
-        _ = child.wait();
-    }
+    brake.wait();
     if done || brake.is_pulled() {
         return Ok(());
     }
@@ -408,6 +456,8 @@ struct Order {
     root: String,
     pieces: Vec<Piece>,
     programs: Vec<(Language, Option<String>)>,
+    /// `None` if Chevron should leave Rust alone.
+    rust: Option<rust::Hands>,
     /// Copy files with data as well.
     data: bool,
     folder: PathBuf,
@@ -488,6 +538,8 @@ impl Copy {
         fs::create_dir_all(&at).map_err(problem)?;
         let mut copy = Self { at, names: Vec::new(), left_out: Vec::new() };
         let package = root.join("DESCRIPTION").exists();
+        // Cargo compares times to see what is new. What it has built last may come from other changes than these.
+        let (is_rust, now) = (root.join("Cargo.toml").exists(), SystemTime::now());
         let mut size = 0;
         for (name, path) in files(&order.root) {
             if brake.is_pulled() {
@@ -513,6 +565,9 @@ impl Copy {
                     #[expect(clippy::permissions_set_readonly_false, reason = "only on Windows")]
                     may.set_readonly(false);
                     _ = fs::set_permissions(&to, may);
+                }
+                if is_rust {
+                    fs::File::options().append(true).open(&to).and_then(|f| f.set_modified(now)).map_err(problem)?;
                 }
                 copy.names.push(name);
             }
@@ -556,6 +611,13 @@ pub enum News {
     Test(Test),
     Remark(Fault),
     Lacks(String),
+    /// So many of all parts are built.
+    Progress(usize, usize),
+    /// Something that does not compile.
+    Broken(Fault),
+    /// The project did not compile without the changes either.
+    BrokenBefore,
+    Compiles,
     /// These fail without the changes as well: file and name.
     Before(Vec<(String, String)>),
     /// The user has to say which R or Python this project uses.
@@ -600,7 +662,8 @@ fn perform(order: &Order, runner: &Runner, brake: &Brake, tell: &dyn Fn(News)) -
         return Ok(());
     }
     let languages: Vec<Language> = LANGUAGES.into_iter().filter(|l| copy.names.iter().any(|n| is_test(*l, n))).collect();
-    if languages.is_empty() {
+    let rust = order.rust.as_ref().filter(|_| copy.names.iter().any(|n| n == "Cargo.toml"));
+    if languages.is_empty() && rust.is_none() {
         tell(News::Nothing);
         return Ok(());
     }
@@ -630,10 +693,10 @@ fn perform(order: &Order, runner: &Runner, brake: &Brake, tell: &dyn Fn(News)) -
     // A test that is new cannot have failed before.
     let known = |file: &String| order.pieces.iter().find(|p| p.name == *file).map_or(copy.names.contains(file), |p| p.before.is_some());
     failed.retain(|(_, file)| known(file));
+    let mut before = Vec::new();
     if !failed.is_empty() {
         tell(News::State(State::Comparing));
         copy.put(&order.pieces, |p| p.before.clone()).map_err(|e| e.to_string())?;
-        let mut before = Vec::new();
         for language in &languages {
             let files: Vec<String> = failed.iter().filter(|f| f.0 == *language).map(|f| format!("only\t{}", f.1)).collect();
             if files.is_empty() || brake.is_pulled() {
@@ -648,6 +711,13 @@ fn perform(order: &Order, runner: &Runner, brake: &Brake, tell: &dyn Fn(News)) -
             });
         }
         tell(News::Before(before));
+    }
+    if let Some(hands) = rust.filter(|_| !brake.is_pulled()) {
+        if !failed.is_empty() {
+            copy.put(&order.pieces, |p| Some(p.after.clone())).map_err(|e| e.to_string())?;
+        }
+        tell(News::State(State::Running));
+        rust::test(hands, order, &copy, brake, tell)?;
     }
     Ok(())
 }
@@ -671,10 +741,17 @@ fn code_of(name: &str, text: &str) -> Vec<(Language, String)> {
     code.collect()
 }
 
+/// The new text of every file that still waits for an answer.
+fn task_texts(task: &Task) -> Vec<(String, String)> {
+    task.changes.iter().filter(|c| c.verdict == Verdict::Waiting).map(|c| (c.name.clone(), c.after.clone())).collect()
+}
+
 #[derive(Default)]
 pub struct Checks {
     /// `None` keeps every program from starting, which tests rely on.
     pub runner: Option<Runner>,
+    /// The same for Rust.
+    pub rust: Option<rust::Hands>,
     /// Where the copies go.
     pub folder: Option<PathBuf>,
     /// Tasks with something new, and when to look at it.
@@ -695,7 +772,7 @@ impl Checks {
                 }
             }
         });
-        Self { runner: Some(runner), folder: Some(folder), ..Self::default() }
+        Self { runner: Some(runner), rust: Some(rust::Hands::real()), folder: Some(folder), ..Self::default() }
     }
 }
 
@@ -734,14 +811,15 @@ impl App {
         }
     }
 
-    /// Whether R and Python understand the new code. This does not run any of it.
+    /// Whether R, Python and Rust understand the new code. This does not run any of it.
     fn read_code(&mut self, ctx: &Context, id: u64) {
         let Some(runner) = self.checks.runner.clone() else { return };
         let Some(task) = self.agents.task(id) else { return };
         let (root, about) = (task.root.clone(), task.stands());
         let changed = task.changes.iter().filter(|c| c.verdict == Verdict::Waiting);
         let code: Vec<(Language, String, String)> = changed.flat_map(|c| code_of(&c.name, &c.after).into_iter().map(|(language, text)| (language, c.name.clone(), text))).collect();
-        let programs = self.test_programs(&root);
+        let new_texts: Vec<(String, String)> = task_texts(task);
+        let (programs, rust) = (self.test_programs(&root), self.checks.rust.clone());
         self.quietly(ctx, move || {
             let mut wrong = Vec::new();
             for (language, program) in programs {
@@ -756,7 +834,13 @@ impl App {
                     }
                 });
             }
-            let has_tests = files(&root).any(|(name, _)| LANGUAGES.iter().any(|l| is_test(*l, &name)));
+            let text_of = |name: &str| new_texts.iter().find(|t| t.0 == name).map(|t| t.1.clone()).or_else(|| fs::read_to_string(Path::new(&root).join(name)).ok());
+            for (name, text) in new_texts.iter().filter(|t| t.0.ends_with(".rs")) {
+                if let (Some(rust), Some(edition)) = (&rust, rust::edition(name, &text_of)) {
+                    wrong.extend((rust.read)(&edition, text).into_iter().map(|fault| Fault { file: name.clone(), ..fault }));
+                }
+            }
+            let has_tests = rust.is_some() && Path::new(&root).join("Cargo.toml").exists() || files(&root).any(|(name, _)| LANGUAGES.iter().any(|l| is_test(*l, &name)));
             Event::Checked(Happened::Read { task: id, about, wrong, has_tests })
         });
     }
@@ -795,6 +879,7 @@ impl App {
         let Some(root) = self.agents.task(id).map(|t| t.root.clone()) else { return };
         let programs = self.test_programs(&root);
         let data = self.settings.copied.iter().any(|p| same_path(p, &root));
+        let rust = self.checks.rust.clone();
         self.checks.last += 1;
         let run = self.checks.last;
         let Some(task) = self.agents.task(id) else { return };
@@ -812,11 +897,15 @@ impl App {
             remarks: Vec::new(),
             left_out: Vec::new(),
             lacks: Vec::new(),
+            broken: Vec::new(),
+            broken_before: false,
+            compiles: false,
+            built: None,
             began: Instant::now(),
             took: Duration::ZERO,
             brake: brake.clone(),
         });
-        let order = Order { root, pieces, programs, data, folder };
+        let order = Order { root, pieces, programs, rust, data, folder };
         let post = self.posting(ctx);
         thread::spawn(move || {
             let tell = |news| _ = post(Event::Checked(Happened::News { task: id, run, news }));
@@ -855,10 +944,18 @@ impl App {
                     News::Tool(name) => tests.tools.push(name),
                     News::Lacks(name) if !tests.lacks.contains(&name) => tests.lacks.push(name),
                     News::Lacks(_) => {}
-                    News::Test(test) if tests.all.len() < MAX_TESTS => tests.all.push(test),
-                    News::Test(_) => {}
+                    News::Progress(done, all) => tests.built = Some((done, all)),
+                    News::Broken(fault) => tests.broken.push(fault),
+                    News::BrokenBefore => tests.broken_before = true,
+                    News::Compiles => tests.compiles = true,
+                    News::Test(test) => {
+                        tests.built = None;
+                        if tests.all.len() < MAX_TESTS {
+                            tests.all.push(test);
+                        }
+                    }
                     // What was there before is not up for discussion now.
-                    News::Remark(fault) if new_lines.contains(&(fault.file.clone(), fault.line)) => tests.remarks.push(fault),
+                    News::Remark(fault) if new_lines.contains(&(fault.file.clone(), fault.line)) && !tests.remarks.contains(&fault) => tests.remarks.push(fault),
                     News::Remark(_) => {}
                     News::Before(old) => {
                         for test in tests.all.iter_mut().filter(|t| t.outcome == Outcome::Failed) {
@@ -915,15 +1012,18 @@ impl App {
     /// What to say to an agent about what does not work, for the user to read and send.
     pub fn complaint(&self, id: u64) -> Option<String> {
         let task = self.agents.tasks.iter().find(|t| t.id == id)?;
-        let hidden = task.hidden();
+        let (hidden, mut broken) = (task.hidden(), false);
         let mut lines: Vec<String> = task.checks.wrong.iter().chain(&hidden).map(|w| format!("{}, line {}: {}", w.file, w.line, w.text)).collect();
         if let Some(tests) = task.checks.fits(&task.stands()) {
+            broken = !tests.newly_broken().is_empty();
+            lines.extend(tests.newly_broken().iter().map(|b| format!("{}, line {}: {}", b.file, b.line, b.text)));
             for test in tests.failures().into_iter().filter(|t| !t.before) {
                 let message: Vec<&str> = test.message.lines().take(8).collect();
                 lines.push(format!("{} ({})\n  {}", test.name, test.place(), message.join("\n  ").trim_end()));
             }
         }
         let first = match (task.checks.wrong.is_empty(), hidden.is_empty()) {
+            (true, true) if broken => "It does not compile with your change:",
             (true, true) => "These tests fail with your change:",
             (true, false) => "Your change has characters in it that don't show:",
             _ => "Your change has mistakes in it:",
@@ -954,6 +1054,9 @@ impl App {
         }
     }
 }
+
+#[path = "checks_rust.rs"]
+pub mod rust;
 
 #[cfg(test)]
 #[path = "checks_tests.rs"]

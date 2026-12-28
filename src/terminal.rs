@@ -74,6 +74,8 @@ pub struct Start {
     pub args: Vec<String>,
     /// `None` for a program that finds its own way, such as one on a server.
     pub folder: Option<String>,
+    /// Variables for this program alone.
+    pub given: Vec<(String, String)>,
 }
 
 enum Link {
@@ -122,7 +124,7 @@ impl Terminal {
             shell: Some(tty::Shell::new(if cfg!(windows) { format!("\"{program}\"") } else { program.clone() }, terminal.start.args.clone())),
             working_directory: terminal.start.folder.as_ref().map(PathBuf::from).filter(|f| f.is_dir()),
             drain_on_exit: true,
-            env: env.into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect::<HashMap<_, _>>(),
+            env: env.into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).chain(terminal.start.given.iter().cloned()).collect::<HashMap<_, _>>(),
             #[cfg(windows)]
             escape_args: true,
         };
@@ -307,7 +309,7 @@ impl Terminal {
     /// A screen whose program is a test.
     #[cfg(any(test, feature = "shot"))]
     pub fn pretend(id: u64, name: &str) -> Self {
-        let start = Start { name: name.into(), program: "pretend".into(), args: Vec::new(), folder: None };
+        let start = Start { name: name.into(), program: "pretend".into(), args: Vec::new(), folder: None, given: Vec::new() };
         let mut terminal = Self::empty(id, start, || {});
         terminal.link = Link::Pretend(Vec::new());
         terminal
@@ -441,7 +443,7 @@ pub fn mouse_code(button: u8, pressed: bool, moved: bool, at: (usize, usize), he
 
 /// The shells on this computer, the usual one first. Only from places where nobody else puts programs.
 pub fn shells() -> Vec<Start> {
-    let start = |name: &str, program: String, args: &[&str]| Start { name: name.into(), program, args: args.iter().map(|a| (*a).to_owned()).collect(), folder: None };
+    let start = |name: &str, program: String, args: &[&str]| Start { name: name.into(), program, args: args.iter().map(|a| (*a).to_owned()).collect(), folder: None, given: Vec::new() };
     let all: Vec<Start> = if cfg!(windows) {
         let var = |name: &str, usual: &str| std::env::var(name).unwrap_or_else(|_| usual.into());
         let (programs, windows) = (var("ProgramFiles", r"C:\Program Files"), var("SystemRoot", r"C:\Windows"));
@@ -576,6 +578,26 @@ impl App {
                 self.go_to_terminal(id);
             }
             Err(e) => self.fail(ctx, format!("The terminal could not be started: {e}")),
+        }
+    }
+
+    /// Start a program in a terminal of its own, for a page that says itself how far it is.
+    pub fn start_terminal(&mut self, ctx: &Context, start: Start) -> Option<u64> {
+        if self.terminals.len() >= MOST {
+            self.tell(ctx, "There are enough terminals. Close one first");
+            return None;
+        }
+        let (id, wake) = (self.new_id(), ctx.clone());
+        match begin(id, start, move || wake.request_repaint()) {
+            Ok(mut terminal) => {
+                terminal.focus = false;
+                self.terminals.push(terminal);
+                Some(id)
+            }
+            Err(e) => {
+                self.fail(ctx, format!("The terminal could not be started: {e}"));
+                None
+            }
         }
     }
 

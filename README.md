@@ -30,7 +30,7 @@ cargo run --release -- path/to/folder
 
 **How far this is tested on a Mac:** all tests pass on macOS 27 with Apple silicon. The app has run an R script with a plot there. It has not been tried on an Intel Mac or an older macOS. The coding agents, the installation of code help and servers over SSH have not been tried on a Mac either.
 
-**Linux:** `scripts/linux.sh install` tests, builds and installs it for the current user. The script lists the packages it needs.
+**Linux:** `scripts/linux.sh install` builds and installs it for the current user, and `scripts/linux.sh test` runs its tests. The script lists the packages it needs.
 
 ## Shortcuts
 
@@ -78,6 +78,7 @@ The keys on Windows and Linux:
 | Ctrl+Shift+K | Show or hide all projects |
 | Ctrl+Shift+R | Show or hide requests |
 | Ctrl+K, Ctrl+T | Show or hide the board, add a task |
+| Ctrl+Shift+A | Show or hide the parts of a scientific app |
 | Ctrl+Shift+U | Show or hide the user guide |
 | Ctrl+Shift+G | Show or hide Git |
 | Ctrl+E | Show or hide the explorer |
@@ -332,16 +333,18 @@ These tools don't write to your files, with one exception: an agent keeps its ow
 
 A proposal says at the top whether it works, in one sentence: "All 42 tests pass with this change."
 
-- **Mistakes in the code** are found by themselves. R or Python only reads the proposed files for that, and runs nothing.
+- **Mistakes in the code** are found by themselves. R, Python or Rust only reads the proposed files for that, and runs nothing.
 - **Hidden characters** are named at the top, with the file and the line, and have a red mark such as `<U+200B>` in the changes. They show nothing or turn the direction of writing, so code can look different from what it does. Those that belong to a word or an emoji, as in Persian, are left alone. The warning stays when all tests pass. You can still accept the change. The name of a new file can't have any.
-- **Tests** run when you press **Run Tests**, with pytest or unittest, or with testthat for R. They run what the agent wrote before you have read it, so Chevron waits for you. **Always Run** changes that for one project.
+- **Tests** run when you press **Run Tests**, with pytest or unittest, with testthat for R, and with `cargo test` for Rust. They run what the agent wrote before you have read it, so Chevron waits for you. **Always Run** changes that for one project.
 - Tests that fail run a second time without the change, so you can see which ones the change broke and which failed before.
 - **Ask Claude Code to Correct It**, or the name of whichever agent made the change, sends it the failures. For an agent that works elsewhere you copy them. That one can also ask `check_proposals` which tests failed. It gets only their names, because messages can hold data.
-- Ruff and lintr have a say about the new lines if the project has settings for them.
+- Ruff and lintr have a say about the new lines if the project has settings for them. Rust always has.
+- **Rust** has to compile first. If it doesn't, the page shows the lines that are to blame, and says whether it compiled before the change. What is built stays in `target/checks` in your project, so the first time takes minutes and the next ones seconds.
+- If a change chooses other packages for Rust, the tests use only those that are on your computer already. Chevron doesn't fetch packages that an agent has chosen.
 
 Tests run on a copy of the project, on this computer, and the copy goes away afterwards. Files with passwords stay out of it, and so do data files outside the tests, unless you choose **Copy These Too**. Keys from Integrations and other variables that look like keys are not passed on. This is no locked room: tests can still use the network and other files, just as if you ran them yourself. Tests end after 15 minutes at the latest.
 
-Projects on a server aren't checked. R tests have to be in `tests/testthat`.
+Projects on a server aren't checked. R tests have to be in `tests/testthat`, and Rust needs a `Cargo.toml` in the project's own folder. Tests of Rust may take up to 30 minutes with everything they build.
 
 ### History
 
@@ -521,9 +524,9 @@ It can't recognise people's names in a text. [dataflow/README.md](dataflow/READM
 
 ## Projects
 
-**New Project…** asks for a name, one sentence about it, what should be ready first, and a kind: R, Python, empty or [from GitHub](#github). For the first three it shows every folder and file it will create, writes only those and starts no program.
+**New Project…** asks for a name, one sentence about it, what should be ready first, and a kind: R, Python, a [scientific app](#scientific-apps), empty or [from GitHub](#github). For all but the last it shows every folder and file it will create, writes only those and starts no program.
 
-| Created | What belongs there |
+| Created for R and Python | What belongs there |
 |---|---|
 | `data/raw` | Original data. Never edit it. |
 | `data/clean` | Data made by the scripts. |
@@ -540,6 +543,42 @@ A Python project also gets a `requirements.txt`.
 Projects go into `Projects` in Chevron's own folder. That is the folder the program is in, or this folder while you build it from source. If Chevron is installed where programs usually go, such as `Program Files` or `/usr`, or if it is an app on a Mac, it uses `Chevron` in your home folder instead. **Change…** in the New Project window picks another folder.
 
 The project's name at the top of the files opens a list of all projects. The one you choose gets a tab [beside those that are open](#several-projects-at-once).
+
+## Scientific apps
+
+Research is often finished in R or Python, and then somebody writes it again for the people who should use it. The two drift apart, and nobody notices. A project of the kind **Scientific App** keeps one calculation from the research to the people who use it.
+
+![The page App, with a line from the research to the shared data, and one button to press next](docs/images/app.png)
+
+| Part | What it is |
+|---|---|
+| Research | The method in R. It decides what is right, and writes down what it finds. |
+| Core | The same calculation in Rust, with a test that compares it with R |
+| App | One page for people, in a browser or in a window of its own, and a server that also answers other programs |
+| Shared Data | A description of each table that the app relies on: where it is, who keeps it and which columns it has |
+
+The page **App** (Ctrl+Shift+A) shows these four from top to bottom, and has one strong button for what comes next.
+
+- **Run estimate.R** runs the research in the usual session, below the page. If you change the method later, the page says that R has to run again.
+- **Check** runs all tests with Cargo. "It finds the same as R" is the sentence to wait for. If the numbers differ, the page shows both, with the line of the test. You can hand that to your agent, which gets the names of the tests but not the numbers.
+- **Open in Browser** builds the page, starts the server and opens the page. **Open Window** shows the same page as a program of its own. **Start Server** is for other programs, which ask at `/api/estimate`.
+- **Build for Others** puts the window into the folder `desktop`, with everything it needs.
+- **A table that stops fitting its description** is marked in red here, and the server refuses it.
+
+The project starts with a small example that works: visits before and after a change, with their difference and how sure it is. Its numbers are made up. Replace the method in R first, then the core. `README.md` and `AGENTS.md` in the project say how, for people and for agents.
+
+**What you need:** [Rust](https://rustup.rs), which needs no administrator, and R. Chevron says what is missing and helps to get it. The first build downloads libraries from crates.io and takes some minutes.
+
+**How it is made:** the page uses [Dioxus](https://dioxuslabs.com) 0.7, the server [Axum](https://github.com/tokio-rs/axum), and tables are read with [Arrow](https://github.com/apache/arrow-rs). All of it is plain Rust in your project, and works without Chevron. Polars isn't included, because it can only be built with a C compiler. The project's README says how to add it.
+
+**What it can't do**
+
+- The server has no sign-in, and answers only programs on the same computer until `HOST` says otherwise. Put it behind something that has a sign-in before others can reach it.
+- Posit Connect doesn't run programs like this one, so **Deploy** can't publish it.
+- Chevron looks at the first line of CSV files. The columns of Parquet files are only checked by the server.
+- The page builds without `dx`, the tool of Dioxus. That is not a way that Dioxus describes.
+
+**How far this is tested:** on Windows, the example was built and used as a page, as a server, and as a window, also from the folder `desktop`. The window has not been tried on Linux, where it needs the packages for WebKitGTK, or on a Mac. No real method has been moved into such a project yet.
 
 ## README and user guide
 
@@ -713,6 +752,8 @@ On Windows, set `CHEVRON_SHOTS` to the full path of an existing folder, then run
 
 The Git tests need Git. They use settings and folders of their own, and no network.
 
+`cargo test tests_with_cargo -- --ignored` builds a small project in `target/rust-check` with the installed Rust, and `cargo test a_new_app_works -- --ignored` a whole scientific app in `target/app-check`. That one needs R and the network, and takes some minutes the first time.
+
 Tests that start real programs, such as R, Python or a shell, are left out of a plain `cargo test`, because security software may report them. `cargo test -- --ignored with_the_installed` runs them. `with_the_installed_ssh` needs a `cargo build` before it.
 
 `cargo test the_real_rules -- --ignored` takes a request through the rules of req_auto, which has to be in the folder beside Chevron. It works on a copy, and never touches real requests.
@@ -721,7 +762,7 @@ Tests that start real programs, such as R, Python or a shell, are left out of a 
 
 ## When Chevron uses the network
 
-Only for Posit Connect, GitHub, Azure DevOps, TeamDynamix, Wrike, your servers and the OAuth providers you enter, and only once you connect them. Installing code help uses it too, after you choose Install. Agents use it by themselves. Drafting requirements uses a model on this computer and no network.
+Only for Posit Connect, GitHub, Azure DevOps, TeamDynamix, Wrike, your servers and the OAuth providers you enter, and only once you connect them. Cargo fetches the libraries of a Rust project from crates.io when you build or test it. Installing code help uses it too, after you choose Install. Agents use it by themselves. Drafting requirements uses a model on this computer and no network.
 
 ## Fonts
 

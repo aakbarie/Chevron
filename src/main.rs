@@ -1,6 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod a2a;
+mod cargo;
+mod chain;
+mod chain_view;
+mod starter;
 mod agent;
 mod agent_view;
 mod agreed;
@@ -283,6 +287,7 @@ fn main() -> eframe::Result {
                 app.resume_errands(&cc.egui_ctx);
                 app.servers.config = Some(places::home().join(".ssh").join("config"));
                 app.outside.computer = connect::Computer::this();
+                app.chain.hands = Some(chain::Hands::real());
                 if let Some(copies) = checks::folder() {
                     app.checks = checks::Checks::new(checks::runner(app.settings.scripts()), copies);
                 }
