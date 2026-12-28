@@ -77,6 +77,9 @@ struct Errand {
     pauses: usize,
     /// Counts what the user did. Answers from before do not count any more.
     round: usize,
+    /// The rounds that the user stopped, and what was called off then. An agent gives a task its number only in its
+    /// first answer, and that may still be on its way.
+    stopped: Vec<(usize, Option<String>)>,
     calling_back: bool,
     /// The user knows that it cannot be reached.
     silent: bool,
@@ -385,7 +388,7 @@ fn proposal(flow: &Flow, kept: &Kept, name: &str, text: &str, open: &[(String, S
 
 impl Errand {
     fn new(kept: Kept) -> Self {
-        Self { kept, lock: None, asking: false, due: None, pauses: 0, round: 0, calling_back: false, silent: false, speaking: false, unsure: false, step: String::new() }
+        Self { kept, lock: None, asking: false, due: None, pauses: 0, round: 0, stopped: Vec::new(), calling_back: false, silent: false, speaking: false, unsure: false, step: String::new() }
     }
 }
 
@@ -697,9 +700,13 @@ impl App {
         for errand in &mut self.errands.all {
             let (contact, token) = (errand.kept.contact.clone(), errand.kept.token.clone());
             if std::mem::take(&mut errand.calling_back) {
+                let task = errand.kept.task.take();
+                if errand.asking {
+                    errand.stopped.push((errand.round, task.clone()));
+                }
                 errand.round += 1;
                 (errand.asking, errand.due) = (false, None);
-                jobs.push((contact, token, errand.kept.task.take(), None));
+                jobs.push((contact, token, task, None));
             } else if let (false, Some(due), Some(task)) = (errand.asking, errand.due, &errand.kept.task) {
                 match due.checked_duration_since(now).filter(|d| !d.is_zero()) {
                     Some(wait) => next = Some(next.map_or(wait, |n| n.min(wait))),
@@ -885,8 +892,12 @@ impl App {
         let Some(errand) = self.errands.find(token) else { return };
         let contact = errand.kept.contact.clone();
         if errand.round != round {
-            // The user stopped it before it had a number. Now it has one.
-            if let Ok(Reply { task: Some(task), state: a2a::State::Working | a2a::State::Asks | a2a::State::Waits, .. }) = result {
+            // An answer from before says nothing new. But if the user stopped a task before it had a number, it has one now.
+            let Some(at) = errand.stopped.iter().position(|s| s.0 == round) else { return };
+            let known = errand.stopped.remove(at).1;
+            if let Ok(Reply { task: Some(task), state: a2a::State::Working | a2a::State::Asks | a2a::State::Waits, .. }) = result
+                && known.as_ref() != Some(&task)
+            {
                 let token = token.to_owned();
                 self.quietly(ctx, move || Event::Errand(Happened::CalledBack { token, result: a2a::ask(&contact, contact.key().as_deref(), &Ask::Stop(&task)) }));
             }
@@ -1079,6 +1090,60 @@ mod tests {
     fn packed(root: &str, files: &[&str], words: &str) -> Result<Parcel, String> {
         let files: Vec<String> = files.iter().map(|f| f.to_string()).collect();
         pack(&Flow::default(), &contact(), root, "FW-2", &files, words, None)
+    }
+
+    /// An answer that arrives after the user did something else calls nothing off that is still wanted, and nothing twice.
+    #[test]
+    fn a_late_answer_calls_off_only_what_is_still_going_on() {
+        let (_dir, root) = project();
+        let (url, asked) = crate::web::tests::pretend(|_| (500, String::new()));
+        let mut contact = contact();
+        (contact.url, contact.need) = (url, a2a::Need::Nothing);
+        let ctx = Context::default();
+        let mut app = App::new(Default::default());
+        let kept = |task: Option<&str>| Kept { token: "x".into(), contact: contact.clone(), root: root.clone(), card: "FW-2".into(), title: "x".into(), task: task.map(str::to_owned), context: None, files: vec![], said: vec![] };
+        let late = |round: usize, task: &str| Happened::Answered {
+            token: "x".into(),
+            round,
+            result: Ok(Reply { task: Some(task.into()), context: None, state: a2a::State::Working, said: vec![], work: vec![] }),
+        };
+        let called_off = |wanted: &[&str]| {
+            let all = || {
+                let mut all: Vec<String> = asked.lock().unwrap().iter().map(|a| serde_json::from_slice::<serde_json::Value>(&a.body).unwrap())
+                    .filter(|v| v["method"] == "CancelTask").map(|v| v["params"]["id"].as_str().unwrap().to_owned()).collect();
+                all.sort();
+                all
+            };
+            let start = Instant::now();
+            while all().len() < wanted.len() && start.elapsed() < Duration::from_secs(30) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            // One too many would come right after the others.
+            std::thread::sleep(Duration::from_millis(150));
+            assert_eq!(all(), wanted);
+        };
+
+        // Chevron asks how it goes, and the user stops it meanwhile.
+        app.errands.all.push(Errand { asking: true, round: 3, ..Errand::new(kept(Some("t1"))) });
+        app.call_back("x");
+        app.follow_errands(&ctx);
+        app.errand_happened(&ctx, late(3, "t1"));
+        called_off(&["t1"]);
+
+        // The user stops it before it has a number, and it gets one afterwards.
+        app.errands.all = vec![Errand { asking: true, round: 1, ..Errand::new(kept(None)) }];
+        app.call_back("x");
+        app.follow_errands(&ctx);
+        app.errand_happened(&ctx, late(1, "t2"));
+        app.errand_happened(&ctx, late(1, "t2"));
+        called_off(&["t1", "t2"]);
+
+        // The user writes to it while Chevron asks how it goes. The task goes on.
+        app.errands.all = vec![Errand { asking: true, round: 1, ..Errand::new(kept(Some("t3"))) }];
+        let parcel = packed(&root, &[], "Go on").unwrap();
+        app.deliver(&ctx, "x", parcel);
+        app.errand_happened(&ctx, late(1, "t3"));
+        called_off(&["t1", "t2"]);
     }
 
     #[test]
