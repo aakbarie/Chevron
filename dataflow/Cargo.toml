@@ -2,6 +2,7 @@
 name = "chevron-dataflow"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 description = "Decides what may leave this computer, cleans it, and writes down that it left"
 
 [lib]

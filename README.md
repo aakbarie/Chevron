@@ -784,6 +784,8 @@ Tests that start real programs, such as R, Python or a shell, are left out of a 
 
 Only for Posit Connect, GitHub, Azure DevOps, TeamDynamix, Wrike, your servers and the OAuth providers you enter, and only once you connect them. Cargo fetches the libraries of a Rust project from crates.io when you build or test it. Installing code help uses it too, after you choose Install. Agents use it by themselves. Drafting requirements uses a model on this computer and no network.
 
-## Fonts
+## Licence
+
+Chevron is under the [MIT License](LICENSE): everyone may use, change and share it, as long as the copyright notice stays with it.
 
 EB Garamond, Inter and Geist Mono are included under the SIL Open Font License. The licences are in `assets/fonts`. Letters and symbols that they don't have, such as Chinese or Arabic ones, come from the fonts of your computer.
