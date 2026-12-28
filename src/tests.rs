@@ -2741,6 +2741,35 @@ fn a_new_project_is_created_and_opened_from_one_page() {
 }
 
 #[test]
+fn a_new_project_can_be_created_in_the_smallest_window() {
+    let mut ui = Ui::empty();
+    ui.size = vec2(720.0, 460.0);
+    ui.settle();
+    ui.click("New Project…");
+    ui.typing("Flu Season");
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), ui.size);
+    for label in ["New Project", "Cancel", "Create Project", "Use Existing Folder…"] {
+        let (_, rect) = ui.nodes.iter().rfind(|(l, _)| l == label).unwrap_or_else(|| panic!("{label} is missing: {:?}", ui.nodes));
+        assert!(screen.contains_rect(*rect), "{label} is outside the window: {rect:?}");
+    }
+    ui.click("Create Project");
+    assert!(ui.disk("Projects/Flu Season/README.md").starts_with("# Flu Season\n"));
+    ui.app.run(&ui.ctx.clone(), Command::NewProject);
+    ui.settle();
+    ui.typing("Flu Season");
+    let (_, why) = ui.nodes.iter().find(|(l, _)| l == "There is a project with this name already").expect("it says why the button is off");
+    assert!(screen.contains_rect(*why), "{why:?}");
+
+    // An ordinary window shows everything at once.
+    let mut ui = Ui::empty();
+    ui.size = vec2(1100.0, 720.0);
+    ui.settle();
+    ui.click("New Project…");
+    let bottom = |ui: &Ui, start: &str| ui.nodes.iter().rfind(|(l, _)| l.starts_with(start)).unwrap().1.bottom();
+    assert!(bottom(&ui, "Goes in ") < bottom(&ui, "Create Project") - 30.0, "{:?}", ui.nodes);
+}
+
+#[test]
 fn a_new_project_has_a_guide_and_its_agents_know_that() {
     let mut ui = Ui::with_worker(|asked, _, say| say(crate::worker::pretend::text(&format!("<{asked}>"))));
     ui.app.settings.home = Some(ui.at("Projects"));
@@ -4175,10 +4204,11 @@ impl Ui {
         ui
     }
 
+    #[track_caller]
     fn wait_for(&mut self, done: impl Fn(&Self) -> bool) {
         let start = Instant::now();
         while !done(self) {
-            assert!(start.elapsed() < Duration::from_secs(60), "it did not happen");
+            assert!(start.elapsed() < Duration::from_secs(60), "it did not happen. The agents said {:?}, and on screen is {:?}", self.said(), self.nodes.iter().map(|n| &n.0).collect::<Vec<_>>());
             std::thread::sleep(Duration::from_millis(1));
             self.frame(vec![]);
         }

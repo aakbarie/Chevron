@@ -48,7 +48,12 @@ pub fn sheet(app: &mut App, ui: &mut Ui, look: &Look) -> Reaction {
 
 /// Everything between the title and the buttons. It scrolls if the window is small.
 pub fn body<T>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> T) -> T {
-    let tall = (ui.ctx().content_rect().height() - 210.0).max(60.0);
+    body_beside(ui, 210.0, content)
+}
+
+/// The same for a sheet that needs less room for everything else: its title, its buttons and the space around it.
+pub fn body_beside<T>(ui: &mut Ui, rest: f32, content: impl FnOnce(&mut Ui) -> T) -> T {
+    let tall = (ui.ctx().content_rect().height() - rest).max(60.0);
     ScrollArea::vertical().id_salt("sheet").max_height(tall).min_scrolled_height(tall).show(ui, |ui| {
         ui.set_width(ui.available_width());
         content(ui)

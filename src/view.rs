@@ -1294,7 +1294,11 @@ fn dialog(app: &mut App, ctx: &Context) {
             Dialog::Project(draft) => {
                 ui.label(RichText::new("New Project").font(theme::strong(17.0)));
                 ui.add_space(10.0);
-                let enter = project_fields(app, ui, look, draft);
+                let enter = deploy_view::body_beside(ui, 170.0, |ui| project_fields(app, ui, look, draft));
+                // Beside the button that it switches off, and not in the part that may scroll.
+                if let Some(problem) = app.problem_with(draft).or(draft.trouble.clone()) {
+                    ui.label(RichText::new(problem).font(theme::body(12.5)).color(look.danger));
+                }
                 let ready = !draft.folder_name().is_empty() && app.problem_with(draft).is_none();
                 let ready = ready && (draft.kind != project::Kind::Repository || !draft.address.trim().is_empty());
                 let create: Action = { let draft = draft.clone(); Box::new(move |app, ctx| app.create_project(ctx, draft)) };
@@ -1669,9 +1673,6 @@ fn project_fields(app: &mut App, ui: &mut Ui, look: &Look, draft: &mut Draft) ->
     let limit = change.min_rect().left() - 10.0;
     let end = theme::write(ui.painter(), line.left_center(), "Goes in", theme::body(13.0), look.soft, 80.0);
     theme::write(ui.painter(), pos2(end + 8.0, line.center().y), &folder, theme::code(12.0), look.text, limit - end - 8.0);
-    if let Some(problem) = app.problem_with(draft).or(draft.trouble.clone()) {
-        ui.label(RichText::new(problem).font(theme::body(12.5)).color(look.danger));
-    }
     enter
 }
 
