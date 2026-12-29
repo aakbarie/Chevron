@@ -12,16 +12,12 @@ concurrency:
 jobs:
   test:
     runs-on: windows-latest
-    timeout-minutes: 75
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # With the C++ tools of Microsoft, and without them, as the README describes.
-          - tools: msvc
-            steps: uat install
-          - tools: gnu
-            steps: install
+        # With the C++ tools of Microsoft, and without them, as the README describes.
+        tools: [msvc, gnu]
     steps:
       - uses: actions/checkout@v4
       - name: Choose the tools
@@ -32,23 +28,44 @@ jobs:
           if [ ${{ matrix.tools }} = gnu ]; then
             cp "$(rustc --print sysroot)/lib/rustlib/x86_64-pc-windows-gnu/bin/llvm-ar.exe" ~/.cargo/bin/dlltool.exe
           fi
-      # This machine has no graphics card. Mesa draws without one, and is only for the pictures.
-      - name: Draw without a graphics card
-        if: matrix.tools == 'msvc'
-        shell: bash
-        run: |
-          /c/msys64/usr/bin/pacman -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-mesa
-          mkdir -p target/debug
-          cp /c/msys64/ucrt64/bin/*.dll target/debug/
-      - run: powershell -ExecutionPolicy Bypass -File scripts\windows.ps1 ${{ matrix.steps }}
+      - name: Test, build and install
+        run: powershell -ExecutionPolicy Bypass -File scripts\windows.ps1 install
         shell: cmd
-      - uses: actions/upload-artifact@v4
-        if: always() && matrix.tools == 'msvc'
-        with:
-          name: screenshots-windows
-          path: uat
       - uses: actions/upload-artifact@v4
         if: matrix.tools == 'msvc'
         with:
           name: chevron-windows
           path: target/windows/Chevron.exe
+  pictures:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    # This machine has no graphics card. Mesa would look for one with Direct3D before it draws by itself.
+    env:
+      LIBGL_ALWAYS_SOFTWARE: 'true'
+      GALLIUM_DRIVER: llvmpipe
+      RUST_BACKTRACE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Choose the tools
+        shell: bash
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          rustup default stable-x86_64-pc-windows-msvc
+      - name: Get Mesa, which draws without a graphics card
+        shell: bash
+        run: |
+          /c/msys64/usr/bin/pacman -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-mesa
+          mkdir -p target/debug
+          cp /c/msys64/ucrt64/bin/*.dll target/debug/
+      - name: Photograph every screen
+        run: powershell -ExecutionPolicy Bypass -File scripts\windows.ps1 uat
+        shell: cmd
+      - name: Say what went wrong
+        if: failure()
+        shell: powershell
+        run: Get-WinEvent -MaxEvents 5 -ErrorAction SilentlyContinue -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error', 'Windows Error Reporting' } | Format-List TimeCreated, Message
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshots-windows
+          path: uat
