@@ -3,7 +3,8 @@
 # Requests arrive on standard input, one per line: a number, "file" or "part", the file's name,
 # the width of a line and the code, separated by tabs. With "given" in place of "file", the code is a list of
 # changes to the environment. "names", "table" and "about" ask for the variables, a part of a table and a
-# summary of one column, see chevron_tables.R. "debug" runs a file and pauses where "marks" says, see
+# summary of one column, see chevron_tables.R. "map", "values" and "place" ask for a layer of a map, a column of it
+# and the row of one shape, see chevron_maps.R. "debug" runs a file and pauses where "marks" says, see
 # chevron_debug.R. Results leave on standard output. Lines that start with the character 036 carry messages for
 # Chevron; everything else is what the code printed.
 
@@ -123,7 +124,7 @@ local({
     }
   }
 
-  # The parts that look at variables and pause code are only there once they are needed.
+  # The parts that look at variables, read maps and pause code are only there once they are needed.
   shelf <- list()
   part <- function(name) {
     if (is.null(shelf[[name]])) {
@@ -186,6 +187,8 @@ local({
         part("chevron_debug.R")$take_marks(code)
       } else if (parts[2] %in% c("names", "table", "about")) {
         part("chevron_tables.R")$look(parts[2], unescape(parts[3]), code, envir, tell)
+      } else if (parts[2] %in% c("map", "values", "place")) {
+        part("chevron_maps.R")$look(parts[2], unescape(parts[3]), code, envir, tell)
       } else {
         return(list(kind = parts[2], number = parts[1], name = unescape(parts[3]), code = code))
       }
@@ -225,7 +228,7 @@ local({
     if (startsWith(path, paste0(real, "/"))) path <- paste0(folder, substring(path, nchar(real) + 1L))
     if (.Platform$OS.type == "windows") gsub("/", "\\", path, fixed = TRUE) else path
   }
-  tools <- list(run = run, pause = pause, known = known_as, failed = function(e) {
+  tools <- list(run = run, pause = pause, part = part, known = known_as, failed = function(e) {
     failed(e)
     known <<- e
   })

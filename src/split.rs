@@ -67,7 +67,7 @@ impl App {
     /// Whether the panel under the page is there. In the split screen it stays, whatever page is open.
     pub fn results_shown(&self) -> bool {
         // The research of a scientific app says something there while its page is open.
-        let page = self.page_shown() || self.table.is_some() || self.chain.shown;
+        let page = self.page_shown() || self.data_shown() || self.chain.shown;
         self.results.shown && (self.split() || page && (self.workspace.is_some() || !self.docs.is_empty() || self.results.terminal.is_some()))
     }
 

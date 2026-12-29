@@ -20,6 +20,7 @@ use crate::guide::Guide;
 use crate::help::Help;
 use crate::highlight::Cache;
 use crate::machine::Machine;
+use crate::maps::Map;
 use crate::memory::same_path;
 use crate::planning::Planning;
 use crate::repo::Repo;
@@ -91,6 +92,9 @@ room! {
     debugging: Debugging = Debugging::default();
     tables: Vec<Viewer> = Vec::new();
     table: Option<u64> = None;
+    maps: Vec<Map> = Vec::new();
+    map: Option<u64> = None;
+    maps_written: u64 = 0;
     starting: Option<Starting> = None;
     deploy: Option<Deploy> = None;
     automating_next: bool = false;

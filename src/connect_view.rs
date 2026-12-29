@@ -38,7 +38,7 @@ pub fn sheet(app: &App, ui: &mut Ui, look: &Look) -> Reaction {
         let (end, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
         ui.painter().hline(end.x_range(), end.top(), Stroke::new(1.0, look.line));
         ui.add_space(20.0);
-        part(ui, look, "Started elsewhere", "Agents that you start in a terminal or in another editor can use Chevron as well.");
+        part(ui, look, "Started elsewhere", "Agents that you start in a terminal or in another editor can use Chevron as well. You talk to them there, not in this window.");
         for link in &app.outside.links {
             if let Some(action) = agent(app, ui, look, link) {
                 out = Reaction::Do(action);
@@ -116,7 +116,8 @@ fn agent(app: &App, ui: &mut Ui, look: &Look, link: &Link) -> Option<Action> {
         // VS Code has a command to add a server, but none to take it away.
         (State::On, _) if client == Client::Code => None,
         (State::On, Some(_)) => Some(("Disconnect", Kind::Plain, false)),
-        (_, Some(_)) => Some(("Connect", Kind::Main, true)),
+        // Plain, because most people want the switch above. A blue button here led them past it.
+        (_, Some(_)) => Some(("Connect", Kind::Plain, true)),
         _ => None,
     };
     if let Some((label, kind, connect)) = choice {

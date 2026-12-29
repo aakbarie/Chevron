@@ -259,8 +259,11 @@ impl Ui {
         use std::io::{BufRead, BufReader, Write, pipe};
         let (requests, input) = pipe().unwrap();
         let (output, mut replies) = pipe().unwrap();
+        // It only has maps where a test asks for them.
+        let maps = self.dir.0.join("island.R").exists();
         std::thread::spawn(move || {
             let desk = crate::table::pretend::Desk::new(include_str!("../assets/run/samples/cars.csv"));
+            let variables = if maps { format!("{}\n{}", desk.line("sample"), crate::maps::pretend::VARIABLES) } else { desk.line("sample") };
             // Code that is debugged pauses at its second line, in a function that the fifth line called.
             let mut debugged: Option<(String, String, usize)> = None;
             let mut frame = "0".to_owned();
@@ -297,12 +300,16 @@ impl Ui {
                         }
                     }
                     ["stop"] if debugged.is_some() => write!(replies, "\u{1e}error Stopped\n\u{1e}done {}\n", debugged.take().unwrap().0),
-                    // It knows of one table.
-                    [_, "names", ..] => write!(replies, "\u{1e}names {}\n", crate::session::escape(&desk.line("sample"))),
+                    // It knows of one table, and of a few maps.
+                    [_, "names", ..] => write!(replies, "\u{1e}names {}\n", crate::session::escape(&variables)),
                     [_, kind @ ("table" | "about"), name, _, code] => {
                         let code = crate::session::unescape(code);
                         let nothing = || ("nothing", format!("{}\nIt is not there any more.", code.lines().next().unwrap_or_default()));
                         let (kind, text) = if name == "sample" { desk.answer(kind, &code) } else { nothing() };
+                        write!(replies, "\u{1e}{kind} {}\n", crate::session::escape(&text))
+                    }
+                    [_, kind @ ("map" | "values" | "place"), name, _, code] => {
+                        let (kind, text) = crate::maps::pretend::answer(kind, &crate::session::unescape(name), &crate::session::unescape(code));
                         write!(replies, "\u{1e}{kind} {}\n", crate::session::escape(&text))
                     }
                     [id, kind, _, _, code] if code != "wait" => write!(replies, "\u{1e}out {kind} <{code}>\n\u{1e}done {id}\n"),
@@ -1287,6 +1294,65 @@ fn without_a_connection_nothing_pretends_to_work() {
     ui.app.agents.draft = "hello".into();
     ui.app.ask(&ui.ctx.clone());
     assert!(ui.app.agents.tasks.is_empty() && ui.app.agents.outbox.is_empty());
+}
+
+#[test]
+fn asking_without_an_agent_shows_how_to_switch_one_on() {
+    let mut ui = Ui::with_worker(|_, _, say| say(crate::worker::pretend::text("Hello")));
+    ui.size = vec2(1280.0, 1100.0);
+    let dir = TempDir::new();
+    ui.app.agents.connected.clear();
+    ui.app.outside.computer = Some(crate::connect::tests::made_up(&dir));
+    ui.app.look_for_agents(&ui.ctx.clone());
+    ui.wait_for(|ui| ui.sees("Claude Code: Ready to use"));
+    // Connected for the terminal only, which is easy to take for the switch.
+    ui.click("Connect Agents…");
+    ui.click("Connect Claude Code");
+    ui.wait_for(|ui| ui.sees("Claude Code: Connected"));
+    ui.click("Done");
+    assert!(ui.sees("Claude Code: Connected elsewhere") && !ui.sees("Send"));
+    ui.ctrl(Key::L);
+    assert!(ui.sees("Use Claude Code in this window"), "the command leads to the switch: {:?}", ui.nodes);
+    ui.click("Use Claude Code in this window");
+    ui.click("Done");
+    assert!(ui.has_keyboard(crate::agent_view::ask_id()), "one can write at once");
+    ui.typing("Hi");
+    ui.press(Modifiers::NONE, Key::Enter);
+    ui.answered();
+    assert!(ui.sees("Hello"));
+}
+
+#[test]
+fn asking_without_a_folder_says_what_is_missing() {
+    let mut ui = Ui::empty();
+    ui.settle();
+    ui.ctrl(Key::L);
+    assert_eq!(ui.message(), "Open a folder first");
+    assert!(ui.app.dialog.is_none());
+}
+
+#[test]
+fn asking_beside_an_agent_from_a_terminal_starts_a_new_conversation() {
+    let mut ui = Ui::new();
+    let root = ui.dir.0.to_string_lossy().into_owned();
+    ui.letter(&root, What::File { name: "new.txt".into(), text: "1\n".into() });
+    ui.app.agents.current = Some(ui.app.agents.tasks[0].id);
+    ui.app.agents.connected = vec![Agent::Claude];
+    ui.settle();
+    assert!(!ui.sees("Send"), "nobody can write to that one here");
+    ui.ctrl(Key::L);
+    assert!(ui.sees("Send") && ui.has_keyboard(crate::agent_view::ask_id()));
+}
+
+#[test]
+fn asking_right_after_the_start_waits_for_the_search() {
+    let mut ui = Ui::new();
+    ui.app.settings.inside = vec![Agent::Claude];
+    ui.ctrl(Key::L);
+    assert!(ui.app.dialog.is_none(), "it is switched on already");
+    ui.app.agents.connected = vec![Agent::Claude];
+    ui.settle();
+    assert!(ui.has_keyboard(crate::agent_view::ask_id()));
 }
 
 #[test]
@@ -2281,6 +2347,7 @@ fn a_task_elsewhere_can_be_stopped_and_can_fail() {
     std::thread::sleep(Duration::from_millis(80));
     ui.settle();
     assert!(calls("GetTask") <= so_far + 1, "nobody asks for it any more");
+    assert_eq!(calls("CancelTask"), 1, "even if an answer was still on its way");
     // The user keeps agents out of this project.
     ui.app.settings.closed = vec![ui.at("Flu Watch")];
     let before = asked.lock().unwrap().len();
@@ -2878,6 +2945,42 @@ fn a_guide_shows_its_pictures_and_where_one_is_missing() {
     ui.wait_for(|ui| !ui.sees_part("plot.R has changed"));
     ui.app.follow_guide(&ui.ctx.clone(), "plan.md");
     ui.wait_for(|ui| ui.app.page_shown() && ui.front_doc().is_some_and(|d| d.title() == "plan.md"));
+}
+
+#[test]
+fn the_contents_of_a_guide_lead_to_its_sections() {
+    let mut ui = Ui::with_board(&["kind: task|Start"]);
+    let middle = "Some words that take up room.\n\n".repeat(80);
+    ui.make("Flu Watch/docs/user-guide.md", &format!("# How to Use Flu Watch\n\n[Go to the end](#how-to-stop)\n\n{middle}## How to stop\n\nClose the window.\n\n{middle}"));
+    ui.app.run(&ui.ctx.clone(), Command::ShowGuide);
+    ui.wait_for(|ui| ui.sees("Go to the end"));
+    let top = |ui: &Ui| ui.nodes.iter().find(|n| n.0 == "How to stop").map(|n| n.1.top());
+    assert!(top(&ui).is_none_or(|y| y > ui.size.y), "it is far below");
+    // The line is as wide as the page, and only its words are a link.
+    let line = ui.nodes.iter().find(|n| n.0 == "Go to the end").unwrap().1;
+    ui.click_at(line.left_center() + eframe::egui::vec2(20.0, 0.0));
+    ui.wait_for(|ui| top(ui).is_some_and(|y| (0.0..ui.size.y / 3.0).contains(&y)));
+    assert!(ui.app.guide.goal.is_none());
+    // A part that does not exist changes nothing.
+    ui.app.follow_guide(&ui.ctx.clone(), "#nowhere");
+    ui.settle();
+    assert!(ui.app.guide.goal.is_none() && ui.app.guide.shown);
+}
+
+#[test]
+fn every_part_of_our_own_guide_can_be_reached() {
+    let mut ui = Ui::with_board(&["kind: task|Start"]);
+    let guide = include_str!("../docs/user-guide.md");
+    ui.make("Flu Watch/docs/user-guide.md", guide);
+    ui.app.run(&ui.ctx.clone(), Command::ShowGuide);
+    ui.wait_for(|ui| ui.sees("Contents"));
+    let parts: Vec<(&str, &str)> = guide.lines().filter_map(|l| l.strip_prefix("- [")?.strip_suffix(')')?.split_once("](")).filter(|p| p.1.starts_with('#')).collect();
+    assert!(parts.len() > 30, "{parts:?}");
+    for (name, link) in parts {
+        ui.app.follow_guide(&ui.ctx.clone(), link);
+        // The last ones cannot come up to the top, because the page ends there.
+        ui.wait_for(|ui| ui.app.guide.goal.is_none() && ui.nodes.iter().any(|n| n.0 == name && (0.0..ui.size.y).contains(&n.1.top())));
+    }
 }
 
 #[test]
@@ -6391,7 +6494,7 @@ fn code_can_be_gone_through_step_by_step() {
     assert!(ui.app.sessions[0].busy() && !ui.app.code_is_running(), "it waits");
     assert_eq!(ui.waits_at(), Some(2));
     assert_eq!(ui.cursor(), crate::editing::char_of_line(STEPS, 1)..crate::editing::char_of_line(STEPS, 1));
-    assert!(ui.sees("Variable inside"));
+    ui.wait_for(|ui| ui.sees("Variable inside"));
     ui.press(Modifiers::NONE, Key::F10);
     ui.finish();
     assert_eq!(ui.waits_at(), Some(3));
@@ -8506,4 +8609,227 @@ fn smoke_a_scientific_app_at_every_size() {
         ui.press(Modifiers::NONE, Key::Escape);
         assert!(!ui.app.chain.shown);
     }
+}
+
+// ---- Maps
+
+impl Ui {
+    /// Wait until the picture shows what the page asked for last.
+    fn drawn(&mut self) {
+        let start = Instant::now();
+        loop {
+            self.settle();
+            let map = self.app.map().expect("a map is open");
+            let ready = map.layers.iter().all(|l| l.about.is_some() || l.trouble.is_some()) && map.picture.is_some() && map.layers.iter().all(|l| l.by.is_none() || l.shade.is_some());
+            if ready && map.picked.as_ref().is_none_or(|p| p.row.is_some()) {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "the map did not appear: {:?}", self.nodes);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for _ in 0..12 {
+            std::thread::sleep(Duration::from_millis(3));
+            self.settle();
+        }
+    }
+
+    /// Where the map is on the screen.
+    fn canvas(&self) -> Rect {
+        self.nodes.iter().find(|(l, _)| l.starts_with("Map ") && l.contains("Arrows move it")).unwrap_or_else(|| panic!("there is no map: {:?}", self.nodes)).1
+    }
+
+    /// A project with a file that holds a map, and R behind it.
+    fn with_map() -> Self {
+        let mut ui = Self::new();
+        ui.echo(Language::R, "island.R", "library(sf)\n");
+        ui.write("districts.gpkg", "SQLite format 3");
+        ui.write("clinics.geojson", "{}");
+        ui.size = vec2(1500.0, 1200.0);
+        let folder = ui.dir.0.to_string_lossy().into_owned();
+        ui.app.open_folder(&ui.ctx.clone(), folder);
+        ui.settle();
+        ui
+    }
+}
+
+#[test]
+fn a_file_with_a_map_opens_as_a_map() {
+    let mut ui = Ui::with_map();
+    ui.open("districts.gpkg");
+    ui.drawn();
+    assert!(ui.sees("19 areas") && ui.sees("Shade by a column…") || ui.sees_part("Shade by a column…"), "{:?}", ui.nodes);
+    assert!(ui.sees("WGS 84 / UTM zone 7N, in meters") || ui.sees_part("UTM zone 7N"), "{:?}", ui.nodes);
+
+    // Another layer from the menu.
+    ui.click("Add Layer…");
+    let menu = ui.nodes.iter().filter(|(l, _)| l == "clinics.geojson").map(|(_, r)| r.center()).max_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+    ui.click_at(menu);
+    ui.drawn();
+    assert_eq!(ui.app.map().unwrap().layers.len(), 2);
+    assert!(ui.sees("32 points"), "{:?}", ui.nodes);
+
+    // Colours for a column, with a legend that says what they mean.
+    let label = ui.nodes.iter().map(|n| n.0.clone()).find(|l| l.starts_with("districts.gpkg: Shade")).unwrap();
+    ui.click(&label);
+    ui.click("people");
+    ui.drawn();
+    assert!(ui.sees("districts.gpkg: Shaded by people"), "{:?}", ui.nodes);
+    let shade = ui.app.map().unwrap().layers[0].shade.as_ref().unwrap();
+    assert_eq!((shade.legend.len(), shade.legend.iter().map(|l| l.2).sum::<usize>()), (5, 19));
+
+    // The middle of the island is a district, and its row appears.
+    let middle = ui.canvas().center();
+    ui.click_at(middle);
+    ui.drawn();
+    assert!(ui.nodes.iter().any(|(l, _)| l == "district") && ui.sees("people"), "{:?}", ui.nodes);
+    let picked = ui.app.map().unwrap().picked.as_ref().unwrap();
+    let (row, values) = picked.row.as_ref().unwrap();
+    assert_eq!(*row, picked.shape + 1);
+    assert_eq!(values.iter().map(|v| v.0.as_str()).collect::<Vec<_>>(), ["district", "people"]);
+    ui.press(Modifiers::NONE, Key::Escape);
+    assert!(ui.app.map().is_some_and(|m| m.picked.is_none()), "the first Esc only lets go of the place");
+    ui.press(Modifiers::NONE, Key::Escape);
+    assert!(ui.app.map().is_none(), "the second one goes back");
+}
+
+#[test]
+fn a_map_is_used_with_keys_alone() {
+    let mut ui = Ui::with_map();
+    ui.open("districts.gpkg");
+    ui.drawn();
+    let scale = |ui: &mut Ui| match ui.app.map().unwrap().aim {
+        crate::map_paint::Aim::At(view) => view.scale,
+        _ => panic!("the view should be known"),
+    };
+    ui.press(Modifiers::NONE, Key::Plus);
+    let near = scale(&mut ui);
+    ui.press(Modifiers::NONE, Key::Minus);
+    assert!((scale(&mut ui) / near - 1.5).abs() < 1e-6);
+    ui.press(Modifiers::NONE, Key::ArrowLeft);
+    ui.press(Modifiers::NONE, Key::Enter);
+    ui.drawn();
+    assert!(ui.app.map().unwrap().picked.is_some(), "Enter chooses what is in the middle");
+    ui.press(Modifiers::NONE, Key::Num0);
+    ui.drawn();
+    assert!(!ui.sees("Start R"));
+}
+
+#[test]
+fn a_table_of_r_opens_as_a_map_and_leads_back_to_its_rows() {
+    let mut ui = Ui::with_map();
+    ui.open("island.R");
+    ui.app.run(&ui.ctx.clone(), Command::RunFile);
+    ui.finish();
+    ui.app.open_row(Language::R, "clinics", 3);
+    ui.settle();
+    ui.click("Map");
+    ui.drawn();
+    let map = ui.app.map().unwrap();
+    assert_eq!(map.title(), "clinics");
+    map.pick(Some((map.layers[0].id, 4)));
+    ui.drawn();
+    assert!(ui.sees("Row 5 of clinics") || ui.sees_part("Clinic 5"), "{:?}", ui.nodes);
+    ui.click("Show in Table");
+    assert!(ui.app.map().is_none() && ui.app.table().is_some_and(|t| t.title() == "clinics" && t.picked == Some((4, 0))), "{:?}", ui.app.table().map(|t| t.picked));
+}
+
+#[test]
+fn a_map_needs_r_and_says_so() {
+    let mut ui = Ui::new();
+    ui.write("districts.gpkg", "SQLite format 3");
+    ui.open("districts.gpkg");
+    // Which R it should be is asked once, and nothing starts before that.
+    assert!(matches!(ui.app.dialog, Some(Dialog::Start(_))) && ui.app.map().is_some());
+    ui.press(Modifiers::NONE, Key::Escape);
+    assert!(ui.app.dialog.is_none() && ui.app.sessions.is_empty());
+    assert!(ui.sees("Start R"), "{:?}", ui.nodes);
+    ui.click("Start R");
+    assert!(matches!(ui.app.dialog, Some(Dialog::Start(_))));
+}
+
+#[test]
+fn agents_hear_what_is_wrong_with_the_maps_but_never_where_anything_is() {
+    let mut ui = Ui::with_map();
+    let mailbox = ui.app.outside.mailbox.get_or_insert_with(|| Mailbox { folder: ui.dir.0.join("Agents") }).clone();
+    ui.open("districts.gpkg");
+    ui.drawn();
+    let root = ui.app.workspace.as_ref().unwrap().root.clone();
+    let there = || crate::maps::Summary::read(&mailbox.folder, &root);
+    let start = Instant::now();
+    while there().is_none_or(|s| s.layers.is_empty()) {
+        assert!(start.elapsed() < Duration::from_secs(20), "nothing was written");
+        ui.settle();
+    }
+    let summary = there().unwrap();
+    let text = summary.text();
+    assert!(text.contains("districts.gpkg: a file, 19 areas") && text.contains("district, people (numbers)") && text.contains("UTM zone 7N"), "{text}");
+    // Neither a value nor a coordinate of the sample is in there.
+    let file = fs::read_to_string(crate::maps::Summary::path(&mailbox.folder, &root)).unwrap();
+    for secret in ["Birch Bay", "11500", "-141", "-140", "30.1", "29.9"] {
+        assert!(!text.contains(secret) && !file.contains(secret), "{secret}: {text}");
+    }
+    let id = ui.app.map().unwrap().id;
+    ui.app.close_map(id);
+    let start = Instant::now();
+    while there().is_some() {
+        assert!(start.elapsed() < Duration::from_secs(20), "it should be gone with the last map");
+        ui.settle();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn smoke_a_map_at_every_size() {
+    let mut ui = Ui::with_map();
+    ui.open("districts.gpkg");
+    ui.drawn();
+    for size in [vec2(720.0, 460.0), vec2(3840.0, 2160.0), vec2(200.0, 120.0), vec2(1280.0, 800.0)] {
+        ui.size = size;
+        ui.settle();
+    }
+    ui.drawn();
+}
+
+/// From a real file, through the real R, onto the page and back to its script.
+#[test]
+#[ignore = "starts the installed R, with the package sf"]
+fn a_map_file_goes_through_the_installed_r_onto_the_page() {
+    let mut ui = Ui::new();
+    ui.size = vec2(1500.0, 1200.0);
+    let folder = ui.dir.0.to_string_lossy().into_owned();
+    // A clinic inside of the square, and one whose latitude and longitude somebody has swapped.
+    let feature = |name: &str, kind: &str, at: &str| format!("{{\"type\":\"Feature\",\"properties\":{{\"name\":\"{name}\"}},\"geometry\":{{\"type\":\"{kind}\",\"coordinates\":{at}}}}}");
+    let collection = |features: &[String]| format!("{{\"type\":\"FeatureCollection\",\"features\":[{}]}}", features.join(","));
+    ui.write("square.geojson", &collection(&[feature("Harbor", "Polygon", "[[[-141,30],[-140,30],[-140,31],[-141,31],[-141,30]]]")]));
+    ui.write("clinics.geojson", &collection(&[feature("North", "Point", "[-140.5,30.5]")]));
+    ui.write("turned.geojson", &collection(&[feature("South", "Point", "[30.5,-140.5]")]));
+    let program = crate::session::find(Language::R, &folder).into_iter().next().expect("R is not installed");
+    let session = Session::new(Language::R, program, folder, ui.app.settings.scripts());
+    ui.app.sessions.push(session);
+
+    ui.open("square.geojson");
+    ui.drawn();
+    let at = |ui: &Ui, name: &str| crate::maps::Source::File(Machine::Local.join(&ui.dir.0.to_string_lossy(), name));
+    for name in ["clinics.geojson", "turned.geojson"] {
+        let source = at(&ui, name);
+        ui.app.add_layer(&ui.ctx.clone(), source);
+        ui.drawn();
+    }
+    assert!(ui.sees("1 area") && ui.sees("1 point") && ui.sees_part("Latitude and longitude are swapped"), "{:?}", ui.nodes);
+    let middle = ui.canvas().center();
+    ui.click_at(middle);
+    ui.drawn();
+    assert!(ui.sees("North"), "{:?}", ui.nodes);
+
+    // The file is put right by somebody else, and the page notices.
+    ui.write_elsewhere("turned.geojson", &collection(&[feature("South", "Point", "[-140.2,30.2]")]));
+    ui.app.check_maps();
+    let start = Instant::now();
+    while ui.sees_part("Latitude and longitude are swapped") {
+        assert!(start.elapsed() < Duration::from_secs(20), "{:?}", ui.nodes);
+        std::thread::sleep(Duration::from_millis(5));
+        ui.settle();
+    }
+    ui.drawn();
+    assert_eq!(ui.app.map().unwrap().count(), (0, 0), "{:?}", ui.nodes);
 }

@@ -1,0 +1,9 @@
+map	districts		0\tnew\t1\tFILE\tknown\tareas\t19\t19\nWGS 84 / UTM zone 7N\t32607\tmeters\ndistrict\tpeople\n\t#
+values	districts	district	0\t1\tdistrict\t\nAlder\nBirch Bay\nCedar\nDunmore\nEastfield\nFairhaven\nGlen\nHarbor\nIvy Hill\nJuniper\nKingsley\nLakeside\nMarsh End\nNorthgate\nOakdale\nPinewood\nQuarry\nRidge\nSouthport
+values	districts	people	0\t1\tpeople\t#\n11500\n12700\n5900\n30200\n8500\n24100\n14000\n39500\n9000\n32600\n49200\n34100\n13300\n19300\n6800\n15700\n11500\n3800\n8300
+map	clinics		0\tnew\t2\tFILE\tknown\tpoints\t32\t32\nWGS 84\t4326\tdegrees\nclinic\tbeds\tkind\n\t#\t
+values	clinics	clinic	0\t2\tclinic\t\nClinic 1\nClinic 2\nClinic 3\nClinic 4\nClinic 5\nClinic 6\nClinic 7\nClinic 8\nClinic 9\nClinic 10\nClinic 11\nClinic 12\nClinic 13\nClinic 14\nClinic 15\nClinic 16\nClinic 17\nClinic 18\nClinic 19\nClinic 20\nClinic 21\nClinic 22\nClinic 23\nClinic 24\nClinic 25\nClinic 26\nClinic 27\nClinic 28\nClinic 29\nClinic 30\nClinic 31\nClinic 32
+values	clinics	beds	0\t2\tbeds\t#\n56\n76\n35\n47\n21\n27\n\n39\n48\n35\n81\n35\n14\n16\n52\n59\n58\n28\n19\n28\n102\n37\n110\n21\n18\n47\n23\n39\n26\n66\n31\n45
+values	clinics	kind	0\t2\tkind\t\nPublic\nPublic\nPublic\nPublic\nPublic\nPublic\nPublic\nPublic\nChurch\nPrivate\nPublic\nPrivate\nPrivate\nPublic\nPublic\nPublic\nPublic\nPrivate\nPublic\nPublic\nPublic\nPrivate\nPublic\nChurch\nPrivate\nPublic\nPublic\nPrivate\nPrivate\nPublic\nPublic\nPublic
+map	visits		0\tnew\t3\tFILE\tnowhere\tpoints\t24\t24\nWGS 84\t4326\tdegrees\nweek\n#\nwrong\tLatitude and longitude are swapped. Longitude has to come first, also in st_as_sf(coords = …).\tsf::st_geometry(visits) <- sf::st_sfc(sf::st_geometry(visits) * matrix(c(0, 1, 1, 0), 2), crs = 4326)
+values	visits	week	0\t3\tweek\t#\n6\n1\n5\n3\n3\n1\n6\n2\n3\n2\n2\n5\n3\n2\n6\n2\n4\n5\n2\n5\n1\n3\n4\n2

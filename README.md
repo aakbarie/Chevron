@@ -4,7 +4,7 @@ A code editor written in Rust, designed for working with AI agents. Files are on
 
 ![A change that an agent proposes, with its reason, the tests that pass with it, and buttons to accept or reject it](docs/images/review.png)
 
-The [user guide](docs/user-guide.md) shows how to use it, step by step and with pictures. This page has the details.
+The [user guide](docs/user-guide.md) explains every page, step by step and with pictures, for people who don't write software for a living. Agents in Chevron can look things up in it. This page has the details.
 
 Type does most of the work: Garamond for titles and prose, Inter for the interface, Geist Mono for code. Keywords are set in a heavier weight instead of a colour, and Markdown is set like a page. Light and dark follow the system.
 
@@ -202,6 +202,36 @@ The list beside the results shows what your session holds: tables first, then va
 
 Tables can't be changed here, only looked at. Agents never see variables or tables.
 
+## Maps
+
+![An invented island with districts in five shades of blue and clinics as dots](docs/images/map.png)
+
+Files that end with `.geojson`, `.gpkg` or `.shp` open as a map. So does a table in R that knows where its rows are, with **Map** at its top: an `sf` table, or one with number columns called `lon` and `lat`. Chevron reads them with the R package `sf`, which has to be installed. Python has no maps here yet.
+
+- **Add Layer…** puts another file of the project or another table of R on the same map. Each layer has a switch.
+- **Shade by a column…** gives numbers five classes with about the same number of places in each. Words get up to three colours, and all others share a gray one.
+- A click on a place shows its row, and **Show in Table** leads there. Everything works with the keyboard: arrows, plus, minus, 0 for everything, and Enter for the place in the middle.
+- The first layer decides how the Earth is laid flat. Areas keep their true proportions, unless nothing says where on Earth they are.
+- Of more than 100,000 shapes, some are left out evenly, and the page says so.
+
+**Chevron looks for the mistakes that R doesn't mention**, and shows code that helps:
+
+| In one layer | In two layers |
+|---|---|
+| No coordinate system, or one that doesn't fit the numbers | No place in common |
+| Latitude and longitude swapped | Points that lie in none of the areas |
+| Areas that come out too large or too small, as in the projection of web maps | Different coordinate systems |
+| Places outside of the area that a coordinate system is made for, or at 0, 0 | |
+| Borders that cross themselves | |
+| The same shape in several rows, as after a join | |
+| Names of columns that a shapefile has cut | |
+
+Nothing about a map leaves the computer. R writes the shapes into a temporary file, which Chevron deletes as soon as it has read it. There are no streets behind the map, because a server would then know where you are looking. Agents get the coordinate systems, the names of the columns and what Chevron found, but no coordinates, values or distances.
+
+**What it can't do:** draw or change borders, look up addresses, show satellite pictures, or make a map for print.
+
+**How far this is tested:** the window is tested with recorded answers of R, made from an invented island with `assets/run/samples/maps.R`. `cargo test -- --ignored maps_with_the_installed_r` makes these mistakes on purpose in the real R, and passed on a Mac with sf 1.1-3. Maps have not been tried on Windows, or in a folder on a server, where files with more than 5 MB of shapes can't be read.
+
 ## Finding mistakes step by step
 
 Click beside a line number, or press F9, to set a breakpoint. **F5** runs the file and pauses there. While it is paused, you see the variables of that function, and the prompt runs code as if it stood in it.
@@ -260,7 +290,7 @@ A terminal does not get your keys from [Integrations](#integrations), because an
 - R and Python run on the server, next to the data, and you see results, plots, variables and tables here. Chevron asks before it starts a program there. Your keys from Integrations stay on this computer.
 - A new terminal is one on the server.
 
-Nothing is installed on the server. To run code, Chevron puts three small scripts into `~/.cache/chevron/run` there.
+Nothing is installed on the server. To run code, Chevron puts three small scripts for Python, or four for R, into `~/.cache/chevron/run` there.
 
 **What only works for folders on this computer:** the board, Git, agents, Memory Alpha, code help, Deploy, and sharing with the team. A file with a table opens as text, up to 5 MB. To look at a larger one, read it with R or Python on the server.
 
@@ -274,7 +304,7 @@ Agents can work in the window, you can start them elsewhere on this computer, or
 
 GitHub Copilot and Claude Code can work here. They have to be installed, and they use your own account.
 
-1. Choose **Connect Agents…** and switch one on. The sheet shows the program that Chevron will start.
+1. Choose **Connect Agents…** and switch one on under **In this window**. The sheet shows the program that Chevron will start. **Ask an Agent…** (Ctrl+L) opens the same sheet if none is switched on yet.
 2. Write what you want in the agents' column and press Enter. The agent also learns which file is open and which lines you selected. The column shows what it is told, what it does and what it says.
 3. Press Ctrl+R to review what it proposes.
 
@@ -305,6 +335,8 @@ Chevron is a server for the Model Context Protocol (MCP), so agents in a termina
 2. Start the agent in the folder of a project, and tell it to use Chevron.
 3. What it proposes appears in the agents' column, with its reasons. Press Ctrl+R to review it. If Chevron is closed, proposals wait until you open it.
 
+**Connect** does not bring an agent into the window: you talk to it where you started it. The agents' column then calls it “Connected elsewhere”.
+
 ### On a server
 
 An agent that runs on a server all the time can take a task from the board, if it speaks A2A, the common protocol between agents.
@@ -331,7 +363,9 @@ This has been tried with a pretend agent only, not with one on a real server.
 | `read_board`, `propose_plan` | See the project's board, and propose milestones, epics and tasks |
 | `take_task`, `update_task` | Work on a task from the board, and say how it is going |
 | `propose_edit`, `propose_file`, `propose_note` | Propose a change or a note |
+| `check_maps` | See the coordinate systems and columns of your open maps, and what Chevron found wrong. No coordinates and no values. |
 | `check_guide` | See what the README and the user guide still need, and how to write them |
+| `how_to_use_chevron` | Look up in Chevron's own user guide how something is done, so that you can ask an agent about Chevron itself |
 | `check_proposals` | See what you decided, and wait for it |
 
 These tools don't write to your files, with one exception: an agent keeps its own task on the board up to date. `App::decide` in `src/agent.rs` is the only way a proposed change can be saved, and only you can start it:
@@ -631,6 +665,8 @@ Every project has both. The README is for people who work on it, and the user gu
 
 **For people without Chevron**, **Save as Web Page…** makes one file with all pictures in it. It opens in every browser and loads nothing from the network.
 
+**A list of contents** can link to sections, such as `[How to run code](#how-to-run-code)`. The names are those that GitHub uses, and the links work on the page, in the web page and on GitHub.
+
 **For a project that you have already**, press **Start the Guide**. Files that exist stay as they are.
 
 **What it can't do:** Chevron doesn't take pictures of your app by itself, and it can't tell whether a sentence in the guide is still true. It only sees that the code is newer. The guide works for projects on this computer.
@@ -790,6 +826,8 @@ Tests that start real programs, such as R, Python or a shell, are left out of a 
 `cargo test the_real_rules -- --ignored` takes a request through the rules of req_auto, which has to be in the folder beside Chevron. It works on a copy, and never touches real requests.
 
 `CHEVRON_FIRST=40` starts the pictures at scene 40, which is where Memory Alpha begins. Its projects are made up, and are written to `target/uat-demo/`. `CHEVRON_LAST=38` stops after scene 38.
+
+`scripts/guide-pictures.sh` copies the pictures of Chevron's own user guide from there into `docs/images`. The last scenes, from `Y0` on, exist only for the guide. Take them by themselves afterwards, with `CHEVRON_FIRST=Y0`, and those of the page **App** with `CHEVRON_FIRST=S0` and `CHEVRON_LAST=T2`. Otherwise something from the scenes before is still on the screen.
 
 ## When Chevron uses the network
 

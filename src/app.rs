@@ -50,6 +50,8 @@ use crate::overview::{Overview, Project};
 use crate::requests::{self, Requests};
 use crate::server::{self, Door, Servers};
 use crate::services::{self, Adding, Sending, Services};
+use crate::map_paint;
+use crate::maps;
 use crate::table::{self, Told, Viewer};
 use crate::team::{Glance, Near, Sharing, Team, merge, save_together, together};
 use crate::theme::Appearance;
@@ -114,6 +116,11 @@ pub struct App {
     /// Tables with a tab, and the one on show in place of a document.
     pub tables: Vec<Viewer>,
     pub table: Option<u64>,
+    /// Maps with a tab, and the one on show in place of a document.
+    pub maps: Vec<maps::Map>,
+    pub map: Option<u64>,
+    /// What agents may know about them was written down like this.
+    pub maps_written: u64,
     /// Waits for the user to point at a program.
     pub starting: Option<Starting>,
     /// Ask for a file or folder in the next frame.
@@ -322,6 +329,8 @@ pub enum Event {
     Deployed,
     /// An answer about a table, from the thread that has read the file.
     Told(u64, Told),
+    /// The picture of a map, from the thread that draws it.
+    Drawn(u64, Box<map_paint::Done>),
     /// A picture to show large.
     Picture { path: String, result: Result<ColorImage, String> },
     Accepted { task: u64, index: usize, result: Result<(), Fault> },
@@ -585,6 +594,9 @@ impl App {
             debugging: Debugging::default(),
             tables: Vec::new(),
             table: None,
+            maps: Vec::new(),
+            map: None,
+            maps_written: 0,
             starting: None,
             pick: None,
             picker: None,
@@ -688,6 +700,7 @@ impl App {
         }
         self.follow_debugging(ctx);
         self.follow_tables();
+        self.follow_maps();
         self.follow_terminals(ctx);
         self.follow_chain(ctx);
     }
@@ -778,6 +791,7 @@ impl App {
             Event::SignedIn { key, result } => self.finish_sign_in(ctx, key, result),
             Event::Deployed => {}
             Event::Told(id, told) => self.finish_table(id, told),
+            Event::Drawn(id, done) => self.finish_map(ctx, id, *done),
             Event::Picture { path, result } => match result {
                 Ok(image) => self.enlarge(ctx, image),
                 Err(e) => self.fail(ctx, format!("Could not show {}: {e}", crate::document::file_name(&path))),
@@ -988,11 +1002,14 @@ impl App {
         self.open_on(ctx, Machine::Local, path);
     }
 
-    /// Tables and pictures are not opened as text, unless somebody wants a certain line of them.
+    /// Tables, maps and pictures are not opened as text, unless somebody wants a certain line of them.
     fn open_on(&mut self, ctx: &Context, machine: Machine, path: String) {
         // Whoever goes to a certain place in it has gone to its project already.
         if self.arrive.is_none() {
             self.go_where(ctx, &machine, &path);
+        }
+        if self.arrive.is_none() && self.showing(&machine, &path).is_none() && self.can_map(&machine, &path) {
+            return self.open_map(ctx, maps::Source::File(path));
         }
         if machine.is_local() && self.arrive.is_none() && self.showing(&machine, &path).is_none() {
             if table::is_table(&path) {
@@ -1039,7 +1056,12 @@ impl App {
 
     /// Whether documents are on show, and not something in place of them.
     pub fn page_shown(&self) -> bool {
-        self.review.is_none() && !self.memory.shown && !self.exploring && !self.planning.shown && !self.guide.shown && !self.chain.shown && !self.overview.shown && !self.requests.shown && !self.repo.shown && !self.integrations.shown && !self.search.shown && !self.past.shown && self.table.is_none()
+        self.review.is_none() && !self.memory.shown && !self.exploring && !self.planning.shown && !self.guide.shown && !self.chain.shown && !self.overview.shown && !self.requests.shown && !self.repo.shown && !self.integrations.shown && !self.search.shown && !self.past.shown && !self.data_shown()
+    }
+
+    /// Whether a table or a map is on show. Results and terminals have their place under these, too.
+    pub fn data_shown(&self) -> bool {
+        self.table.is_some() || self.map.is_some()
     }
 
     /// Close what lies over the documents, and go on typing.
@@ -1058,7 +1080,7 @@ impl App {
         self.chain.shown = false;
         self.repo.shown = false;
         self.search.shown = false;
-        self.table = None;
+        (self.table, self.map) = (None, None);
         // What happens in a project behind this one closes nothing that the user is looking at.
         if !self.rooms.is_behind() {
             self.hide_shared_pages();
@@ -1164,6 +1186,7 @@ impl App {
         }
         self.refresh(ctx);
         self.check_tables();
+        self.check_maps();
         if self.exploring && self.explorer.renaming.is_none() {
             self.look_again(ctx, Which::Page);
         }
@@ -1465,6 +1488,13 @@ impl App {
         self.find_step(true);
     }
 
+    /// Look for every file of the project again.
+    pub fn find_files(&mut self, ctx: &Context) {
+        if let Some((machine, root)) = self.workspace.as_ref().map(|w| (w.machine.clone(), w.root.clone())) {
+            self.job(ctx, move || Event::Indexed { files: machine.walk(&root).unwrap_or_default(), machine, root });
+        }
+    }
+
     // ---- Commands
 
     pub fn run(&mut self, ctx: &Context, command: Command) {
@@ -1472,9 +1502,7 @@ impl App {
             Command::Commands => self.palette = Some(Palette::new(">")),
             Command::GoToFile => {
                 self.palette = Some(Palette::new(""));
-                if let Some((machine, root)) = self.workspace.as_ref().map(|w| (w.machine.clone(), w.root.clone())) {
-                    self.job(ctx, move || Event::Indexed { files: machine.walk(&root).unwrap_or_default(), machine, root });
-                }
+                self.find_files(ctx);
             }
             Command::GoToLine => self.palette = Some(Palette::new(":")),
             Command::NewProject => self.dialog = Some(Dialog::Project(Draft::default())),
@@ -1498,6 +1526,7 @@ impl App {
                 }
             }
             Command::CloseTab if self.table.is_some() => self.table.into_iter().for_each(|id| self.close_table(id)),
+            Command::CloseTab if self.map.is_some() => self.map.into_iter().for_each(|id| self.close_map(id)),
             // The first one closes what lies over the page.
             Command::CloseTab if !self.page_shown() => self.back(),
             Command::CloseTab => {
@@ -1507,12 +1536,13 @@ impl App {
             }
             Command::NextTab | Command::PreviousTab if self.next_task(ctx, command == Command::PreviousTab) => {}
             Command::NextTab | Command::PreviousTab => {
-                // Tables come after the documents.
-                let tabs: Vec<u64> = self.docs.iter().map(|d| d.id).chain(self.tables.iter().map(|t| t.id)).collect();
-                if let Some(at) = tabs.iter().position(|id| Some(*id) == self.table.or(self.active)) {
+                // Tables come after the documents, and maps after those.
+                let tabs: Vec<u64> = self.docs.iter().map(|d| d.id).chain(self.tables.iter().map(|t| t.id)).chain(self.maps.iter().map(|m| m.id)).collect();
+                if let Some(at) = tabs.iter().position(|id| Some(*id) == self.table.or(self.map).or(self.active)) {
                     let step = if command == Command::NextTab { 1 } else { tabs.len() - 1 };
                     match tabs[(at + step) % tabs.len()] {
                         id if self.tables.iter().any(|t| t.id == id) => self.show_table(id),
+                        id if self.maps.iter().any(|m| m.id == id) => self.show_map(id),
                         id => self.show(id),
                     }
                 }
@@ -1625,7 +1655,7 @@ impl App {
             Command::RunChunk => self.run_chunk(ctx, None),
             Command::StopCode => self.stop_code(),
             Command::ShowTerminal | Command::NewTerminal => {
-                if !self.page_shown() && self.table.is_none() && !self.split() {
+                if !self.page_shown() && !self.data_shown() && !self.split() {
                     self.front();
                 }
                 if command == Command::ShowTerminal { self.show_terminal(ctx) } else { self.new_terminal(ctx, None) }
@@ -1674,17 +1704,14 @@ impl App {
                     terminal.focus = true;
                 }
                 if self.results.shown {
-                    if self.table.is_none() && !self.split() {
+                    if !self.data_shown() && !self.split() {
                         self.front();
                     }
                 } else if let Some(id) = self.active {
                     self.activate(id);
                 }
             }
-            Command::AskAgent => {
-                self.show_agents(ctx, true);
-                self.agents.focus = true;
-            }
+            Command::AskAgent => self.start_asking(ctx),
             Command::ReviewChanges => {
                 // The current task first, then whichever is waiting.
                 let current = self.agents.current;

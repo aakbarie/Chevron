@@ -41,6 +41,9 @@ pub fn page(app: &mut App, ui: &mut Ui) {
                     Some(blocks) => {
                         news(app, ui, look, &mut actions);
                         draw(app, ui, look, blocks, &mut actions);
+                        if app.guide.goal.is_some() {
+                            actions.push(Box::new(|app, _| app.guide.goal = None));
+                        }
                     }
                     None => nothing(ui, look, app.guide.which, &mut actions),
                 }
@@ -173,7 +176,10 @@ fn draw(app: &App, ui: &mut Ui, look: &Look, blocks: &[Placed], actions: &mut Ve
                     // A heading without anything below it is a question that nobody has answered.
                     let below = blocks.get(i + 1).map(|b| &b.block);
                     let empty = *level > 1 && match below { None => true, Some(Block::Heading(next, _)) => next <= level, _ => false };
-                    said(ui, look, spans, font, if empty { look.faint } else { look.text }, height, width, actions);
+                    let response = said(ui, look, spans, font, if empty { look.faint } else { look.text }, height, width, actions);
+                    if app.guide.goal.as_ref().is_some_and(|goal| *goal == markdown::anchor(&markdown::plain(spans))) {
+                        ui.scroll_to_rect(response.rect.expand2(vec2(0.0, 12.0)), Some(Align::Min));
+                    }
                     ui.add_space(if *level < 3 { 10.0 } else { 6.0 });
                 }
                 Block::Text(spans) => {
