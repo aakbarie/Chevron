@@ -1642,6 +1642,7 @@ mod tests {
             wrong <- st_as_sf(clinics, coords = c('lon', 'lat'), crs = 3310)
             web <- st_transform(areas, 3857)
             joined <- st_join(areas, st_transform(right, 3310))
+            mixed <- st_sf(what = c('area', 'line', 'point'), geometry = st_sfc(st_geometry(areas)[[1]], st_linestring(rbind(c(-1e5, 0), c(0, 1e5))), st_point(c(-5e4, 5e4)), crs = 3310))
             bow <- st_sf(a = 1, geometry = st_sfc(st_polygon(list(rbind(c(0, 0), c(1e4, 1e4), c(1e4, 0), c(0, 1e4), c(0, 0)))), crs = 3310))
             for (end in c('gpkg', 'geojson', 'shp')) st_write(st_transform(areas, if (end == 'geojson') 4326 else 3310), paste0('areas.', end), quiet = TRUE)";
         all(&mut session, &[make]);
@@ -1650,7 +1651,7 @@ mod tests {
         let maps: Vec<&str> = session.variables.iter().filter(|v| v.map).map(|v| v.name.as_str()).collect();
         assert!(maps.contains(&"areas") && maps.contains(&"right") && maps.contains(&"clinics") && !maps.contains(&"plain"), "{maps:?}");
 
-        for (name, count) in [("areas", 12), ("right", 25)] {
+        for (name, count) in [("areas", 12), ("right", 25), ("mixed", 3)] {
             assert_eq!(mapped(&mut session, "variable", name), (count, maps::Where::Known, String::new()));
         }
         for (name, place, words) in [
@@ -1754,6 +1755,18 @@ mod tests {
         ask(&mut session, "table", "d", "1\n0\n5\n1\n0\nä");
         assert_eq!(all(&mut session, &["identical(a, runif(1))"]).last().unwrap(), &["[1] TRUE\n"]);
         assert_eq!(all(&mut session, &["ls()"]).last().unwrap()[0].matches('"').count(), 2 * 14);
+    }
+
+    #[test]
+    #[ignore = "starts the installed R"]
+    fn a_variable_that_cannot_be_read_hides_no_others_in_the_installed_r() {
+        let (mut session, _dir) = installed(Language::R);
+        all(&mut session, &["a <- 1; delayedAssign('broken', stop('unavailable')); z <- 2"]);
+        let names = |lines: Vec<String>| lines.iter().map(|l| l.split(' ').nth(1).unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(names(known(&mut session)), ["a", "broken", "z"]);
+        // R cannot always tell which variables are still waiting to be made. Then each of them is read.
+        all(&mut session, &["try(broken, silent = TRUE)"]);
+        assert_eq!(names(known(&mut session)), ["a", "broken", "z"]);
     }
 
     #[test]

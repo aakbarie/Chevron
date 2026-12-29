@@ -37,9 +37,9 @@ jobs:
         if: matrix.tools == 'msvc'
         shell: bash
         run: |
-          /c/msys64/usr/bin/pacman -Sy --noconfirm --needed mingw-w64-x86_64-mesa
+          /c/msys64/usr/bin/pacman -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-mesa
           mkdir -p target/debug
-          cp /c/msys64/mingw64/bin/*.dll target/debug/
+          cp /c/msys64/ucrt64/bin/*.dll target/debug/
       - run: powershell -ExecutionPolicy Bypass -File scripts\windows.ps1 ${{ matrix.steps }}
         shell: cmd
       - uses: actions/upload-artifact@v4

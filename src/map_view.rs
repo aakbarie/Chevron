@@ -75,9 +75,17 @@ fn colours(map: &Map, look: &Look, dark: bool) -> Vec<Colours> {
             marks += 1;
             palette.words.get(marks - 1).copied().unwrap_or(look.text)
         };
+        // Points and lines on the ground of their own layer would not stand out in its colour.
+        let marks = if filled && layer.about.as_ref().is_some_and(|a| a.shapes.mixed()) {
+            marks += 1;
+            palette.words.get(marks - 1).copied().unwrap_or(look.text)
+        } else {
+            plain
+        };
         let [a, b, c] = palette.words;
         Colours {
             plain,
+            marks,
             filled,
             // Between areas with colours, a little of the page looks calmer than a line.
             border: if layer.shade.is_some() { look.page } else { palette.border },
@@ -382,14 +390,14 @@ fn look_around(map: &mut Map, ui: &Ui, p: &Painter, look: &Look, response: &egui
 fn under(map: &Map, frame: Screen, at: Pos2) -> Option<(u64, usize)> {
     let place = frame.back(at);
     for kind in [Kind::Points, Kind::Lines, Kind::Areas] {
-        for layer in map.layers.iter().rev().filter(|l| l.shown && l.about.as_ref().is_some_and(|a| a.kind == kind)) {
+        for layer in map.layers.iter().rev().filter(|l| l.shown && l.about.as_ref().is_some_and(|a| a.shapes.has(kind))) {
             let Some(placed) = map.placed.iter().find(|p| p.id == layer.id && Some(p.edition) == layer.about.as_ref().map(|a| a.edition)) else { continue };
             let reach = match kind {
                 Kind::Points => radius(placed.boxes.len()) + 4.0,
                 Kind::Lines => 6.0,
                 _ => 0.0,
             };
-            if let Some(shape) = placed.at(place, f64::from(reach) * frame.view.scale) {
+            if let Some(shape) = placed.at(place, f64::from(reach) * frame.view.scale, kind) {
                 return Some((layer.id, shape));
             }
         }
@@ -574,7 +582,11 @@ fn one_layer(layer: &mut Layer, ui: &mut Ui, look: &Look, colours: &Colours, alo
         let (place, over) = ui.allocate_exact_size(vec2(ui.available_width() - switches, 26.0), Sense::hover());
         let mut left = place.left();
         if layer.shade.is_none() && kind.is_some_and(|k| k != Kind::Nothing) {
-            swatch(ui.painter(), pos2(left + 6.0, place.center().y), kind, colours.plain, look);
+            let at = pos2(left + 6.0, place.center().y);
+            swatch(ui.painter(), at, kind, colours.plain, look);
+            if colours.marks != colours.plain {
+                ui.painter().circle_filled(at, 3.0, colours.marks);
+            }
             left += 19.0;
         }
         theme::write(ui.painter(), pos2(left, place.center().y), &title, theme::strong(13.5), look.text, place.right() - left);
