@@ -9,6 +9,7 @@ Chevron is a code editor for R and Python, written in Rust with egui, in which p
 - Build with `cargo build`, only inside this folder. Build output belongs in `target`.
 - `cargo test --workspace` has to pass. Tests that start real programs are left out unless somebody asks for them.
 - `cargo check --target x86_64-unknown-linux-gnu --workspace --all-targets` shows whether the code still fits Linux.
+- GitHub runs the tests on Windows and Linux for every pull request, and again when it is merged. Look at both, because paths, programs and line ends differ there.
 - Give everything you build a name that says what it is. Security software reports programs with names like `b.exe`.
 
 ## How the code is written

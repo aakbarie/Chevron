@@ -1,0 +1,54 @@
+name: Windows
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+# A newer change makes the run for the one before it pointless.
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # With the C++ tools of Microsoft, and without them, as the README describes.
+          - tools: msvc
+            steps: uat install
+          - tools: gnu
+            steps: install
+    steps:
+      - uses: actions/checkout@v4
+      - name: Choose the tools
+        shell: bash
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-${{ matrix.tools }} --profile minimal --component llvm-tools
+          rustup default stable-x86_64-pc-windows-${{ matrix.tools }}
+          if [ ${{ matrix.tools }} = gnu ]; then
+            cp "$(rustc --print sysroot)/lib/rustlib/x86_64-pc-windows-gnu/bin/llvm-ar.exe" ~/.cargo/bin/dlltool.exe
+          fi
+      # This machine has no graphics card. Mesa draws without one, and is only for the pictures.
+      - name: Draw without a graphics card
+        if: matrix.tools == 'msvc'
+        shell: bash
+        run: |
+          /c/msys64/usr/bin/pacman -Sy --noconfirm --needed mingw-w64-x86_64-mesa
+          mkdir -p target/debug
+          cp /c/msys64/mingw64/bin/*.dll target/debug/
+      - run: powershell -ExecutionPolicy Bypass -File scripts\windows.ps1 ${{ matrix.steps }}
+        shell: cmd
+      - uses: actions/upload-artifact@v4
+        if: always() && matrix.tools == 'msvc'
+        with:
+          name: screenshots-windows
+          path: uat
+      - uses: actions/upload-artifact@v4
+        if: matrix.tools == 'msvc'
+        with:
+          name: chevron-windows
+          path: target/windows/Chevron.exe

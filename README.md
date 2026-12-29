@@ -19,7 +19,18 @@ cargo run --release
 cargo run --release -- path/to/folder
 ```
 
-**Windows:** the project is set up for Rust's GNU toolchain, which needs no administrator rights. It needs `dlltool.exe` on the PATH: run `rustup component add llvm-tools`, then copy `llvm-ar.exe` from the toolchain to `%USERPROFILE%\.cargo\bin\dlltool.exe`.
+**Windows:** `scripts\windows.ps1` runs the tests and builds `target\windows\Chevron.exe`. With `install`, it also copies Chevron into the folder `Chevron` in your home folder and adds it to the Start menu. Windows runs no scripts unless it is told to:
+
+```
+powershell -ExecutionPolicy Bypass -File scripts\windows.ps1 install
+```
+
+- It needs Rust, and nothing that asks for administrator rights. If you have Microsoft's C++ tools, Rust's usual setup works as it is.
+- Without those tools, use Rust's GNU toolchain (`rustup default stable-x86_64-pc-windows-gnu`). It needs `dlltool.exe` on the PATH: run `rustup component add llvm-tools`, then copy `llvm-ar.exe` from the toolchain to `%USERPROFILE%\.cargo\bin\dlltool.exe`.
+- **Without Rust:** GitHub builds the program for every pull request and every change of `main`. Sign in to GitHub, open the newest run of **Windows** under **Actions**, and download `chevron-windows`. Put `Chevron.exe` in a folder of its own, because it keeps your projects beside itself.
+- `Chevron.exe` works by itself and needs no other package. No company has signed it, so Windows may warn about it the first time.
+
+**How far this is tested on Windows:** Chevron was made there first, and its first versions were used there. What came later was written on a Mac, such as requests, several projects at once and the split screen. The check on GitHub is the first time that these run on Windows.
 
 **Mac:** `scripts/mac.sh` runs the tests and builds `target/mac/Chevron.app`. `scripts/mac.sh install` also copies it to the `Applications` folder in your home folder. It needs Rust and Apple's command line tools (`xcode-select --install`).
 
@@ -562,7 +573,7 @@ The page **App** (Ctrl+Shift+A) is there for every project with a `Cargo.toml` i
 
 **What it can't do yet:** there is no code help for Rust, no debugger, and no session that runs single lines. Projects on a server have no such page.
 
-**How far this is tested:** with the installed Rust 1.100 on Windows, from a new project to the program for others. Not yet on Linux or a Mac.
+**How far this is tested:** with the installed Rust 1.100 on Windows, from a new project to the program for others. On Linux and on a Mac with Apple silicon, automatic tests make a new project, check it and run it.
 
 ## Scientific apps
 
@@ -766,7 +777,7 @@ The conversation lists all of it under "Shared from Memory Alpha", and each pass
 | Regression | `cargo test --workspace` | Clicks and types in the real interface, then checks the screen and the files on disk. Also tests the data library. |
 | UAT | see below | Photographs every screen of the real app into `uat/`, for a person to review |
 
-On Windows, set `CHEVRON_SHOTS` to the full path of an existing folder, then run `cargo run --features shot`. On a Mac, run `scripts/mac.sh uat`, and on Linux `scripts/linux.sh uat`.
+On Windows, run `scripts\windows.ps1 uat`, on a Mac `scripts/mac.sh uat`, and on Linux `scripts/linux.sh uat`. To put the pictures somewhere else, set `CHEVRON_SHOTS` to the full path of an existing folder and run `cargo run --features shot`.
 
 `scripts/test-agents.sh` checks the connection with the agents on this computer. It doesn't change your settings for them. On a Mac it stops at VS Code, which keeps its list of servers in a place that the script can't replace.
 
