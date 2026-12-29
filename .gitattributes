@@ -1,0 +1,2 @@
+# Git on Windows would change the ends of lines, but the tests and the programs inside compare them.
+* -text
