@@ -1,8 +1,8 @@
 # Tests Chevron on Windows and builds target\windows\Chevron.exe.
 #
 #   scripts\windows.ps1            run the smoke and regression tests, then build the program
-#   scripts\windows.ps1 uat        also photograph every screen into uat\
 #   scripts\windows.ps1 install    also install for the current user, with an entry in the Start menu
+#   scripts\windows.ps1 uat        only photograph every screen into uat\
 #
 # Windows runs no scripts unless it is told to:
 #   powershell -ExecutionPolicy Bypass -File scripts\windows.ps1 install
@@ -18,32 +18,37 @@ function Run([string] $What) {
     if ($LASTEXITCODE -ne 0) { throw "$What $args ended with $LASTEXITCODE" }
 }
 
-Run cargo test --workspace
-Run cargo build --release
-
 $folder = Join-Path $PWD 'target\windows'
 $program = Join-Path $folder 'Chevron.exe'
-New-Item -ItemType Directory -Force $folder | Out-Null
-Copy-Item target\release\chevron.exe $program -Force
 
-# Many computers don't have the C++ package of Microsoft, so the program must not ask for it.
-if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($program)) -match 'VCRUNTIME\d+') {
-    throw 'Chevron.exe needs the C++ package of Microsoft. .cargo\config.toml should prevent that.'
+function Build {
+    Run cargo build --release
+    New-Item -ItemType Directory -Force $folder | Out-Null
+    Copy-Item target\release\chevron.exe $program -Force
+
+    # Many computers don't have the C++ package of Microsoft, so the program must not ask for it.
+    if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($program)) -match 'VCRUNTIME\d+') {
+        throw 'Chevron.exe needs the C++ package of Microsoft. .cargo\config.toml should prevent that.'
+    }
+    if ((Get-Item $program).VersionInfo.ProductName -ne 'Chevron') {
+        throw 'Chevron.exe has no name and no icon. build.rs should put them in.'
+    }
+
+    # The finished program starts and answers. Agents talk to it like this, and it needs no window.
+    $question = Join-Path $folder 'question.txt'
+    $answer = Join-Path $folder 'answer.txt'
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"check","version":"1"}}}' | Set-Content -Encoding Ascii $question
+    Start-Process $program -ArgumentList 'mcp' -RedirectStandardInput $question -RedirectStandardOutput $answer -NoNewWindow -Wait
+    $answered = (Get-Content -Raw $answer) -match '"serverInfo"'
+    Remove-Item $question, $answer
+    if (-not $answered) { throw 'Chevron.exe does not start, or does not answer.' }
+    Write-Host "Built $program"
 }
-if ((Get-Item $program).VersionInfo.ProductName -ne 'Chevron') {
-    throw 'Chevron.exe has no name and no icon. build.rs should put them in.'
+
+if ("$Steps" -ne 'uat') {
+    Run cargo test --workspace
+    Build
 }
-
-# The finished program starts and answers. Agents talk to it like this, and it needs no window.
-$question = Join-Path $folder 'question.txt'
-$answer = Join-Path $folder 'answer.txt'
-'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"check","version":"1"}}}' | Set-Content -Encoding Ascii $question
-Start-Process $program -ArgumentList 'mcp' -RedirectStandardInput $question -RedirectStandardOutput $answer -NoNewWindow -Wait
-$answered = (Get-Content -Raw $answer) -match '"serverInfo"'
-Remove-Item $question, $answer
-if (-not $answered) { throw 'Chevron.exe does not start, or does not answer.' }
-Write-Host "Built $program"
-
 foreach ($step in $Steps) {
     switch ($step) {
         'uat' {
