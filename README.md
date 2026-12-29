@@ -30,7 +30,7 @@ powershell -ExecutionPolicy Bypass -File scripts\windows.ps1 install
 - **Without Rust:** GitHub builds the program for every pull request and every change of `main`. Sign in to GitHub, open the newest run of **Windows** under **Actions**, and download `chevron-windows`. Put `Chevron.exe` in a folder of its own, because it keeps your projects beside itself.
 - `Chevron.exe` works by itself and needs no other package. No company has signed it, so Windows may warn about it the first time.
 
-**How far this is tested on Windows:** Chevron was made there first, and its first versions were used there. What came later was written on a Mac, such as requests, several projects at once and the split screen. The check on GitHub is the first time that these run on Windows.
+**How far this is tested on Windows:** Chevron was made there first, and its first versions were used there. What came later was written on a Mac, such as requests, several projects at once and the split screen. Their tests pass on Windows on GitHub, but nobody has used them there yet.
 
 **Mac:** `scripts/mac.sh` runs the tests and builds `target/mac/Chevron.app`. `scripts/mac.sh install` also copies it to the `Applications` folder in your home folder. It needs Rust and Apple's command line tools (`xcode-select --install`).
 
@@ -208,7 +208,7 @@ Tables can't be changed here, only looked at. Agents never see variables or tabl
 
 Files that end with `.geojson`, `.gpkg` or `.shp` open as a map. So does a table in R that knows where its rows are, with **Map** at its top: an `sf` table, or one with number columns called `lon` and `lat`. Chevron reads them with the R package `sf`, which has to be installed. Python has no maps here yet.
 
-- **Add Layer…** puts another file of the project or another table of R on the same map. Each layer has a switch.
+- **Add Layer…** puts another file of the project or another table of R on the same map. Each layer has a switch, and can have areas, lines and points at once.
 - **Shade by a column…** gives numbers five classes with about the same number of places in each. Words get up to three colours, and all others share a gray one.
 - A click on a place shows its row, and **Show in Table** leads there. Everything works with the keyboard: arrows, plus, minus, 0 for everything, and Enter for the place in the middle.
 - The first layer decides how the Earth is laid flat. Areas keep their true proportions, unless nothing says where on Earth they are.

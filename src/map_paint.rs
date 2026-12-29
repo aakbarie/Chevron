@@ -203,6 +203,8 @@ pub enum Aim {
 pub struct Colours {
     /// Without values to show. Areas that lie on others only have a border.
     pub plain: Color32,
+    /// For lines and points without values. Those of a layer that has areas too lie on these.
+    pub marks: Color32,
     pub filled: bool,
     pub border: Color32,
     pub classes: [Color32; CLASSES],
@@ -315,8 +317,9 @@ impl Placed {
         self.shapes.parts[parts].iter().map(|p| (p.kind, &self.points[p.points.start as usize..p.points.end as usize]))
     }
 
-    /// The shape at a point of the plane, or the nearest one that is no further away than `reach`.
-    pub fn at(&self, [x, y]: [f64; 2], reach: f64) -> Option<usize> {
+    /// The shape at a point of the plane, or the nearest one that is no further away than `reach`. Only parts of this
+    /// kind count.
+    pub fn at(&self, [x, y]: [f64; 2], reach: f64, of: Kind) -> Option<usize> {
         let mut nearest = None;
         let mut least = reach;
         for (i, b) in self.boxes.iter().enumerate().rev() {
@@ -324,7 +327,7 @@ impl Placed {
                 continue;
             }
             let mut inside = false;
-            for (kind, points) in self.parts(i) {
+            for (kind, points) in self.parts(i).filter(|(k, _)| k.kind() == of) {
                 match kind {
                     PartKind::Dot => {
                         let far = (points[0][0] - x).hypot(points[0][1] - y);
@@ -393,7 +396,7 @@ fn compare(all: &[Drawn]) -> Vec<Between> {
         if dots.is_empty() || dots.len() > MOST_POINTS || around.width > 180.0 {
             continue;
         }
-        let count = dots.iter().filter(|dot| on_earth.at(**dot, 0.0).is_none()).count();
+        let count = dots.iter().filter(|dot| on_earth.at(**dot, 0.0, Kind::Areas).is_none()).count();
         if count > 0 {
             out.push(Between::Outside { points: points.id, areas: areas.id, count, of: dots.len() });
         }
@@ -441,8 +444,10 @@ impl Painter {
                 turned = !self.known.is_empty();
                 self.known.clear();
             }
-            self.known.retain(|id, _| order.all.iter().any(|l| l.id == *id));
-            for layer in order.all.iter().filter(|l| l.plane == (projection == Projection::Plane)) {
+            // A layer can be gone, or nobody knows any more where on Earth it is.
+            let fits = |l: &Drawn| l.plane == (projection == Projection::Plane);
+            self.known.retain(|id, _| order.all.iter().any(|l| l.id == *id && fits(l)));
+            for layer in order.all.iter().filter(|l| fits(l)) {
                 if self.known.get(&layer.id).is_none_or(|k| k.edition != layer.edition) {
                     self.known.insert(layer.id, Placed::new(layer, projection));
                 }
@@ -456,9 +461,9 @@ impl Painter {
         };
         let mut canvas = Canvas::new(order, view);
         for kind in [Kind::Areas, Kind::Lines, Kind::Points] {
-            for layer in order.layers.iter().filter(|l| l.kind == kind) {
+            for layer in order.layers.iter().filter(|l| l.shapes.has(kind)) {
                 if let Some(placed) = self.known.get(&layer.id) {
-                    canvas.layer(layer, placed);
+                    canvas.layer(layer, placed, kind);
                 }
             }
         }
@@ -515,7 +520,8 @@ impl Canvas {
         *pixel = if cover >= 0.996 { colour } else { pixel.lerp_to_gamma(colour, cover) };
     }
 
-    fn layer(&mut self, layer: &Drawn, placed: &Placed) {
+    /// Draw everything in a layer that is of one kind.
+    fn layer(&mut self, layer: &Drawn, placed: &Placed, kind: Kind) {
         let reach = 8.0 * self.density;
         let (width, height) = (self.size[0] as f32, self.size[1] as f32);
         let visible: Vec<(usize, [f32; 4])> = (0..placed.boxes.len())
@@ -528,8 +534,10 @@ impl Canvas {
                 (right > -reach && left < width + reach && bottom > -reach && top < height + reach).then_some((i, [left, top, right, bottom]))
             })
             .collect();
-        let colour = |i: usize| layer.shade.as_ref().map_or(layer.colours.plain, |s| layer.colours.of(s.get(i).copied().unwrap_or(NONE)));
-        match layer.kind {
+        let plain = if kind == Kind::Areas { layer.colours.plain } else { layer.colours.marks };
+        let parts = |i: usize| placed.parts(i).filter(|(k, _)| k.kind() == kind).map(|(_, points)| points);
+        let colour = |i: usize| layer.shade.as_ref().map_or(plain, |s| layer.colours.of(s.get(i).copied().unwrap_or(NONE)));
+        match kind {
             Kind::Areas => {
                 if layer.shade.is_some() || layer.colours.filled {
                     for (i, around) in &visible {
@@ -544,19 +552,27 @@ impl Canvas {
                     let (colour, wide) = if outline { (layer.colours.plain, 1.6) } else { (layer.colours.border, 1.0) };
                     let mut mask = vec![0.0; self.size[0] * self.size[1]];
                     for (i, _) in &visible {
-                        placed.parts(*i).for_each(|(_, points)| self.line(points, wide, &mut mask));
+                        parts(*i).for_each(|points| self.line(points, wide, &mut mask));
                     }
                     self.stamp(&mask, colour, strength);
                 }
             }
             Kind::Lines => {
+                if layer.shapes.has(Kind::Areas) {
+                    // They can lie on an area of the same colour, so they get an edge like that of the points.
+                    let mut mask = vec![0.0; self.size[0] * self.size[1]];
+                    for (i, _) in &visible {
+                        parts(*i).for_each(|points| self.line(points, 5.0, &mut mask));
+                    }
+                    self.stamp(&mask, self.page, 1.0);
+                }
                 let mut colours: Vec<Color32> = visible.iter().map(|(i, _)| colour(*i)).collect();
                 colours.sort_by_key(|c| c.to_array());
                 colours.dedup();
                 for each in colours {
                     let mut mask = vec![0.0; self.size[0] * self.size[1]];
                     for (i, _) in visible.iter().filter(|(i, _)| colour(*i) == each) {
-                        placed.parts(*i).for_each(|(_, points)| self.line(points, 2.0, &mut mask));
+                        parts(*i).for_each(|points| self.line(points, 2.0, &mut mask));
                     }
                     self.stamp(&mask, each, 1.0);
                 }
@@ -564,7 +580,7 @@ impl Canvas {
             Kind::Points => {
                 let radius = radius(visible.len()) * self.density;
                 for (i, _) in visible {
-                    for (_, points) in placed.parts(i) {
+                    for points in parts(i) {
                         for point in points {
                             let at = self.at(*point);
                             self.dot(at, radius + 1.5 * self.density, self.page);
@@ -753,7 +769,7 @@ mod tests {
     const BLUE: Color32 = Color32::BLUE;
 
     fn colours(plain: Color32) -> Colours {
-        Colours { plain, filled: true, border: plain, classes: [RED, RED, RED, RED, BLUE], words: [RED; 4], none: Color32::GRAY, by_size: true }
+        Colours { plain, marks: plain, filled: true, border: plain, classes: [RED, RED, RED, RED, BLUE], words: [RED; 4], none: Color32::GRAY, by_size: true }
     }
 
     fn layer(id: u64, kind: Kind, plane: bool, shapes: &[Vec<u8>]) -> Drawn {
@@ -862,9 +878,39 @@ mod tests {
     fn lines_and_points_are_drawn_on_top() {
         let line = [&[1, 2, 0, 0, 0, 2, 0, 0, 0][..], &[10.0f64, 50.0, 90.0, 50.0].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()].concat();
         let mut points = layer(1, Kind::Points, true, &[point(50.0, 50.0), point(-500.0, 3.0)]);
-        points.colours.plain = BLUE;
+        points.colours.marks = BLUE;
         let done = Painter::default().draw(&order(&[points, layer(2, Kind::Lines, true, &[line])], exact()));
         assert_eq!((pixel(&done, 50, 50), pixel(&done, 20, 50), pixel(&done, 20, 60)), (BLUE, RED, PAGE));
+    }
+
+    fn line(from: [f64; 2], to: [f64; 2]) -> Vec<u8> {
+        [&[1, 2, 0, 0, 0, 2, 0, 0, 0][..], &[from, to].iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()].concat()
+    }
+
+    #[test]
+    fn a_layer_with_areas_lines_and_points_shows_all_of_them() {
+        let mut one = layer(1, Kind::Areas, true, &[square(10.0, 10.0, 30.0), line([10.0, 70.0], [90.0, 70.0]), point(70.0, 25.0), point(25.0, 25.0)]);
+        one.colours.marks = BLUE;
+        let done = Painter::default().draw(&order(&[one.clone()], exact()));
+        assert_eq!((pixel(&done, 15, 15), pixel(&done, 50, 50)), (RED, PAGE));
+        assert_eq!((pixel(&done, 70, 25), pixel(&done, 25, 25)), (BLUE, BLUE), "a point beside the area, and one on it");
+        assert_ne!(pixel(&done, 50, 70), PAGE, "the line");
+        // Each of them can be clicked, and the point comes before the area under it.
+        let placed = Placed::new(&one, Projection::Plane);
+        assert_eq!([Kind::Points, Kind::Lines, Kind::Areas].map(|kind| placed.at([25.0, 25.0], 4.0, kind)), [Some(3), None, Some(0)]);
+        assert_eq!(placed.at([50.0, 72.0], 4.0, Kind::Lines), Some(1));
+    }
+
+    #[test]
+    fn a_layer_that_loses_its_system_is_taken_off_the_map() {
+        let ground = layer(1, Kind::Areas, false, &[square(8.0, 50.0, 1.0)]);
+        let mut other = layer(2, Kind::Points, false, &[point(8.5, 50.5)]);
+        let mut painter = Painter::default();
+        let done = painter.draw(&order(&[ground.clone(), other.clone()], Aim::All));
+        assert_eq!(done.facts.unwrap().0.len(), 2);
+        (other.edition, other.plane) = (2, true);
+        let done = painter.draw(&order(&[ground, other], Aim::All));
+        assert_eq!(done.facts.unwrap().0.iter().map(|p| p.id).collect::<Vec<_>>(), [1], "nobody knows where the second one is now");
     }
 
     #[test]
@@ -878,7 +924,7 @@ mod tests {
         assert!((1800.0..2700.0).contains(&done.view.scale), "{:?}", done.view);
         let (placed, _) = done.facts.expect("the layers are new");
         assert_eq!(placed.len(), 3);
-        assert_eq!(placed[0].at(done.view.middle, 0.0), Some(0));
+        assert_eq!(placed[0].at(done.view.middle, 0.0, Kind::Areas), Some(0));
         assert!(painter.draw(&order(&[near], Aim::Layer(1))).facts.is_some(), "there are fewer layers now");
         let one = layer(4, Kind::Points, false, &[point(8.0, 50.0)]);
         let done = Painter::default().draw(&order(&[one], Aim::All));
@@ -910,10 +956,10 @@ mod tests {
     #[test]
     fn a_click_finds_the_nearest_place() {
         let placed = Placed::new(&layer(1, Kind::Points, true, &[point(10.0, 10.0), point(14.0, 10.0)]), Projection::Plane);
-        assert_eq!([11.0, 13.0, 30.0].map(|x| placed.at([x, 10.0], 5.0)), [Some(0), Some(1), None]);
+        assert_eq!([11.0, 13.0, 30.0].map(|x| placed.at([x, 10.0], 5.0, Kind::Points)), [Some(0), Some(1), None]);
         let hole = [[4.0, 4.0], [6.0, 4.0], [6.0, 6.0], [4.0, 6.0], [4.0, 4.0]];
         let outer = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]];
         let placed = Placed::new(&layer(1, Kind::Areas, true, &[area(&[&outer, &hole])]), Projection::Plane);
-        assert_eq!([2.0, 5.0].map(|x| placed.at([x, 5.0], 0.0)), [Some(0), None]);
+        assert_eq!([2.0, 5.0].map(|x| placed.at([x, 5.0], 0.0, Kind::Areas)), [Some(0), None]);
     }
 }

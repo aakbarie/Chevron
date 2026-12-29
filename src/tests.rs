@@ -309,7 +309,11 @@ impl Ui {
                         write!(replies, "\u{1e}{kind} {}\n", crate::session::escape(&text))
                     }
                     [_, kind @ ("map" | "values" | "place"), name, _, code] => {
-                        let (kind, text) = crate::maps::pretend::answer(kind, &crate::session::unescape(name), &crate::session::unescape(code));
+                        let name = crate::session::unescape(name);
+                        let (kind, text) = crate::maps::pretend::answer(kind, &name, &crate::session::unescape(code));
+                        if kind == "mapless" {
+                            UNREADABLE.lock().unwrap().push(name);
+                        }
                         write!(replies, "\u{1e}{kind} {}\n", crate::session::escape(&text))
                     }
                     [id, kind, _, _, code] if code != "wait" => write!(replies, "\u{1e}out {kind} <{code}>\n\u{1e}done {id}\n"),
@@ -8613,6 +8617,9 @@ fn smoke_a_scientific_app_at_every_size() {
 
 // ---- Maps
 
+/// Every question about a map that the pretended R could not answer.
+static UNREADABLE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 impl Ui {
     /// Wait until the picture shows what the page asked for last.
     fn drawn(&mut self) {
@@ -8745,6 +8752,35 @@ fn a_map_needs_r_and_says_so() {
     assert!(ui.sees("Start R"), "{:?}", ui.nodes);
     ui.click("Start R");
     assert!(matches!(ui.app.dialog, Some(Dialog::Start(_))));
+}
+
+#[test]
+fn a_map_that_cannot_be_read_is_asked_for_once() {
+    let mut ui = Ui::with_map();
+    ui.write("broken.geojson", "{");
+    ui.open("broken.geojson");
+    let start = Instant::now();
+    while ui.app.map().unwrap().layers[0].trouble.is_none() {
+        assert!(start.elapsed() < Duration::from_secs(20), "it should say that it cannot be read");
+        ui.settle();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let folder = ui.dir.0.file_name().unwrap().to_string_lossy().into_owned();
+    let asked = || UNREADABLE.lock().unwrap().iter().filter(|name| name.contains(&folder)).count();
+    for _ in 0..40 {
+        std::thread::sleep(Duration::from_millis(2));
+        ui.settle();
+    }
+    assert_eq!(asked(), 1, "nothing has changed since then");
+    assert!(ui.sees_part("It is not there any more"), "{:?}", ui.nodes);
+    // Code that ran may have made it readable, for example by installing a package.
+    ui.app.sessions[0].look("names", "", "");
+    let start = Instant::now();
+    while asked() < 2 {
+        assert!(start.elapsed() < Duration::from_secs(20), "it should try again");
+        std::thread::sleep(Duration::from_millis(2));
+        ui.settle();
+    }
 }
 
 #[test]

@@ -50,6 +50,16 @@ pub enum PartKind {
     Hole,
 }
 
+impl PartKind {
+    pub fn kind(self) -> Kind {
+        match self {
+            Self::Dot => Kind::Points,
+            Self::Line => Kind::Lines,
+            Self::Ring | Self::Hole => Kind::Areas,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub struct Part {
     pub kind: PartKind,
@@ -76,6 +86,15 @@ impl Shapes {
             out.shapes.push(start..out.parts.len() as u32);
         }
         Some(out)
+    }
+
+    /// Whether anything in it is of this kind. A layer can have areas, lines and points at once.
+    pub fn has(&self, kind: Kind) -> bool {
+        self.parts.iter().any(|p| p.kind.kind() == kind)
+    }
+
+    pub fn mixed(&self) -> bool {
+        [Kind::Points, Kind::Lines, Kind::Areas].into_iter().filter(|k| self.has(*k)).count() > 1
     }
 }
 
@@ -195,6 +214,7 @@ pub enum Where {
 pub struct About {
     pub edition: u64,
     pub place: Where,
+    /// Areas if there are any, then lines, then points.
     pub kind: Kind,
     /// How many shapes were drawn, and how many there are.
     pub drawn: usize,
@@ -222,6 +242,7 @@ impl About {
 
     pub fn count(&self) -> String {
         let (one, more) = match self.kind {
+            _ if self.shapes.mixed() => ("place", "places"),
             Kind::Points => ("point", "points"),
             Kind::Lines => ("line", "lines"),
             Kind::Areas => ("area", "areas"),
@@ -655,8 +676,10 @@ impl Map {
             }
             Told::Nothing { why, code, .. } => {
                 if layer.stale || layer.about.is_none() {
+                    let seen = layer.seen;
                     layer.clear();
-                    layer.stale = false;
+                    // It asks again once something has changed in R. Otherwise it would do so without end.
+                    (layer.stale, layer.seen) = (false, seen);
                     layer.trouble = Some((why, code));
                 } else if let Some(column) = layer.wanted_column() {
                     layer.refused.insert(column);

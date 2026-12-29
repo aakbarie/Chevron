@@ -161,9 +161,12 @@ names_now <- function(env) {
     } else if (eval(call("missing", as.name(name)), env)) {
       about[[2L]] <- "not given"
     } else {
-      value <- get(name, env, inherits = FALSE)
-      about <- tryCatch(describe(value), error = function(e) about)
-      map <- tryCatch(is.data.frame(value) && session$part("chevron_maps.R")$can_map(value), error = function(e) FALSE)
+      # Even getting it can fail, and the others have to appear all the same.
+      about <- tryCatch({
+        value <- get(name, env, inherits = FALSE)
+        map <- tryCatch(is.data.frame(value) && session$part("chevron_maps.R")$can_map(value), error = function(e) FALSE)
+        describe(value)
+      }, error = function(e) about)
     }
     fields <- c(about[[1L]], name, about[[2L]], about[[3L]], substr(paste(about[[4L]], collapse = " "), 1L, 200L), paste(about[[5L]], collapse = "\x1f"), if (map) "map" else "")
     paste(cell(fields), collapse = "\t")
