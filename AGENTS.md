@@ -43,5 +43,8 @@ A change is finished when both are right again. Propose the code and the text to
 - Write for someone who does not know Chevron. Say “you”, and use short sentences and everyday words.
 - Give each thing that people want to do a section of its own, with a heading that says exactly what.
 - Number the steps, with one action in each. Say where first, then what to do, then what they see.
-- Write names on the screen in **bold**, exactly as they appear there. A test compares them with the code.
-- Pictures show made-up data, and no folder or name of a real person. Take all of them with the feature `shot`, then run `scripts/guide-pictures.sh`.
+- Write names on the screen in **bold**, exactly as they appear there, and nothing else. A test compares them with the code.
+- Give the keys for Windows and Linux first, then those for a Mac in brackets: Ctrl+S (Cmd+S on a Mac).
+- Agents read the guide too, one section at a time, with the tool `how_to_use_chevron`. So each section has to make sense by itself. The program contains the guide, so build it again after a change.
+- Add a new section to the contents, and a new command to the table in “Commands and shortcuts”. Tests look for both.
+- Pictures show made-up data, and no folder or name of a real person. Take all of them with the feature `shot`, then run `scripts/guide-pictures.sh`. The numbers on the picture of the window are in `NUMBERS` in `src/shot.rs`.

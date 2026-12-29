@@ -512,6 +512,26 @@ impl App {
         self.agents.chosen = self.agents.connected.iter().position(|a| Some(*a) == chosen).unwrap_or(0);
     }
 
+    /// Take the user to the box where they write to an agent, or show what is missing for it. The command must
+    /// never do nothing, because people then think that Chevron is broken.
+    pub fn start_asking(&mut self, ctx: &Context) {
+        if self.workspace.is_none() {
+            return self.tell(ctx, "Open a folder first");
+        }
+        self.show_agents(ctx, true);
+        if !self.can_ask() && !self.agents.connected.is_empty() {
+            // The conversation in front is with an agent in a terminal, and nobody can write to that one here.
+            self.agents.current = None;
+        }
+        // Whoever switches an agent on now can write to it right after.
+        self.agents.focus = true;
+        // Just after the start, Chevron still looks for the agents that are switched on.
+        let looking = self.outside.links.is_empty() && !self.settings.inside.is_empty();
+        if !self.can_ask() && !looking {
+            self.offer_agents(ctx);
+        }
+    }
+
     /// The user wants this agent in the window, or not any more.
     pub fn let_agent_in(&mut self, ctx: &Context, agent: Agent, allowed: bool) {
         self.settings.inside.retain(|a| *a != agent);

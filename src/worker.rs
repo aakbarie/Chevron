@@ -121,6 +121,8 @@ struct Process {
 
 pub struct Worker {
     agent: Agent,
+    /// How to start the same program in a terminal. The word “claude” is unknown there if it only came with VS Code.
+    program: String,
     tongue: Tongue,
     /// Closing this lets the agent finish.
     out: Option<Sender<String>>,
@@ -179,12 +181,18 @@ fn speak(mut input: impl Write, queue: &Receiver<String>) {
     }
 }
 
+/// A path as people type it in a terminal.
+fn typed(path: &str) -> String {
+    if path.contains(' ') { format!("\"{path}\"") } else { path.to_owned() }
+}
+
 impl Worker {
     /// Start the program. This returns at once, as starting can take a moment.
     pub fn start(mut command: Command, agent: Agent, tongue: Tongue, wake: impl Fn() + Send + Clone + 'static) -> Self {
         let (out, queue) = channel();
         let (tell, news) = channel();
-        let worker = Self::new(agent, tongue, out, news);
+        let mut worker = Self::new(agent, tongue, out, news);
+        worker.program = typed(&command.get_program().to_string_lossy());
         let (process, errors) = (worker.process.clone(), worker.errors.clone());
         thread::spawn(move || {
             let mut child = match hidden(&mut command).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
@@ -238,6 +246,7 @@ impl Worker {
         let hello = matches!(tongue, Tongue::Protocol { .. });
         let worker = Self {
             agent,
+            program: match agent { Agent::Claude => "claude", Agent::Copilot => "copilot" }.into(),
             tongue,
             out: Some(out),
             news,
@@ -373,10 +382,10 @@ impl Worker {
     fn reason(&self, said: &str) -> String {
         let said: String = said.trim().chars().take(600).collect();
         let low = said.to_lowercase();
-        let signed_out = ["not logged in", "/login", "authentication required", "not authenticated", "not signed in", "invalid api key", "oauth token"];
+        let signed_out = ["not logged in", "/login", "authentication required", "not authenticated", "not signed in", "invalid api key", "oauth token", "oauth session", "failed to authenticate"];
         if signed_out.iter().any(|w| low.contains(w)) {
             return match self.agent {
-                Agent::Claude => "Claude Code is not signed in. Start “claude” in a terminal, sign in there with /login, and ask again.".into(),
+                Agent::Claude => format!("Claude Code is not signed in, or its sign-in has ended. Run this in a terminal, and ask again:\n\n{} auth login", self.program),
                 Agent::Copilot => "GitHub Copilot is not signed in. Run “copilot login” in a terminal and ask again. If your organisation has an address of its own at ghe.com, add --host and that address.".into(),
             };
         }
@@ -579,8 +588,8 @@ impl Drop for Worker {
 }
 
 /// The tools of Chevron, longest name first where one is part of another.
-const TOOLS: [&str; 14] = [
-    "check_proposals", "check_guide", "propose_edit", "propose_file", "propose_note", "propose_plan", "search_memory", "search_files", "read_memory", "read_board", "read_file", "list_files", "update_task", "take_task",
+const TOOLS: [&str; 16] = [
+    "how_to_use_chevron", "check_maps", "check_proposals", "check_guide", "propose_edit", "propose_file", "propose_note", "propose_plan", "search_memory", "search_files", "read_memory", "read_board", "read_file", "list_files", "update_task", "take_task",
 ];
 
 /// Agents write the name of a tool in their own way, together with the server's.
@@ -610,7 +619,9 @@ fn deed(title: &str, input: &Value) -> String {
         Some("take_task") => with("task", &|t| format!("Took {t} from the board"), "Took a task from the board"),
         Some("update_task") => with("task", &|t| format!("Said how {t} is going"), "Said how the task is going"),
         Some("check_proposals") => "Looked at what you decided".into(),
+        Some("check_maps") => "Looked at what is wrong with the maps".into(),
         Some("check_guide") => "Checked the README and the user guide".into(),
+        Some("how_to_use_chevron") => with("question", &|q| format!("Looked up “{q}” in Chevron's guide"), "Looked at Chevron's guide"),
         _ if title.trim().is_empty() => "Used a tool".into(),
         _ => title.chars().filter(|c| !c.is_control()).take(120).collect(),
     }
@@ -778,7 +789,10 @@ mod tests {
             hear(&mut worker)
         };
         let failed = |text: &str| json!({ "type": "result", "subtype": "success", "is_error": true, "result": text });
-        assert_eq!(answer(failed("Not logged in · Please run /login")), ["failed Claude Code is not signed in. Start “claude” in a terminal, sign in there with /login, and ask again."]);
+        for text in ["Not logged in · Please run /login", "Failed to authenticate: OAuth session expired and could not be refreshed"] {
+            assert_eq!(answer(failed(text)), ["failed Claude Code is not signed in, or its sign-in has ended. Run this in a terminal, and ask again:\n\nclaude auth login"]);
+        }
+        assert_eq!((typed("/bin/claude"), typed("/My Apps/claude")), ("/bin/claude".into(), "\"/My Apps/claude\"".into()));
         assert_eq!(answer(failed("Usage limit reached")), ["failed Claude Code says: Usage limit reached"]);
         assert_eq!(answer(json!({ "type": "result", "subtype": "error_max_turns" })), ["failed It stopped, because this took too many steps."]);
         // It goes away in the middle of an answer.

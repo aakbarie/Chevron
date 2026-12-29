@@ -288,6 +288,35 @@ pub fn is_web(to: &str) -> bool {
     to.starts_with("https://") || to.starts_with("http://") || to.starts_with("mailto:")
 }
 
+/// What links call a heading: `#how-to-run-code`. GitHub makes the same names.
+pub fn anchor(words: &str) -> String {
+    let kept = |c: &char| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_');
+    words.trim().to_lowercase().chars().filter(kept).map(|c| if c == ' ' { '-' } else { c }).collect()
+}
+
+/// The part of a page that a link leads to.
+pub fn part_of(to: &str) -> Option<&str> {
+    to.split_once('#').map(|(_, part)| part).filter(|part| !part.is_empty())
+}
+
+/// Headings get their names, so that the list of contents works outside of Chevron as well.
+fn name_headings(events: &mut [Event]) {
+    let mut start = None;
+    let mut words = String::new();
+    for i in 0..events.len() {
+        match &events[i] {
+            Event::Start(Tag::Heading { .. }) => (start, words) = (Some(i), String::new()),
+            Event::Text(text) | Event::Code(text) if start.is_some() => words.push_str(text),
+            Event::End(TagEnd::Heading(_)) => {
+                if let Some(Event::Start(Tag::Heading { id, .. })) = start.take().map(|at| &mut events[at]) {
+                    *id = Some(anchor(&words).into());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The byte range of the words of each span, once they follow each other.
 pub fn ranges(spans: &[Span]) -> Vec<Range<usize>> {
     let mut at = 0;
@@ -354,6 +383,7 @@ pub fn web_page(title: &str, text: &str, picture: impl Fn(&str) -> Option<Vec<u8
             event => events.push(event),
         }
     }
+    name_headings(&mut events);
     let mut body = String::new();
     html::push_html(&mut body, events.into_iter());
     format!("<!DOCTYPE html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width\">\n<title>{}</title>\n<style>\n{STYLE}</style>\n{body}</html>\n", safe(title))
@@ -404,6 +434,15 @@ mod tests {
         assert!(is_web("HTTPS://a.b") && is_web("mailto:a@b.c") && !is_web("javascript:alert(1)") && !is_web("file:///c:/x"));
         let found = targets("[a `b`](c.md) and ![d](e.png)");
         assert_eq!(found, [Target { to: "c.md".into(), picture: false, words: "a b".into() }, Target { to: "e.png".into(), picture: true, words: "d".into() }]);
+    }
+
+    #[test]
+    fn links_lead_to_a_heading() {
+        assert_eq!(anchor("How to run `code`, step by step"), "how-to-run-code-step-by-step");
+        assert_eq!(anchor(" What’s new? Größe "), "whats-new-größe");
+        assert_eq!((part_of("a.md#b"), part_of("#b"), part_of("a.md"), part_of("a.md#")), (Some("b"), Some("b"), None, None));
+        let page = web_page("A", "[Go](#how-to-run-code)\n\n## How to run `code`\n\nText\n", |_| None);
+        assert!(page.contains("href=\"#how-to-run-code\"") && page.contains("<h2 id=\"how-to-run-code\">"), "{page}");
     }
 
     #[test]

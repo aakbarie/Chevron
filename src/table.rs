@@ -46,6 +46,8 @@ pub struct Variable {
     pub size: String,
     pub preview: String,
     pub columns: Vec<String>,
+    /// It says where things are, so that it can be shown as a map.
+    pub map: bool,
 }
 
 impl Variable {
@@ -65,9 +67,9 @@ pub fn variables(text: &str, unescape: fn(&str) -> String) -> Vec<Variable> {
             _ => Sort::Value,
         };
         let mut next = || fields.next().unwrap_or_default();
-        let (name, kind, size, preview, columns) = (next(), next(), next(), next(), next());
+        let (name, kind, size, preview, columns, map) = (next(), next(), next(), next(), next(), next() == "map");
         let columns = columns.split(NOTHING).filter(|c| !c.is_empty()).map(str::to_owned).collect();
-        (!name.is_empty()).then_some(Variable { sort, name, kind, size, preview, columns })
+        (!name.is_empty()).then_some(Variable { sort, name, kind, size, preview, columns, map })
     }).collect();
     found.sort_by_cached_key(|v| {
         let group = match v.sort {
@@ -359,6 +361,16 @@ impl App {
             id
         });
         self.show_table(id);
+    }
+
+    /// The same, with one of its rows in view. Rows are counted from 1.
+    pub fn open_row(&mut self, language: Language, name: &str, row: usize) {
+        self.open_variable(language, name);
+        if let Some(viewer) = self.table() {
+            // Sorted or filtered, it would be another row.
+            viewer.order = Order::default();
+            (viewer.picked, viewer.follow) = (Some((row.saturating_sub(1), 0)), true);
+        }
     }
 
     /// Show a file on this computer as a table. It is read on a thread of its own, which then answers questions.
