@@ -17,6 +17,7 @@ use crate::connect::{Client, Link};
 use crate::git::Outgoing;
 use crate::guide::{self, Guide, Picturing};
 use crate::help::{self, Help, Renaming, Tongue};
+use crate::hub::{self, Hubs, Joining};
 use crate::history::{self, Past};
 use crate::lsp::Question;
 use crate::mail::Letter;
@@ -95,6 +96,7 @@ pub struct App {
     pub services: Services,
     pub integrations: Integrations,
     pub servers: Servers,
+    pub hubs: Hubs,
     pub repo: Repo,
     /// The task whose changes are on show in place of a document.
     pub review: Option<u64>,
@@ -263,6 +265,10 @@ pub enum Dialog {
     PasteLines(String),
     /// Opens a folder on a server.
     Server(Door),
+    /// Servers to stay connected to.
+    Servers,
+    /// Servers with repositories, which know the SSH key of this computer.
+    Github(Joining),
     /// Where to save on the server that the folder is on.
     SaveThere { id: u64, path: String },
     /// When to pause at a breakpoint.
@@ -374,6 +380,7 @@ pub enum Event {
     Keys(integrations::Happened),
     Errand(errand::Happened),
     Server(server::Happened),
+    Hub(hub::Happened),
     Git(Happened),
     Search(search::Happened),
     Guide(guide::Happened),
@@ -396,7 +403,7 @@ impl Event {
             Self::Places(_) | Self::Browsed { .. } | Self::Previewed { .. } | Self::Worked { .. } | Self::Team { .. } | Self::Past(_) | Self::WrittenDown(_) | Self::Mail(_)
                 | Self::Opened { .. } | Self::Checked(_) | Self::Links(_) | Self::Linked { .. } | Self::BoardTouched(_) | Self::Boards { .. } | Self::BoardsTouched | Self::RulesFound(_)
                 | Self::RulesChosen(_) | Self::RequestsRead(_) | Self::RequestsTouched | Self::Requested { .. } | Self::Delivered { .. } | Self::ListedForSlipway { .. } | Self::Moved(_)
-                | Self::Services(_) | Self::Keys(_) | Self::Errand(_) | Self::Server(_) | Self::Learned { .. } | Self::Projects(_) | Self::Searched { .. }
+                | Self::Services(_) | Self::Keys(_) | Self::Errand(_) | Self::Server(_) | Self::Hub(_) | Self::Learned { .. } | Self::Projects(_) | Self::Searched { .. }
         )
     }
 }
@@ -515,6 +522,8 @@ commands! {
     WhatLeft "What Left This Computer…" None;
     ShowHistory "Show or Hide History" None;
     ConnectAgents "Connect Agents…" None;
+    ConnectServers "Connect Servers…" None;
+    ConnectGithub "Connect GitHub…" None;
     ShowIntegrations "Show or Hide Integrations" key(CTRL_SHIFT, Key::I);
     AskAgent "Ask an Agent…" key(CTRL, Key::L);
     ReviewChanges "Review Changes" key(CTRL, Key::R);
@@ -580,6 +589,7 @@ impl App {
             services: Services::default(),
             integrations: Integrations::default(),
             servers: Servers::default(),
+            hubs: Hubs::default(),
             repo: Repo::default(),
             review: None,
             memory: Memory::default(),
@@ -771,6 +781,7 @@ impl App {
             Event::Guide(what) => self.guide_happened(ctx, what),
             Event::Chain(what) => self.chain_happened(ctx, what),
             Event::Server(what) => self.server_happened(ctx, what),
+            Event::Hub(what) => self.hub_happened(ctx, what),
             Event::BoardSaved(result) => self.finish_saving_board(ctx, result),
             Event::PlannerDone { task, letters } => self.finish_planner(ctx, task, letters),
             Event::Links(links) => {
@@ -1596,6 +1607,8 @@ impl App {
                 self.job(ctx, move || Event::Left(journal.map(|j| j.recent(300)).unwrap_or_default()));
             }
             Command::ConnectAgents => self.offer_agents(ctx),
+            Command::ConnectServers => self.offer_servers(),
+            Command::ConnectGithub => self.offer_github(),
             Command::ShowIntegrations if self.integrations.shown => self.back(),
             Command::ShowIntegrations => self.show_integrations(),
             Command::ShowOverview if self.overview.shown => self.back(),

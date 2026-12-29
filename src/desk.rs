@@ -18,6 +18,7 @@ use crate::editing;
 use crate::explorer::{moved, natural};
 use crate::machine::{Machine, Stamp};
 use crate::memory::same_path;
+use crate::server::Spot;
 
 /// How many projects to remember.
 const MOST: usize = 30;
@@ -85,6 +86,8 @@ pub struct Keeper {
 #[serde(default)]
 struct Open {
     folders: Vec<String>,
+    /// The server that each of these is on. Empty for this computer.
+    hosts: Vec<String>,
     front: usize,
     /// Open the time before, but their drive was not connected since. They come back together with it.
     away: Vec<String>,
@@ -222,27 +225,36 @@ impl App {
         if !self.settings.reopen {
             return;
         }
-        let Some(desk) = self.keeper.latest() else { return };
+        // There is none if every project was on a server.
+        let desk = self.keeper.latest().unwrap_or_default();
         if desk.folder.is_empty() {
             self.debugging.bring_back(desk.breakpoints.clone());
             self.lay_out(ctx, desk.clone());
         }
         // Those that were open beside it are only read once somebody goes there.
-        let Open { mut folders, front, away } = self.keeper.open.as_ref().and_then(|f| fs::read(f).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        folders.extend(away);
-        let there = |f: &String| Path::new(f).is_dir();
+        let Open { folders, hosts, front, away } = self.keeper.open.as_ref().and_then(|f| fs::read(f).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let hosts = hosts.into_iter().chain(std::iter::repeat(String::new()));
+        let spots: Vec<Spot> = folders.into_iter().chain(away).zip(hosts).map(|(folder, host)| Spot { host, folder }).collect();
         // Without the folder around it, the whole drive is missing. Otherwise somebody has moved or deleted the project.
-        let gone = |f: &&String| !there(f) && Path::new(f).parent().is_some_and(|p| !p.exists());
-        self.keeper.away = folders.iter().filter(gone).cloned().collect();
+        let gone = |s: &&Spot| s.host.is_empty() && !Path::new(&s.folder).is_dir() && Path::new(&s.folder).parent().is_some_and(|p| !p.exists());
+        self.keeper.away = spots.iter().filter(gone).map(|s| s.folder.clone()).collect();
+        // A server counts as there while Chevron stays connected to it, whether it answers yet or not.
+        let there = |s: Spot| match s.host.as_str() {
+            "" => Path::new(&s.folder).is_dir().then_some((Machine::Local, s.folder)),
+            host => self.line(host).map(|l| (Machine::Ssh(l.remote.clone()), s.folder)),
+        };
+        let mut found: Vec<(usize, (Machine, String))> = spots.into_iter().enumerate().filter_map(|(i, s)| Some((i, there(s)?))).collect();
         // The one in front, or else the closest one that is there.
-        let first = (0..folders.len()).filter(|i| there(&folders[*i])).min_by_key(|i| i.abs_diff(front));
+        let first = (0..found.len()).min_by_key(|n| found[*n].0.abs_diff(front));
         match first {
-            Some(at) => {
-                let first = folders.remove(at);
-                let before = folders[..at].iter().filter(|f| there(f)).count();
-                folders.retain(there);
-                self.let_sleep(folders, before, &first);
-                self.open_folder(ctx, first);
+            Some(before) => {
+                let (_, (machine, folder)) = found.remove(before);
+                self.let_sleep(found.into_iter().map(|f| f.1).collect(), before, if machine.is_local() { &folder } else { "" });
+                if machine.is_local() {
+                    self.open_folder(ctx, folder);
+                } else {
+                    self.enter(ctx, machine, folder);
+                }
             }
             None if Path::new(&desk.folder).is_dir() => self.open_folder(ctx, desk.folder),
             None => {}
@@ -251,9 +263,10 @@ impl App {
 
     /// Write down which projects are open side by side, if that is different now.
     pub fn remember_projects(&mut self) {
-        let (folders, front) = self.open_folders();
-        let away = self.keeper.away.iter().filter(|a| !folders.iter().any(|f| same_path(a, f))).cloned().collect();
-        let now = Open { folders, front, away };
+        let (spots, front) = self.open_folders();
+        let away = self.keeper.away.iter().filter(|a| !spots.iter().any(|s| s.host.is_empty() && same_path(a, &s.folder))).cloned().collect();
+        let (folders, hosts) = spots.into_iter().map(|s| (s.folder, s.host)).unzip();
+        let now = Open { folders, hosts, front, away };
         if let Some(file) = self.keeper.open.as_ref().filter(|_| now != self.keeper.listed)
             && write(file, &now)
         {

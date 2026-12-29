@@ -16,10 +16,12 @@ use dataflow::{Answer, Cleared, Flow, To};
 
 use crate::agent::{Line, compare};
 use crate::explorer::name_of;
+use crate::hub::{Hub, over_ssh};
 use crate::machine::hidden;
 use crate::memory::same_path;
 use crate::project::usable;
 use crate::session;
+use crate::ssh::{Askpass, FOR_GIT, quote};
 
 /// Longer files are not shown or searched.
 const MAX_TEXT: u64 = 1024 * 1024;
@@ -44,30 +46,31 @@ impl Repository {
     pub fn parse(text: &str, usual_host: &str) -> Result<Self, String> {
         let text = text.trim().trim_start_matches("git clone ").trim().trim_matches(['"', '\'', '<', '>']).trim_end_matches('/');
         let wrong = || Err("This does not look like the address of a repository.".to_owned());
-        let (over_ssh, host, path) = if let Some(rest) = text.strip_prefix("https://") {
+        // Nearly every server has the same name for everybody who comes by SSH.
+        let (user, host, path) = if let Some(rest) = text.strip_prefix("https://") {
             let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
             match host.rsplit_once('@') {
                 Some((who, _)) if who.contains(':') || who.len() > 39 => return Err("Leave the password out of the address. Git asks you to sign in.".into()),
-                Some((_, host)) => (false, host, path),
-                None => (false, host, path),
+                Some((_, host)) => (None, host, path),
+                None => (None, host, path),
             }
         } else if text.starts_with("http://") {
             return Err("Use the address that starts with https.".into());
         } else if let Some(rest) = text.strip_prefix("ssh://") {
             let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-            (true, host.strip_prefix("git@").unwrap_or(host), path)
-        } else if let Some((host, path)) = text.strip_prefix("git@").and_then(|r| r.split_once(':')) {
-            (true, host, path)
+            (Some(host.split_once('@').map_or("git", |h| h.0)), host.split_once('@').map_or(host, |h| h.1), path)
+        } else if let Some((user, (host, path))) = text.split_once('@').and_then(|(user, r)| Some((user, r.split_once(':')?))) {
+            (Some(user), host, path)
         } else {
             match text.split_once('/') {
-                Some((host, path)) if host.contains('.') && path.contains('/') => (false, host, path),
-                _ => (false, usual_host, text),
+                Some((host, path)) if host.contains('.') && path.contains('/') => (None, host, path),
+                _ => (None, usual_host, text),
             }
         };
         let host = host.to_lowercase();
         let (name, port) = host.split_once(':').unwrap_or((&host, "1"));
         let plain = |text: &str, more: &str| !text.is_empty() && !text.starts_with(['-', '.']) && text.chars().all(|c| c.is_ascii_alphanumeric() || more.contains(c));
-        if !plain(name, ".-") || !name.contains('.') || !port.chars().all(|c| c.is_ascii_digit()) {
+        if !plain(name, ".-") || !name.contains('.') || !port.chars().all(|c| c.is_ascii_digit()) || user.is_some_and(|u| !plain(u, ".-_")) {
             return wrong();
         }
         // Pages inside a repository have longer addresses.
@@ -80,8 +83,18 @@ impl Repository {
         if !usable(name_of(&path)) {
             return wrong();
         }
-        let address = if over_ssh { format!("ssh://git@{host}/{path}.git") } else { format!("https://{host}/{path}.git") };
+        let address = user.map_or_else(|| format!("https://{host}/{path}.git"), |user| format!("ssh://{user}@{host}/{path}.git"));
         Ok(Self { host, path, address })
+    }
+
+    /// Read the address that a project has for its server. One with a password in it is known without that.
+    fn of_project(address: &str) -> Option<Self> {
+        let bare = address.split_once("://").and_then(|(kind, rest)| Some(format!("{kind}://{}", rest.split_once('@').filter(|_| kind == "https")?.1)));
+        Self::parse(bare.as_deref().unwrap_or(address), "").ok()
+    }
+
+    pub fn is_over_ssh(&self) -> bool {
+        self.address.starts_with("ssh://")
     }
 
     pub fn name(&self) -> &str {
@@ -203,6 +216,10 @@ pub struct Git {
     program: PathBuf,
     /// Only tests need more than what every program gets.
     pub env: Vec<(String, String)>,
+    /// Servers that Git reaches over SSH, whatever the address of a project says.
+    pub hubs: Vec<Hub>,
+    /// The `ssh` for that, and how it can ask the user something.
+    pub ssh: Option<(String, Option<Askpass>)>,
 }
 
 /// Output of a program, and what it said about it.
@@ -217,7 +234,7 @@ impl Git {
         for (home, inside) in [("ProgramFiles", "Git"), ("LOCALAPPDATA", "Programs/Git")] {
             places.extend(std::env::var_os(home).map(|h| Path::new(&h).join(inside).join("cmd").join("git.exe")));
         }
-        places.into_iter().find(|p| session::usable(p)).map(|program| Self { program, env: Vec::new() })
+        places.into_iter().find(|p| session::usable(p)).map(|program| Self { program, env: Vec::new(), hubs: Vec::new(), ssh: None })
     }
 
     fn command(&self, folder: &str, args: &[&str]) -> Command {
@@ -233,8 +250,48 @@ impl Git {
         command
     }
 
+    /// What Git needs on its way to a server: the `ssh` of this computer, which asks in Chevron's window, and the way over
+    /// SSH to the servers that are connected like that. The project's own settings stay as they are.
+    fn way_out(&self, folder: &str) -> Vec<(String, String)> {
+        let found = self.bytes(folder, &["config", "-z", "--get-regexp", r"^(core\.sshcommand|remote\..*url)$"], b"").unwrap_or_default();
+        let found = String::from_utf8_lossy(&found).into_owned();
+        let found: Vec<(&str, &str)> = found.split('\0').filter_map(|one| one.split_once('\n')).collect();
+        let mut out = Vec::new();
+        let addresses = found.iter().filter(|(name, _)| name.starts_with("remote.")).map(|(_, address)| *address);
+        // An address may hold a password, so this goes through the environment. Everybody can read a command line.
+        for (i, (new, old)) in addresses.filter_map(|old| Some((over_ssh(&self.hubs, &Repository::of_project(old)?)?.address, old))).enumerate() {
+            out.push((format!("GIT_CONFIG_KEY_{i}"), format!("url.{new}.insteadOf")));
+            out.push((format!("GIT_CONFIG_VALUE_{i}"), old.to_owned()));
+        }
+        if !out.is_empty() {
+            out.push(("GIT_CONFIG_COUNT".into(), (out.len() / 2).to_string()));
+        }
+        let Some((program, ask)) = &self.ssh else { return out };
+        // Whoever has told Git which program to use has a reason for it.
+        let is_chosen = found.iter().any(|(name, value)| *name == "core.sshcommand" && !value.is_empty()) || ["GIT_SSH", "GIT_SSH_COMMAND"].iter().any(|n| std::env::var_os(n).is_some());
+        if !is_chosen {
+            let program = quote(&if cfg!(windows) { program.replace('\\', "/") } else { program.clone() });
+            let quiet = if ask.is_some() { "" } else { " -o BatchMode=yes" };
+            out.push(("GIT_SSH_COMMAND".into(), format!("{program} -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3{quiet}")));
+            out.push(("GIT_SSH_VARIANT".into(), "ssh".into()));
+        }
+        out.extend(ask.iter().flat_map(|a| a.lend(Some(FOR_GIT), "git")).map(|(name, value)| (name.to_owned(), value)));
+        out
+    }
+
+    /// Run something that talks to a server.
+    fn go_out(&self, folder: &str, args: &[&str], progress: &Progress) -> Result<Printed, String> {
+        let mut command = self.command(folder, args);
+        command.envs(self.way_out(folder).into_iter().filter(|(name, _)| !self.env.iter().any(|e| e.0 == *name)));
+        Self::run(command, b"", progress)
+    }
+
     fn start(&self, folder: &str, args: &[&str], input: &[u8], progress: &Progress) -> Result<Printed, String> {
-        let mut child = self.command(folder, args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("Git could not be started: {e}"))?;
+        Self::run(self.command(folder, args), input, progress)
+    }
+
+    fn run(mut command: Command, input: &[u8], progress: &Progress) -> Result<Printed, String> {
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("Git could not be started: {e}"))?;
         let (mut stdin, input) = (child.stdin.take().expect("stdin is piped"), input.to_owned());
         std::thread::spawn(move || drop(stdin.write_all(&input)));
         let (done, finished) = mpsc::channel();
@@ -341,9 +398,7 @@ impl Git {
         let remotes: Vec<(&str, &str)> = settings.iter().filter_map(|(name, value)| Some((name.strip_prefix("remote.")?.strip_suffix(".url")?, *value))).collect();
         let used = out.upstream.as_ref().and_then(|u| remotes.iter().find(|r| u.starts_with(&format!("{}/", r.0))));
         if let Some((remote, address)) = used.or(remotes.iter().find(|r| r.0 == "origin")).or(remotes.first()) {
-            // An address with a password in it is not shown, but Git can still use it.
-            let bare = address.split_once("://").and_then(|(kind, rest)| Some(format!("{kind}://{}", rest.split_once('@').filter(|_| kind == "https")?.1)));
-            out.repository = Repository::parse(bare.as_deref().unwrap_or(address), "").ok();
+            out.repository = Repository::of_project(address);
             out.remote = Some((*remote).to_owned());
         }
         out.branches = names.lines().filter_map(|n| n.strip_prefix("refs/heads/")).map(str::to_owned).collect();
@@ -465,7 +520,7 @@ impl Git {
         fs::create_dir_all(home).map_err(|e| e.to_string())?;
         fs::create_dir(folder).map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { "There is a folder with this name already.".into() } else { e.to_string() })?;
         let (home, target) = (home.to_string_lossy(), folder.to_string_lossy());
-        let result = self.start(&home, &["clone", "--progress", "--", address, &target], b"", progress);
+        let result = self.go_out(&home, &["clone", "--progress", "--", address, &target], progress);
         result.map(drop).map_err(|e| {
             // It was not there before, so only parts of the copy can be in it. Git may need a moment to let go of them.
             for _ in 0..40 {
@@ -488,7 +543,7 @@ impl Git {
 
     /// Get what is new, and put it together with what is here. Says whether something is left to decide.
     pub fn pull(&self, top: &str, progress: &Progress) -> Result<bool, String> {
-        match self.start(top, &["pull", "--no-rebase", "--no-edit", "--progress"], b"", progress) {
+        match self.go_out(top, &["pull", "--no-rebase", "--no-edit", "--progress"], progress) {
             Ok(_) => Ok(true),
             Err(e) if e.contains("CONFLICT") => Ok(false),
             Err(e) => Err(explain(&e)),
@@ -550,7 +605,7 @@ impl Git {
         files.deliver(to).map_err(|r| r.why)?;
         let remote = status.remote.as_deref().unwrap_or("origin");
         let args = if status.upstream.is_some() { vec!["push", "--progress"] } else { vec!["push", "--progress", "-u", remote, "HEAD"] };
-        self.start(&status.top, &args, b"", progress).map(drop).map_err(|e| explain(&e))
+        self.go_out(&status.top, &args, progress).map(drop).map_err(|e| explain(&e))
     }
 }
 
@@ -690,12 +745,20 @@ pub fn explain(says: &str) -> String {
         STOPPED
     } else if has(&["Please tell me who you are", "unable to auto-detect email address", "empty ident name"]) {
         WHO
-    } else if has(&["Permission denied (publickey", "Host key verification failed"]) {
-        "The server does not accept the SSH key of this computer. Use the address that starts with https instead."
+    } else if has(&["REMOTE HOST IDENTIFICATION HAS CHANGED"]) {
+        "The server does not have the SSH key that this computer knows, so nothing was exchanged. Ask the people who run it whether they changed it, before you do anything else."
+    } else if has(&["Host key verification failed"]) {
+        "Nothing was exchanged, because nobody said that this server can be trusted. Try again, and compare its fingerprint when Chevron asks."
+    } else if has(&["SAML SSO", "single sign-on"]) {
+        "Your organisation wants you to allow your SSH key first. Open the page with your keys on GitHub, choose Configure SSO beside the key, and authorize it."
+    } else if has(&["Permission denied (publickey", "Permission denied, please try again", "Too many authentication failures"]) {
+        "The server does not accept the SSH key of this computer. Choose Connect GitHub… to add it there."
+    } else if has(&["kex_exchange_identification", "Connection closed by", "Connection reset by"]) {
+        "The connection was cut. Your network may not let SSH through to this server."
     } else if has(&["Repository not found", "' not found", "returned error: 404", "does not appear to be a git repository"]) {
         "There is no repository with this address, or your account may not see it."
     } else if has(&["Authentication failed", "could not read Username", "could not read Password", "returned error: 401", "returned error: 403", "Invalid username"]) {
-        "Git could not sign in, or your account may not do this. Try again, and sign in when Git opens its window."
+        "Git could not sign in, or your account may not do this. Try again, and sign in when Git opens its window. Or choose Connect GitHub… to use an SSH key instead."
     } else if has(&["SSL certificate", "certificate verify failed", "schannel"]) {
         "The connection could not be trusted, so nothing was exchanged. If your network checks connections with its own certificate, Git has to know it."
     } else if has(&["Could not resolve host", "Failed to connect", "Connection timed out", "Connection refused", "Could not connect"]) {
@@ -775,6 +838,77 @@ pub mod tests {
         git.push(&status, &status.to(), cleared, &Progress::default())
     }
 
+    /// Let this Git go to `git.example.org` over SSH. A script takes the place of `ssh`: it notes whom it was asked for,
+    /// and does what the server would do.
+    pub fn over_pretend_ssh(git: &mut Git, dir: &TempDir) {
+        let at = |name: &str| dir.0.join(name).to_string_lossy().replace('\\', "/");
+        let script = format!("while [ \"$1\" = -o ]; do shift 2; done\necho \"$1 $2\" >> '{}'\neval \"set -- $2\"\nexec git \"${{1#git-}}\" '{}'\"$2\"\n", at("asked.txt"), at("server"));
+        fs::write(dir.0.join("pretend-ssh.sh"), script).unwrap();
+        git.env.retain(|e| e.0 != "GIT_ALLOW_PROTOCOL");
+        git.env.extend([("GIT_ALLOW_PROTOCOL".into(), "file:ssh".into()), ("GIT_SSH_COMMAND".into(), format!("sh '{}'", at("pretend-ssh.sh"))), ("GIT_SSH_VARIANT".into(), "ssh".into())]);
+        git.hubs = vec![Hub::read("git.example.org").unwrap()];
+    }
+
+    #[test]
+    fn projects_go_over_ssh_whatever_their_address_says() {
+        let dir = TempDir::new();
+        let mut git = alone(&dir);
+        let address = serve(&git, &dir, "flu");
+        let asked = |dir: &TempDir| fs::read_to_string(dir.0.join("asked.txt")).unwrap_or_default().lines().map(str::to_owned).collect::<Vec<_>>();
+        let mine = dir.0.join("mine").to_string_lossy().into_owned();
+        write(&mine, "app.R", "one\n");
+        git.begin(&mine).unwrap();
+        all(&git, &mine, "First");
+        // This project has a web address, as it was copied before.
+        git.connect(&mine, &Repository::parse(&address, "").unwrap()).unwrap();
+        over_pretend_ssh(&mut git, &dir);
+        push(&git, &mine).unwrap();
+        assert_eq!(asked(&dir), ["git@git.example.org git-receive-pack '/team/flu.git'"]);
+        assert_eq!(git.text(&mine, &["config", "--get", "remote.origin.url"]).unwrap(), address, "its own settings stay as they are");
+        assert_eq!(here(&git, &mine).ahead, 0);
+        // A new copy has the way over SSH in its address, so that a terminal goes there too.
+        let from = over_ssh(&git.hubs, &Repository::parse("git.example.org/team/flu", "").unwrap()).unwrap();
+        let theirs = dir.0.join("theirs");
+        git.clone(&from.address, &theirs, &Progress::default()).unwrap();
+        let theirs = theirs.to_string_lossy().into_owned();
+        assert_eq!(git.text(&theirs, &["config", "--get", "remote.origin.url"]).unwrap(), "ssh://git@git.example.org/team/flu.git");
+        write(&theirs, "app.R", "two\n");
+        all(&git, &theirs, "Second");
+        push(&git, &theirs).unwrap();
+        assert!(git.pull(&mine, &Progress::default()).unwrap());
+        assert_eq!(fs::read_to_string(Path::new(&mine).join("app.R")).unwrap().trim(), "two");
+        assert_eq!(asked(&dir).len(), 4, "{:?}", asked(&dir));
+        // Without the connection it is the web address again.
+        git.hubs.clear();
+        push(&git, &mine).unwrap();
+        assert_eq!(asked(&dir).len(), 4);
+    }
+
+    #[test]
+    fn the_ssh_of_this_computer_is_used_unless_somebody_chose_another() {
+        let dir = TempDir::new();
+        let mut git = alone(&dir);
+        let mine = dir.0.join("mine").to_string_lossy().into_owned();
+        fs::create_dir(&mine).unwrap();
+        git.begin(&mine).unwrap();
+        git.hubs = vec![Hub::read("code.example.org").unwrap()];
+        git.text(&mine, &["remote", "add", "origin", "https://sam:secret@code.example.org/team/flu"]).unwrap();
+        git.text(&mine, &["remote", "add", "other", "https://github.com/team/flu"]).unwrap();
+        let ask = Askpass { port: 1, token: "t".into() };
+        git.ssh = Some((r"C:\Some Folder\ssh.exe".into(), Some(ask)));
+        let way = |git: &Git| git.way_out(&mine).into_iter().collect::<HashMap<String, String>>();
+        let found = way(&git);
+        assert_eq!(found["GIT_CONFIG_COUNT"], "1");
+        assert_eq!((found["GIT_CONFIG_KEY_0"].as_str(), found["GIT_CONFIG_VALUE_0"].as_str()), ("url.ssh://git@code.example.org/team/flu.git.insteadOf", "https://sam:secret@code.example.org/team/flu"));
+        assert!(found["GIT_SSH_COMMAND"].starts_with(if cfg!(windows) { "'C:/Some Folder/ssh.exe' -o " } else { r"'C:\Some Folder\ssh.exe' -o " }) && !found["GIT_SSH_COMMAND"].contains("BatchMode"));
+        assert!(found[crate::server::ASKPASS].starts_with("1 t +"));
+        git.ssh.as_mut().unwrap().1 = None;
+        let found = way(&git);
+        assert!(found["GIT_SSH_COMMAND"].ends_with("BatchMode=yes") && !found.contains_key("SSH_ASKPASS"), "without a window nobody can be asked");
+        git.text(&mine, &["config", "core.sshCommand", "plink"]).unwrap();
+        assert!(!way(&git).contains_key("GIT_SSH_COMMAND"));
+    }
+
     #[test]
     fn addresses_are_read_the_way_people_paste_them() {
         for text in [
@@ -786,10 +920,12 @@ pub mod tests {
         }
         let read = Repository::parse("git@code.example.org:team/flu.git", "github.com").unwrap();
         assert_eq!((read.address.as_str(), read.page().as_str()), ("ssh://git@code.example.org/team/flu.git", "https://code.example.org/team/flu"));
+        assert_eq!(Repository::parse("octocorp@octocorp.ghe.com:team/flu.git", "github.com").unwrap().address, "ssh://octocorp@octocorp.ghe.com/team/flu.git");
+        assert_eq!(Repository::parse("ssh://git@code.example.org:2222/team/flu.git", "github.com").unwrap().address, "ssh://git@code.example.org:2222/team/flu.git");
         assert_eq!(Repository::parse("team/flu", "code.example.org").unwrap().place(), "code.example.org/team/flu");
         assert_eq!(Repository::parse("https://git.example.org:8443/a/b/c.git", "github.com").unwrap().path, "a/b/c");
         for wrong in ["", "flu", "https://github.com", "https://github.com/team", "http://github.com/a/b", "https://sam:secret@github.com/a/b", "https://ghp_0123456789012345678901234567890123456789@github.com/a/b", "--upload-pack=x/y",
-            "-x/y", "a/../b", "a/..", "ext::sh -c x/y", "file:///c/x/y", "C:\\a\\b", "a/b c", "https://-x.org/a/b", "a/nul", "git@github.com:-a/b"] {
+            "-x/y", "a/../b", "a/..", "ext::sh -c x/y", "file:///c/x/y", "C:\\a\\b", "a/b c", "https://-x.org/a/b", "a/nul", "git@github.com:-a/b", "-oProxyCommand=x@github.com:a/b", "ssh://-x@github.com/a/b", "a b@github.com:a/b"] {
             assert!(Repository::parse(wrong, "github.com").is_err(), "{wrong}");
         }
         assert_eq!(page_for_new("github.com", "Flu Watch", "a & b"), "https://github.com/new?name=Flu-Watch&description=a%20%26%20b&visibility=private");
@@ -805,6 +941,12 @@ pub mod tests {
             ("fatal: Authentication failed for 'https://x/'", "could not sign in"),
             (" ! [rejected]  main -> main (fetch first)\nerror: failed to push some refs", "Pull first"),
             ("remote: error: GH006: Protected branch update failed\n ! [remote rejected] main", "protected"),
+            ("git@code.example.org: Permission denied (publickey).\nfatal: Could not read from remote repository.", "Connect GitHub…"),
+            ("@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nHost key verification failed.\nfatal: Could not read from remote repository.", "whether they changed it"),
+            ("Host key verification failed.\nfatal: Could not read from remote repository.", "compare its fingerprint"),
+            ("ERROR: The 'team' organization has enabled or enforced SAML SSO.\nfatal: Could not read from remote repository.", "Configure SSO"),
+            ("ssh: connect to host code.example.org port 22: Connection timed out", "cannot be reached"),
+            ("kex_exchange_identification: Connection closed by remote host", "may not let SSH through"),
             ("hint: a\nfatal: something odd\nhint: b", "something odd"),
             ("", "did not say why"),
         ] {

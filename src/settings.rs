@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::a2a::Contact;
 use crate::agent::Agent;
 use crate::explorer::moved;
+use crate::hub::Hub;
 use crate::integrations::{self, Integration};
 use crate::history::History;
 use crate::mail::Mailbox;
@@ -57,6 +58,10 @@ pub struct Settings {
     pub recent: Vec<String>,
     /// Folders on servers, the latest first. Passwords are never kept.
     pub servers: Vec<Spot>,
+    /// Servers that Chevron stays connected to.
+    pub steady: Vec<String>,
+    /// Servers with repositories that know the SSH key of this computer.
+    pub hubs: Vec<Hub>,
     pub font_size: f32,
     pub animations: bool,
     /// Open projects with the files that were open the last time.
@@ -127,6 +132,8 @@ impl Default for Settings {
         Self {
             recent: Vec::new(),
             servers: Vec::new(),
+            steady: Vec::new(),
+            hubs: Vec::new(),
             font_size: 14.0,
             animations: true,
             reopen: true,

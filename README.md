@@ -252,16 +252,25 @@ A terminal does not get your keys from [Integrations](#integrations), because an
 
 **Open Folder on a Server…** works with folders on a Linux server, over SSH. Enter the server and the folder. Names from your `~/.ssh/config` are offered.
 
-- Chevron uses the SSH program of your computer, so your keys, your settings and the servers you know already apply. If a server asks for a password or is new to you, Chevron asks you in the window. A password is never saved. If you like, Chevron remembers it until no folder on a server is open any more.
+- Chevron uses the SSH program of your computer, so your keys, your settings and the servers you know already apply. If a server asks for a password or is new to you, Chevron asks you in the window. A password is never saved. If you like, Chevron remembers it until no folder on a server is open any more. For a server that stays connected, it remembers it until you close Chevron.
 - Files, search and saving work like they do here. If somebody else changed a file in the meantime, Chevron tells you before it saves.
 - R and Python run on the server, next to the data, and you see results, plots, variables and tables here. Chevron asks before it starts a program there. Your keys from Integrations stay on this computer.
 - A new terminal is one on the server.
 
 Nothing is installed on the server. To run code, Chevron puts three small scripts into `~/.cache/chevron/run` there.
 
+**Stay connected.** **Connect Servers…** in the menu with the three dots has a switch for each server. While it is on:
+
+- Chevron connects when it starts, and the projects that were open on the server come back in their places.
+- All folders on that server share one connection, so you enter a password once and not for every folder.
+- After a break, Chevron connects again by itself: first after a few seconds, then less and less often, up to every five minutes. **Try Now** doesn't wait.
+- If the server refuses your password or key, or its own key is not the one you know, Chevron stops and says **Needs you**. It doesn't try again by itself, because some servers lock an account after a few wrong tries.
+
+With an SSH key, nobody has to type anything when Chevron starts. With a password, Chevron asks once each time.
+
 **What only works for folders on this computer:** the board, Git, agents, Memory Alpha, code help, Deploy, and sharing with the team. A file with a table opens as text, up to 5 MB. To look at a larger one, read it with R or Python on the server.
 
-**How far this is tested:** a shell on the same computer plays the server. The real R and Python passed that way too, and the real OpenSSH programs ask for a password through Chevron. It has not been tried with a real server yet.
+**How far this is tested:** a shell on the same computer plays the server, also for breaks and for servers that stay connected. The real R and Python passed that way too, and the real OpenSSH programs ask for a password through Chevron. It has not been tried with a real server yet.
 
 ## Agents
 
@@ -660,7 +669,22 @@ Chevron works with github.com and with GitHub Enterprise. It uses the Git that i
 - If a pull changes the same lines as you did, the page lists those files. Decide in the editor and commit, or go back to how it was.
 - Chevron never overwrites what is on the server.
 
-**Signing in.** Git opens a window of its own when it needs you to sign in, and remembers you. Chevron never sees your password. If Git doesn't know your name and email address yet, the first commit asks for them, and they apply to all your projects.
+**Connect with an SSH key.** **Connect GitHub…** in the menu with the three dots connects github.com or your GitHub Enterprise once, and from then on Git copies, pushes and pulls there without a sign-in.
+
+1. Enter the server the way it stands in the browser, such as `github.example.org`.
+2. The sheet lists the keys of this computer. If GitHub doesn't know one of them yet, press **Copy** and then **Open the Page for Keys**. There, choose **New SSH key** and paste it. Without a key, **Make a Key…** makes one.
+3. Press **Connect**. Chevron greets the server and shows the account that answers.
+
+Only the public half of a key is ever copied. The private half stays where it is, and Chevron doesn't read it.
+
+- Projects that have a web address (`https://…`) from a connected server go over SSH as well. Chevron tells Git so for each command, and changes neither the project's settings nor yours. **Disconnect** brings the old way back.
+- If your organisation uses single sign-on, choose **Configure SSO** beside the key on GitHub's page, and authorise it.
+- If your key has a passphrase, Chevron asks for it, and remembers it until you close Chevron if you like.
+- Git uses the SSH program of your system, unless you have told it to use another one.
+
+**Without a key**, Git opens a window of its own when it needs you to sign in, and remembers you. Chevron never sees that password.
+
+If Git doesn't know your name and email address yet, the first commit asks for them, and they apply to all your projects.
 
 **Before anything leaves.** A push sends every version of every file in your commits, and people keep what they already have. So Chevron looks at all of them first:
 
@@ -671,7 +695,7 @@ Commits made in a terminal are checked too when you push them here. A push from 
 
 **Projects that start programs.** A project's own Git settings and hooks can start programs on your computer. Chevron lists them and waits for your yes before it uses Git in that project.
 
-**How far this is tested:** with the real Git, against a pretend server in a folder on the same computer: copying, committing, pushing, pulling, publishing, and changes to the same lines. It has not been tried with github.com or GitHub Enterprise, so signing in is untested. A list of your repositories, issues and pull requests are not included.
+**How far this is tested:** with the real Git, against a pretend server in a folder on the same computer: copying, committing, pushing, pulling, publishing, and changes to the same lines. A pretend SSH program carried some of them. The installed Git, `ssh` and `ssh-keygen` accept what Chevron tells them, but no test connects anywhere. So neither signing in nor an SSH key has been tried with github.com or GitHub Enterprise. A list of your repositories, issues and pull requests are not included.
 
 ## Explorer
 
@@ -795,7 +819,7 @@ The Git tests need Git. They use settings and folders of their own, and no netwo
 
 `cargo test a_new_rust_program_works -- --ignored` and `cargo test tests_with_cargo -- --ignored` build a small project in `target/rust-check` with the installed Rust, and `cargo test a_new_app_works -- --ignored` a whole scientific app in `target/app-check`. That one needs the network, and takes some minutes the first time. On Linux, `scripts/linux.sh projects` runs all of them, and so does GitHub for every push.
 
-Tests that start real programs, such as R, Python or a shell, are left out of a plain `cargo test`, because security software may report them. `cargo test -- --ignored with_the_installed` runs them. `with_the_installed_ssh` needs a `cargo build` before it.
+Tests that start real programs, such as R, Python or a shell, are left out of a plain `cargo test`, because security software may report them. `cargo test -- --ignored with_the_installed` runs them. The two with `with_the_installed_ssh` in their names need a `cargo build` before them. They make a key in an empty folder and look for a server that can't exist.
 
 `cargo test the_real_rules -- --ignored` takes a request through the rules of req_auto, which has to be in the folder beside Chevron. It works on a copy, and never touches real requests.
 
@@ -803,7 +827,7 @@ Tests that start real programs, such as R, Python or a shell, are left out of a 
 
 ## When Chevron uses the network
 
-Only for Posit Connect, GitHub, Azure DevOps, TeamDynamix, Wrike, your servers and the OAuth providers you enter, and only once you connect them. Cargo fetches the libraries of a Rust project from crates.io when you build or test it, and when code help reads it. Installing code help uses the network too, after you choose Install. Agents use it by themselves. Drafting requirements uses a model on this computer and no network.
+Only for Posit Connect, GitHub, Azure DevOps, TeamDynamix, Wrike, your servers and the OAuth providers you enter, and only once you connect them. Servers that stay connected are the only ones that Chevron goes to by itself when it starts. Cargo fetches the libraries of a Rust project from crates.io when you build or test it, and when code help reads it. Installing code help uses the network too, after you choose Install. Agents use it by themselves. Drafting requirements uses a model on this computer and no network.
 
 ## Licence
 

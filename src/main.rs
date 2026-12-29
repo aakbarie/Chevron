@@ -58,6 +58,8 @@ mod history_view;
 mod integrations;
 mod integrations_view;
 mod html;
+mod hub;
+mod hub_view;
 mod network;
 mod network_view;
 mod oauth;
@@ -93,6 +95,8 @@ mod spec;
 mod split;
 mod ssh;
 mod statement;
+mod steady;
+mod steady_view;
 mod table;
 mod table_view;
 mod terminal;
@@ -288,6 +292,7 @@ fn main() -> eframe::Result {
                 app.errands.folder = settings::errands();
                 app.resume_errands(&cc.egui_ctx);
                 app.servers.config = Some(places::home().join(".ssh").join("config"));
+                app.keep_servers(&cc.egui_ctx);
                 app.outside.computer = connect::Computer::this();
                 app.chain.hands = Some(chain::Hands::real());
                 if let Some(copies) = checks::folder() {

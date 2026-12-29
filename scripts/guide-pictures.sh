@@ -19,6 +19,8 @@ BP5-plan-proposed plan
 U6-request-decide request
 U7a-request-example example
 E2-integrations integrations
+K8a-some-need-you servers
+KA-connect-github github
 93-deploy-files deploy
 S3-app-agrees app
 T2-rust-checked rust

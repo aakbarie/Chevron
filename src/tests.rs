@@ -6737,6 +6737,241 @@ fn passwords_are_asked_for_and_remembered_only_if_wanted() {
 }
 
 #[test]
+fn passwords_for_git_and_steady_servers_are_kept_for_longer() {
+    let mut ui = Ui::new();
+    ui.app.settings.steady = vec!["ana@lab".into()];
+    for (process, prompt) in [("1@ana@lab", "ana@lab's password: "), ("+2@git", "Enter passphrase for key 'id_ed25519': ")] {
+        let first = ssh_asks(&mut ui, process, prompt);
+        assert!(ui.sees("Remember it until Chevron is closed"), "{:?}", ui.nodes);
+        ui.typing("secret");
+        ui.click("Continue");
+        assert_eq!(first.try_recv().unwrap().as_deref(), Some("secret"));
+    }
+    // Something else that needs the same passphrase for a shorter time changes nothing.
+    assert!(ssh_asks(&mut ui, "3@other", "Enter passphrase for key 'id_ed25519': ").try_recv().unwrap().is_some());
+    ui.app.forget_passwords();
+    // Nobody is bothered in the middle of something else, but what is known helps.
+    assert_eq!(ssh_asks(&mut ui, "~4@ana@lab", "ana@lab's password: ").try_recv().unwrap().as_deref(), Some("secret"));
+    assert_eq!(ssh_asks(&mut ui, "~5@ana@lab", "Verification code: ").try_recv().unwrap(), None);
+    assert_eq!(ssh_asks(&mut ui, "~5@ana@lab", "Verification code: ").try_recv().unwrap(), None);
+    assert!(ui.app.servers.questions.is_empty());
+    assert!(ssh_asks(&mut ui, "+6@git", "Enter passphrase for key 'id_ed25519': ").try_recv().unwrap().is_some());
+    // Once it is switched off, its password goes too.
+    ui.app.stay_connected(&ui.ctx.clone(), "ana@lab", false);
+    let again = ssh_asks(&mut ui, "7@ana@lab", "ana@lab's password: ");
+    assert!(again.try_recv().is_err() && ui.sees("Remember it until the folder is closed"));
+    ui.press(Modifiers::NONE, Key::Escape);
+
+    // A new key may do without a passphrase.
+    let new = ssh_asks(&mut ui, "+8@new key", "Enter passphrase for \"id_ed25519\" (empty for no passphrase): ");
+    assert!(ui.sees("Choose a Passphrase") && !ui.sees("Remember it until Chevron is closed"));
+    ui.click("Continue");
+    assert_eq!(new.try_recv().unwrap().as_deref(), Some(""));
+    ssh_asks(&mut ui, "+8@new key", "Enter same passphrase again: ");
+    assert!(ui.sees("Repeat the Passphrase"));
+}
+
+#[test]
+fn servers_stay_connected_and_come_back_after_a_restart() {
+    use crate::steady::State;
+    let Some(mut ui) = Ui::with_a_server() else { return };
+    let ctx = ui.ctx.clone();
+    let keep = ui.dir.0.join("keep");
+    ui.app.keep_safe(&ctx, &keep);
+    let folder = ui.there("trial");
+    ui.app.run(&ctx, Command::ConnectServers);
+    ui.settle();
+    ui.click("Add a Server…");
+    ui.typing("lab");
+    let Some(Dialog::Server(door)) = &mut ui.app.dialog else { panic!() };
+    assert_eq!(door.stay, Some(true), "whoever adds one wants to keep it");
+    door.folder.clone_from(&folder);
+    ui.settle();
+    ui.click("Connect");
+    assert_eq!((ui.app.host(), ui.app.settings.steady.as_slice()), (Some("lab"), ["lab".to_owned()].as_slice()));
+    ui.wait_for(|ui| ui.app.line("lab").is_some_and(|l| l.state == State::On));
+
+    // Another folder on the same server uses the same connection.
+    ui.app.run(&ctx, Command::ConnectServers);
+    ui.settle();
+    assert!(ui.sees("lab: Connected"), "{:?}", ui.nodes);
+    ui.click("Open a folder on lab");
+    let Some(Dialog::Server(door)) = &mut ui.app.dialog else { panic!() };
+    assert_eq!((door.host.as_str(), door.stay), ("lab", None));
+    door.folder = format!("{folder}/notes");
+    ui.settle();
+    ui.click("Connect");
+    let line = ui.app.line("lab").unwrap().remote.clone();
+    let shared = ui.app.all_workspaces().filter(|w| matches!(&w.machine, Machine::Ssh(r) if std::sync::Arc::ptr_eq(r, &line))).count();
+    assert_eq!((ui.projects(), shared), (vec!["trial".to_owned(), "*notes".into()], 2));
+
+    // A break is on show, and what is open there is read again after it.
+    ui.app.pretend_held(&ctx, "lab", State::Away("ssh: connect to host lab port 22: Connection timed out".into()));
+    ui.settle();
+    assert!(ui.sees("On lab  ·  not connected") && ui.message() == "lab can't be reached. Chevron tries again by itself", "{}", ui.message());
+    ui.make("trial/notes/new.md", "x\n");
+    ui.app.pretend_held(&ctx, "lab", State::On);
+    ui.settle();
+    assert!(ui.sees("On lab") && ui.sees("new.md") && ui.message() == "lab is connected again", "{:?}", ui.nodes);
+    ui.app.pretend_held(&ctx, "lab", State::Needs("ana@lab: Permission denied (publickey,password).".into()));
+    ui.app.run(&ctx, Command::ConnectServers);
+    ui.settle();
+    assert!(ui.sees("lab: Needs you") && ui.sees("lab did not let you in. Check the user name, and the password or the key."), "{:?}", ui.nodes);
+    ui.click("Try lab now");
+    ui.wait_for(|ui| ui.sees("lab: Connected"));
+    ui.click("Done");
+    ui.app.clear_desk();
+
+    // The next day.
+    let start = |steady: bool| {
+        let mut again = Ui::empty();
+        again.app.servers.pretend = Some(|host| crate::ssh::fake(host).ok_or("no shell".into()));
+        again.app.settings.steady = if steady { vec!["lab".into()] } else { vec![] };
+        let ctx = again.ctx.clone();
+        again.app.keep_servers(&ctx);
+        again.app.keep_safe(&ctx, &keep);
+        again.app.open_last(&ctx);
+        again.settle();
+        again
+    };
+    let mut again = start(true);
+    assert_eq!((again.projects(), again.app.host()), (vec!["trial".to_owned(), "*notes".into()], Some("lab")));
+    assert!(again.sees("new.md"));
+    again.click("trial");
+    assert!(again.sees("plot.R"));
+    // What is open goes on when it is switched off, but does not come back any more.
+    again.app.run(&again.ctx.clone(), Command::ConnectServers);
+    again.settle();
+    again.click("Stay connected to lab");
+    assert!(again.app.settings.steady.is_empty() && again.app.line("lab").is_none());
+    again.click("Done");
+    again.click("plot.R");
+    assert_eq!(again.text(), "x <- 1\nx\n");
+    again.app.clear_desk();
+    assert_eq!(start(false).app.host(), None);
+}
+
+#[test]
+fn projects_here_and_on_a_server_keep_their_places() {
+    let Some(mut ui) = Ui::with_a_server() else { return };
+    let (ctx, keep) = (ui.ctx.clone(), ui.dir.0.join("keep"));
+    ui.app.keep_safe(&ctx, &keep);
+    ui.app.settings.steady = vec!["lab".into()];
+    ui.app.keep_servers(&ctx);
+    ui.make("one/a.txt", "");
+    ui.make("two/b.txt", "");
+    ui.app.open_folder(&ctx, ui.at("one"));
+    ui.settle();
+    ui.app.return_to(&ctx, crate::server::Spot { host: "lab".into(), folder: ui.there("trial") });
+    ui.settle();
+    ui.app.open_folder(&ctx, ui.at("two"));
+    ui.settle();
+    ui.app.clear_desk();
+    for steady in [true, false] {
+        let mut again = Ui::empty();
+        again.app.servers.pretend = ui.app.servers.pretend;
+        again.app.settings.steady = if steady { vec!["lab".into()] } else { vec![] };
+        let ctx = again.ctx.clone();
+        again.app.keep_servers(&ctx);
+        again.app.keep_safe(&ctx, &keep);
+        again.app.open_last(&ctx);
+        again.settle();
+        assert_eq!(again.projects(), if steady { vec!["one", "trial", "*two"] } else { vec!["one", "*two"] });
+    }
+}
+
+#[test]
+fn github_is_connected_with_the_key_of_this_computer() {
+    let mut ui = Ui::with_server();
+    let ctx = ui.ctx.clone();
+    ui.make("ssh/config", "");
+    ui.app.servers.config = Some(ui.dir.0.join("ssh/config"));
+    ui.app.hubs.pretend = Some(|hub| if hub.host == "git.example.org" { Ok("ana-reyes".into()) } else { Err(format!("{}@{}: Permission denied (publickey).", hub.user, hub.host)) });
+    ui.app.run(&ctx, Command::ShowIntegrations);
+    ui.settle();
+    ui.click("GitHub");
+    assert!(ui.sees("Make a Key…"), "{:?}", ui.nodes);
+    ui.make("ssh/id_ed25519", "PRIVATE");
+    ui.make("ssh/id_ed25519.pub", "ssh-ed25519 AAAA ana\n");
+    ui.app.run(&ctx, Command::ConnectGithub);
+    ui.settle();
+    ui.click("Copy id_ed25519");
+    assert!(ui.sees("The key of this computer") && ui.message().starts_with("The public half of your key is copied"));
+    for (typed, says) in [("nonsense", "Enter the server the way it stands in the browser, such as github.com or github.example.org."), ("code.example.org", "code.example.org does not know the key of this computer yet. Add it there, and try again.")] {
+        let Some(Dialog::Github(joining)) = &mut ui.app.dialog else { panic!() };
+        joining.host = typed.into();
+        ui.settle();
+        ui.click("Connect");
+        assert!(ui.sees(says), "{:?}", ui.nodes);
+        assert!(ui.app.settings.hubs.is_empty());
+    }
+    let Some(Dialog::Github(joining)) = &mut ui.app.dialog else { panic!() };
+    joining.host = "https://git.example.org/".into();
+    ui.settle();
+    ui.click("Connect");
+    assert!(ui.sees("git.example.org: Connected as ana-reyes"), "{:?}", ui.nodes);
+    assert_eq!(ui.app.settings.github.as_deref(), Some("git.example.org"), "team/project is enough from now on");
+    ui.click("Done");
+
+    // A project comes over SSH, and goes back that way.
+    let mut git = ui.app.git().unwrap();
+    crate::git::tests::over_pretend_ssh(&mut git, &ui.dir);
+    git.hubs.clear();
+    ui.app.repo.git = Some(Some(git));
+    let draft = crate::project::Draft { address: "team/flu-watch".into(), ..crate::repo::draft_from_github() };
+    ui.app.create_project(&ctx, draft);
+    ui.settle();
+    ui.make("Projects/flu-watch/app.R", "one\nmine\nthree\n");
+    ui.app.run(&ctx, Command::ShowGit);
+    ui.settle();
+    ui.app.repo.message = "Mine".into();
+    ui.settle();
+    ui.click("Commit 1 File");
+    ui.click("Push 1");
+    assert_eq!(ui.message(), "Everything is on git.example.org/team/flu-watch");
+    ui.click("Pull");
+    let asked = ui.disk("asked.txt");
+    assert_eq!(asked.lines().map(|l| l.split(' ').nth(1).unwrap()).collect::<Vec<_>>(), ["git-upload-pack", "git-receive-pack", "git-upload-pack"], "{asked}");
+    assert!(asked.lines().all(|l| l.starts_with("git@git.example.org ")));
+
+    ui.app.run(&ctx, Command::ConnectGithub);
+    ui.settle();
+    ui.click("Disconnect git.example.org");
+    assert!(ui.app.settings.hubs.is_empty() && ui.sees("The key of this computer"));
+}
+
+#[test]
+fn smoke_connecting_servers_and_github_at_every_size() {
+    use crate::steady::State;
+    let Some(mut ui) = Ui::with_a_server() else { return };
+    let ctx = ui.ctx.clone();
+    let long = format!("server-{}", "x".repeat(300));
+    ui.app.servers.pretend = Some(|host| crate::ssh::fake(host).ok_or("no shell".into()));
+    ui.app.settings.steady = vec!["lab".into(), long.clone(), "third".into()];
+    ui.app.settings.servers = (0..8).map(|n| crate::server::Spot { host: format!("before{n}"), folder: "/srv/".repeat(80) }).collect();
+    ui.app.keep_servers(&ctx);
+    let why = "word ".repeat(200);
+    let hub = |host: &str| crate::hub::Hub { host: host.into(), user: "git".into(), account: "a".repeat(200) };
+    let key = |name: &str| crate::hub::Key { name: name.into(), kind: "Ed25519", line: "ssh-ed25519 x".into() };
+    for size in [vec2(1400.0, 900.0), vec2(720.0, 460.0), vec2(300.0, 200.0), vec2(80.0, 60.0), vec2(3840.0, 2160.0)] {
+        ui.size = size;
+        ui.app.pretend_held(&ctx, "lab", State::Away(why.clone()));
+        ui.app.pretend_held(&ctx, &long, State::Needs(why.clone()));
+        ui.app.run(&ctx, Command::ConnectServers);
+        ui.settle();
+        assert_eq!(ui.app.known_servers().len(), 11);
+        for hubs in [vec![], vec![hub("github.com"), hub(&long)]] {
+            ui.app.settings.hubs = hubs;
+            for (adding, busy, keys, trouble) in [(false, false, vec![], None), (true, true, vec![key("id_ed25519"), key(&long)], Some(why.clone()))] {
+                ui.app.dialog = Some(Dialog::Github(crate::hub::Joining { host: long.clone(), adding, keys, busy, trouble }));
+                ui.settle();
+            }
+        }
+        ui.app.dialog = None;
+    }
+}
+
+#[test]
 fn unknown_servers_need_a_yes() {
     let mut ui = Ui::new();
     let text = "The authenticity of host 'lab (10.0.0.7)' can't be established.\nED25519 key fingerprint is SHA256:abc.\nAre you sure you want to continue connecting (yes/no/[fingerprint])? ";

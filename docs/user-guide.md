@@ -8,6 +8,7 @@ Chevron is an editor for R, Python and Rust. You write and run code in it, and c
 - R or Python, if you want to run code. Requests need R as well.
 - Rust, if you want to write a program in it. A scientific app needs R as well. Rust needs no administrator.
 - Git, if you want to work with GitHub
+- An account on a Linux server, if you want to work there
 - Claude Code or GitHub Copilot with an account of your own, if you want to work with an agent
 
 [Run it](../README.md#run-it) in the README says how to install Chevron.
@@ -103,6 +104,43 @@ You don't need a window for each project. They can all be open in this one, and 
 5. To see who works on what, look at the agents' column. It lists the agents of all your projects. Select one to go to its project. In the split screen, the others are behind the arrow above the agents.
 
 To close a project, point at its tab and select the cross. If something isn't saved or still running, Chevron asks first. When you start Chevron the next time, your tabs are there again.
+
+## How to work on a server
+
+Use this when your files or your data are on a Linux server. The code runs there, and you see the results here.
+
+1. At the top right, select the three dots, and then **Connect Servers…**.
+2. Select **Add a Server…** and type its name. If your user name is a different one there, put it in front, such as `ana@server01`.
+3. Type the folder, and leave **Stay connected** switched on. Select **Connect**.
+4. If Chevron asks whether you trust the server, compare the line it shows with the one from your administrators. If it asks for a password, type it.
+
+The folder opens like any other project. When you start Chevron the next time, it connects by itself and your projects on the server are there again.
+
+To see how your servers are doing, open **Connect Servers…** again:
+
+![Four servers with a switch each: one is connected, one can't be reached, and one needs you](images/servers.png)
+
+- “Can't be reached” means that Chevron goes on trying by itself. Often a VPN is switched off.
+- **Needs you** means that the server didn't let you in. Select **Try Now** to enter your password again.
+- To stop staying connected, switch the server off.
+
+Agents, the board and the Git page don't work for projects on a server yet.
+
+## How to connect GitHub
+
+Do this once for each server, such as github.com or the GitHub Enterprise of your organisation. Then you can copy, push and pull without signing in.
+
+1. At the top right, select the three dots, and then **Connect GitHub…**.
+2. Type the server the way it stands in your browser, such as `github.example.org`.
+
+   ![The window Connect GitHub, with the name of a server and two keys of this computer](images/github.png)
+
+3. If the window says that there is no key yet, select **Make a Key…** and choose a passphrase. It may stay empty.
+4. Select **Copy** beside a key, and then **Open the Page for Keys**. Your browser opens.
+5. On that page, select “New SSH key”, type a title such as the name of your computer, paste the key and save it. If you see “Configure SSO” beside the new key, select it and authorise your organisation.
+6. Go back to Chevron and select **Connect**. The window shows the account that answers.
+
+Now **Push** and **Pull** on the Git page use the key, also for projects that you have already.
 
 ## How to turn a problem into a plan
 
@@ -290,6 +328,8 @@ If the numbers differ, the page shows what R has found and what the core has fou
 | A window says that a file “changed on disk” | Another program saved the file after you opened it. Select **Keep My Version** or **Use the One on Disk**. |
 | “Claude Code ended without saying why” | Ask again. Chevron starts it anew and tells it what was said before. |
 | Copilot answers, but it doesn't see your project | Ask the administrators of your organisation to turn on the policies “Copilot CLI” and “MCP servers in Copilot”. |
+| “… does not know the key of this computer yet” in **Connect GitHub** | Follow the steps under [How to connect GitHub](#how-to-connect-github) from **Copy** on. The page for keys must be the one of the same server. |
+| “… did not answer the way GitHub does, or your network does not let SSH through” | Ask your administrators whether SSH is open on that server. Until then, select **Disconnect** if the server is in the list, and Git signs you in through its own window. |
 | Chevron or the computer stopped before you saved | Start Chevron again. It brings your text back. |
 | “The rules do not work” on the page with requests | Read the sentence below it. Often a package for R is missing, or the folder was moved. Then select **Try Again**. |
 | An agent in a terminal needs you, but the dot on its tab isn't amber | Chevron only notices if the agent rings the bell of the terminal. Look for “bell” or “notifications” in the agent's own settings. |

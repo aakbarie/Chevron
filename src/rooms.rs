@@ -25,6 +25,7 @@ use crate::planning::Planning;
 use crate::repo::Repo;
 use crate::running::{Results, Starting};
 use crate::search::Search;
+use crate::server::Spot;
 use crate::session::Session;
 use crate::table::Viewer;
 use crate::team::Near;
@@ -627,6 +628,18 @@ impl App {
         }
     }
 
+    /// A server is back. What is on show from there may be old, or was never read.
+    pub fn refresh_on(&mut self, ctx: &Context, host: &str) {
+        let ids: Vec<u64> = self.rooms.others().into_iter().chain([self.rooms.here]).collect();
+        for id in ids {
+            self.within(id, |app| {
+                if app.host() == Some(host) {
+                    app.check_files(ctx);
+                }
+            });
+        }
+    }
+
     /// Do something in each of them, also in those that nobody has looked at yet.
     pub fn in_every_project(&mut self, mut work: impl FnMut(&mut Self)) {
         let ids: Vec<u64> = self.rooms.all.iter().map(|r| r.id).collect();
@@ -637,28 +650,29 @@ impl App {
 
     // ---- From one day to the next
 
-    /// The folders of all open projects on this computer, and which of them is in front.
-    pub fn open_folders(&self) -> (Vec<String>, usize) {
+    /// The folders of all open projects that can come back by themselves, and which of them is in front. Those are the
+    /// ones on this computer, without a host, and those on servers that Chevron stays connected to.
+    pub fn open_folders(&self) -> (Vec<Spot>, usize) {
         let mut folders = Vec::new();
         let mut front = 0;
         for room in &self.rooms.all {
             let workspace = if room.id == self.rooms.here { &self.workspace } else { &room.workspace };
-            if let Some(w) = workspace.as_ref().filter(|w| w.machine.is_local()) {
+            if let Some(w) = workspace.as_ref().filter(|w| w.machine.host().is_none_or(|h| self.stays_connected(h))) {
                 if room.id == self.rooms.front {
                     front = folders.len();
                 }
-                folders.push(w.root.clone());
+                folders.push(Spot { host: w.machine.host().unwrap_or_default().to_owned(), folder: w.root.clone() });
             }
         }
         (folders, front)
     }
 
     /// Put projects from the last time beside the one that opens in `front`. They only start once somebody looks at them.
-    pub fn let_sleep(&mut self, folders: Vec<String>, before: usize, front: &str) {
-        for (i, root) in folders.into_iter().enumerate() {
+    pub fn let_sleep(&mut self, folders: Vec<(Machine, String)>, before: usize, front: &str) {
+        for (i, (machine, root)) in folders.into_iter().enumerate() {
             let id = self.new_room();
             let Some(mut room) = self.rooms.all.pop() else { return };
-            room.workspace = Some(Workspace::new(Machine::Local, root));
+            room.workspace = Some(Workspace::new(machine, root));
             room.about.asleep = true;
             debug_assert_eq!(room.id, id);
             let end = self.rooms.all.len();

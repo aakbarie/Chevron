@@ -13,6 +13,7 @@ use crate::app::{App, Dialog, Event};
 use crate::board::{self, Board, Item};
 use crate::explorer::name_of;
 use crate::git::{self, Git, Look, Outgoing, Progress, Repository, State, Status};
+use crate::hub::over_ssh;
 use crate::memory::same_path;
 use crate::project::{Draft, Kind};
 use crate::team::together;
@@ -274,7 +275,7 @@ impl App {
     // ---- Things that the user starts
 
     fn git_job(&mut self, ctx: &Context, label: &'static str, act: Act, work: impl FnOnce(Git, String, &Progress) -> Result<String, String> + Send + 'static) {
-        let Some(git) = self.git().filter(|_| self.repo.running.is_none()) else { return };
+        let Some(git) = self.git_out(ctx).filter(|_| self.repo.running.is_none()) else { return };
         let progress = Arc::new(Progress::default());
         self.repo.running = Some((label, progress.clone()));
         self.repo.trouble = None;
@@ -371,6 +372,7 @@ impl App {
             Ok(repository) => repository,
             Err(e) => return self.dialog = Some(Dialog::Publish { address, trouble: Some(e) }),
         };
+        let repository = over_ssh(&self.settings.hubs, &repository).unwrap_or(repository);
         let (Some(git), Some(status)) = (self.git().filter(|_| self.repo.running.is_none()), self.status().cloned()) else { return };
         self.repo.trouble = None;
         self.repo.publishing = Some(address);
@@ -423,7 +425,8 @@ impl App {
     }
 
     pub fn copy_repository(&mut self, ctx: &Context, draft: Draft) {
-        let (Ok(from), Some(git)) = (Repository::parse(&draft.address, &self.usual_host()), self.git()) else { return };
+        let (Ok(from), Some(git)) = (Repository::parse(&draft.address, &self.usual_host()), self.git_out(ctx)) else { return };
+        let from = over_ssh(&self.settings.hubs, &from).unwrap_or(from);
         self.copy_from(ctx, git, draft, from);
     }
 

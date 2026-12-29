@@ -391,7 +391,7 @@ pub fn copying(app: &App, ui: &mut Ui, look: &Colours) -> Reaction {
     ui.add_space(8.0);
     small(ui, text, look.soft);
     ui.add_space(4.0);
-    small(ui, "If you have to sign in, Git opens a window of its own.", look.soft);
+    small(ui, if copying.from.is_over_ssh() { "Git uses the SSH key of this computer." } else { "If you have to sign in, Git opens a window of its own." }, look.soft);
     let stop: Action = Box::new(|app, _| {
         app.stop_git();
         app.dialog = Some(Dialog::Copying);

@@ -17,6 +17,7 @@ use crate::integrations_view;
 use crate::overview_view;
 use crate::requests_view;
 use crate::server_view;
+use crate::steady_view;
 use crate::services_view;
 use crate::connect_view;
 use crate::planner_view;
@@ -27,6 +28,7 @@ use crate::chain_view;
 use crate::guide_view;
 use crate::help::{Step, Tongue};
 use crate::help_view;
+use crate::hub_view;
 use crate::history_view;
 use crate::document::{Document, file_name};
 use crate::editing;
@@ -344,6 +346,8 @@ fn top(app: &mut App, ui: &mut Ui, files_shown: bool, agents_shown: bool) {
                 None,
                 Some(Command::AskAgent),
                 Some(Command::ConnectAgents),
+                Some(Command::ConnectServers),
+                Some(Command::ConnectGithub),
                 Some(Command::ShowHistory),
                 Some(Command::ShowIntegrations),
                 Some(Command::NewNote),
@@ -743,9 +747,10 @@ fn files(app: &mut App, ui: &mut Ui) {
 
         if let Some(host) = app.host() {
             let (line, response) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
-            let text = format!("On {host}");
+            let away = app.is_cut_off(host);
+            let text = if away { format!("On {host}  ·  not connected") } else { format!("On {host}") };
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &text));
-            ui.painter().circle_filled(pos2(line.left() + 22.0, line.top() + 6.0), 3.0, look.accent);
+            ui.painter().circle_filled(pos2(line.left() + 22.0, line.top() + 6.0), 3.0, if away { look.faint } else { look.accent });
             theme::write(ui.painter(), pos2(line.left() + 32.0, line.top() + 6.0), &text, theme::body(12.0), look.soft, line.width() - 44.0);
             response.on_hover_text(format!("This folder is on a server: {root}"));
         } else if app.is_shared(&root) {
@@ -1220,7 +1225,7 @@ fn dialog(app: &mut App, ctx: &Context) {
     let frame = Frame::NONE.fill(look.card).stroke(Stroke::new(1.0, look.line)).corner_radius(16.0).inner_margin(24.0).shadow(shadow);
     let dimmed = Color32::from_black_alpha(if ctx.theme() == egui::Theme::Dark { 130 } else { 60 });
     let response = Modal::new(Id::unique("dialog")).frame(frame).backdrop_color(dimmed).show(ctx, |ui| {
-        let width = if matches!(dialog, Dialog::Project(_) | Dialog::Share(_) | Dialog::Deploy | Dialog::Left(_) | Dialog::Agents | Dialog::AskWho { .. } | Dialog::Wish(_) | Dialog::Card(_) | Dialog::Push(_) | Dialog::Adding(_) | Dialog::Sending(_) | Dialog::Integration(_) | Dialog::Packing(_) | Dialog::Picture(_) | Dialog::CodeHelp { .. }) { 560.0f32 } else { 440.0 };
+        let width = if matches!(dialog, Dialog::Project(_) | Dialog::Share(_) | Dialog::Deploy | Dialog::Left(_) | Dialog::Agents | Dialog::Servers | Dialog::Github(_) | Dialog::AskWho { .. } | Dialog::Wish(_) | Dialog::Card(_) | Dialog::Push(_) | Dialog::Adding(_) | Dialog::Sending(_) | Dialog::Integration(_) | Dialog::Packing(_) | Dialog::Picture(_) | Dialog::CodeHelp { .. }) { 560.0f32 } else { 440.0 };
         ui.set_width(width.min(ctx.content_rect().width() - 80.0).max(0.0));
         let heading = |ui: &mut Ui, title: &str, text: &str| {
             ui.label(RichText::new(title).font(theme::strong(17.0)));
@@ -1495,6 +1500,16 @@ fn dialog(app: &mut App, ctx: &Context) {
                 Reaction::Close => cancel = true,
                 Reaction::Do(act) => action = Some(act),
             },
+            Dialog::Servers => match steady_view::sheet(app, ui, look) {
+                Reaction::Nothing => {}
+                Reaction::Close => cancel = true,
+                Reaction::Do(act) => action = Some(act),
+            },
+            Dialog::Github(joining) => match hub_view::sheet(app, ui, look, joining) {
+                Reaction::Nothing => {}
+                Reaction::Close => cancel = true,
+                Reaction::Do(act) => action = Some(act),
+            },
             Dialog::SaveThere { id, path } => match server_view::save_there(app, ui, look, *id, path) {
                 Reaction::Nothing => {}
                 Reaction::Close => cancel = true,
@@ -1620,6 +1635,8 @@ fn dialog(app: &mut App, ctx: &Context) {
         terminal.focus = true;
     } else if matches!(dialog, Dialog::Server(_)) {
         app.stop_connecting();
+    } else if matches!(dialog, Dialog::Github(_)) {
+        app.leave_github();
     } else if let Dialog::SaveThere { id, .. } = dialog {
         app.save_no_more(id);
         app.activate(id);

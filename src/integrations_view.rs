@@ -182,8 +182,23 @@ fn services(app: &App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) {
     if service_line(ui, look, "Agent on a Server", "Gets tasks from the board, and speaks A2A", "Add") {
         actions.push(Box::new(|app, _| app.meet_agent()));
     }
-    ui.add_space(8.0);
-    small(ui, "GitHub is not in this list. Git signs in there by itself, and keeps that key on its own.", look.soft);
+    let end = match app.settings.hubs.as_slice() {
+        [] => "Connect".to_owned(),
+        [one] => format!("{} as {}", one.host, one.account),
+        all => plural(all.len(), "server"),
+    };
+    if service_line(ui, look, "GitHub", "Copy, push and pull with this computer's SSH key", &end) {
+        actions.push(Box::new(|app, _| app.offer_github()));
+    }
+    let on = app.settings.steady.iter().filter(|h| !app.is_cut_off(h)).count();
+    let end = match (on, app.settings.steady.len()) {
+        (_, 0) => "Connect".to_owned(),
+        (on, all) if on == all => format!("{} connected", plural(on, "server")),
+        (on, all) => format!("{on} of {} connected", plural(all, "server")),
+    };
+    if service_line(ui, look, "Servers", "Folders, R and Python on Linux, over SSH", &end) {
+        actions.push(Box::new(|app, _| app.offer_servers()));
+    }
 }
 
 fn about_agents(ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) {

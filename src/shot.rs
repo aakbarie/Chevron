@@ -1099,6 +1099,68 @@ const SCENES: &[(&str, Step, f64)] = &[
         app.settings.servers = vec![Spot { host: "server01".into(), folder: "/srv/projects/flu-watch".into() }, Spot { host: "server02".into(), folder: "/srv/projects/air-quality".into() }];
         app.run(ctx, Command::CloseFolder);
     }, 0.9),
+    // The user guide shows two of these, so a page is behind them and not the list with folders of this computer.
+    ("K8-connect-servers", |app, ctx| {
+        app.open_folder(ctx, in_demo("Apps/Flu Watch"));
+        app.open(ctx, in_demo("Apps/Flu Watch/R/plot_weeks.R"));
+        app.settings.steady = vec!["server01".into(), "gpu-box".into(), "server02".into()];
+        app.keep_servers(ctx);
+        app.servers.names = vec!["connect-test".into()];
+        app.dialog = Some(Dialog::Servers);
+    }, 2.5),
+    ("K8a-some-need-you", |app, ctx| {
+        app.pretend_held(ctx, "gpu-box", crate::steady::State::Away("ssh: connect to host gpu-box port 22: Connection timed out".into()));
+        app.pretend_held(ctx, "server02", crate::steady::State::Needs("ana@server02: Permission denied (publickey,password).".into()));
+    }, 0.8),
+    ("K8b-servers-in-dark", |app, ctx| app.run(ctx, Command::DarkAppearance), 0.8),
+    ("K9-add-a-server", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        app.offer_folder_on(None);
+    }, 0.8),
+    ("KA-connect-github", |app, _| {
+        app.settings.hubs.clear();
+        app.dialog = Some(Dialog::Github(crate::hub::Joining { host: "github.example.org".into(), keys: made_up_keys(), ..Default::default() }));
+    }, 0.8),
+    ("KB-key-not-known", |app, ctx| {
+        app.hubs.pretend = Some(|hub| if hub.host == "github.com" { Ok("ana-reyes".into()) } else { Err(format!("git@{}: Permission denied (publickey).", hub.host)) });
+        let Some(Dialog::Github(joining)) = app.dialog.take() else { return };
+        app.join_github(ctx, joining);
+    }, 0.9),
+    ("KC-no-key-yet", |app, _| app.dialog = Some(Dialog::Github(crate::hub::Joining { host: "github.example.org".into(), ..Default::default() })), 0.8),
+    ("KD-new-passphrase", |app, ctx| {
+        let (reply, _) = std::sync::mpsc::channel();
+        let question = Question::new("+1@new-key".into(), "", "Enter passphrase for \"C:\\Users\\ana/.ssh/id_ed25519\" (empty for no passphrase): ".into(), reply);
+        app.server_happened(ctx, crate::server::Happened::Asked(question));
+    }, 0.8),
+    ("KE-github-connected", |app, ctx| {
+        app.answer_ssh(Some(String::new()));
+        app.hubs.pretend = Some(|_| Ok("ana-reyes".into()));
+        for host in ["github.com", "github.example.org"] {
+            app.settings.hubs.push(crate::hub::Hub { host: host.into(), user: "git".into(), account: "ana-reyes".into() });
+        }
+        app.run(ctx, Command::ConnectGithub);
+    }, 0.8),
+    ("KF-github-in-a-small-window", |app, ctx| {
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(720.0, 460.0)));
+        app.dialog = Some(Dialog::Github(crate::hub::Joining { host: "github.example.org".into(), adding: true, keys: made_up_keys(), ..Default::default() }));
+    }, 0.9),
+    ("KG-servers-in-a-small-window", |app, ctx| app.run(ctx, Command::ConnectServers), 0.8),
+    ("KH-both-on-the-page", |app, ctx| {
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1280.0, 860.0)));
+        app.dialog = None;
+        app.run(ctx, Command::ShowIntegrations);
+    }, 1.0),
+    ("KI-servers-put-away", |app, ctx| {
+        app.run(ctx, Command::ShowIntegrations);
+        for host in std::mem::take(&mut app.settings.steady) {
+            app.servers.lines.retain(|l| l.host != host);
+        }
+        app.settings.hubs.clear();
+        app.settings.github = None;
+        app.hubs.pretend = None;
+        app.docs.clear();
+        app.active = None;
+    }, 0.5),
     ("L0-breakpoints", |app, ctx| {
         demo_scripts();
         app.run(ctx, Command::LightAppearance);
@@ -2072,6 +2134,10 @@ fn propose(app: &mut App, ctx: &Context, name: &str, text: &str) {
     let what = What::File { name: name.into(), text: text.into() };
     let letter = Letter { id: format!("0000000001-{}-{name}", task.token), agent: task.who.name().into(), by: Some(task.token.clone()), root: task.root.clone(), why: String::new(), task: None, what, answer: Answer::Waiting, checks: None };
     app.receive(ctx, vec![letter]);
+}
+
+fn made_up_keys() -> Vec<crate::hub::Key> {
+    [("id_ed25519", "Ed25519"), ("id_rsa", "RSA")].map(|(name, kind)| crate::hub::Key { name: name.into(), kind, line: "made up".into() }).into()
 }
 
 /// A pretend language server for the small project.
