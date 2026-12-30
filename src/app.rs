@@ -369,9 +369,8 @@ pub enum Event {
     /// What the rules answered.
     Requested { id: String, work: requests::Work, result: Result<serde_json::Value, String> },
     RequestPlaced { id: String, root: String, result: Result<Vec<String>, String> },
-    /// What was agreed for a request is in a project, or is listed for Slipway there.
+    /// What was agreed for a request is in a project.
     Delivered { id: String, root: String, result: Result<(), String> },
-    ListedForSlipway { root: String, result: Result<(), String> },
     /// A task of any project is in another column now.
     Moved(Result<(), String>),
     Services(services::Happened),
@@ -397,7 +396,7 @@ impl Event {
             self,
             Self::Places(_) | Self::Browsed { .. } | Self::Previewed { .. } | Self::Worked { .. } | Self::Team { .. } | Self::Past(_) | Self::WrittenDown(_) | Self::Mail(_)
                 | Self::Opened { .. } | Self::Checked(_) | Self::Links(_) | Self::Linked { .. } | Self::BoardTouched(_) | Self::Boards { .. } | Self::BoardsTouched | Self::RulesFound(_)
-                | Self::RulesChosen(_) | Self::RequestsRead(_) | Self::RequestsTouched | Self::Requested { .. } | Self::Delivered { .. } | Self::ListedForSlipway { .. } | Self::Moved(_)
+                | Self::RulesChosen(_) | Self::RequestsRead(_) | Self::RequestsTouched | Self::Requested { .. } | Self::Delivered { .. } | Self::Moved(_)
                 | Self::Services(_) | Self::Keys(_) | Self::Errand(_) | Self::Server(_) | Self::Learned { .. } | Self::Projects(_) | Self::Searched { .. }
         )
     }
@@ -766,7 +765,6 @@ impl App {
             Event::Requested { id, work, result } => self.finish_asking(ctx, id, work, result),
             Event::RequestPlaced { id, root, result } => self.finish_placing(ctx, id, root, result),
             Event::Delivered { id, root, result } => self.finish_delivering_agreed(ctx, &id, &root, result),
-            Event::ListedForSlipway { root, result } => self.show_delivered(ctx, &root, result),
             Event::BoardsTouched => {}
             Event::Moved(result) => self.finish_moving(ctx, result),
             Event::Services(what) => self.service_answered(ctx, what),

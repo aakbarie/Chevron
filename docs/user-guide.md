@@ -584,12 +584,12 @@ To close a project, point at its tab and select the cross. If something isn't sa
 
 Use this when somebody needs something new and nobody has written down yet what it has to do. It takes three roles: one person asks, another one decides, and somebody builds it.
 
-This needs R, and the folder of [req_auto](https://github.com/aakbarie/req_auto) with the questions of your organization. If you don't have it, ask the people who gave you Chevron.
+This needs R, and a folder with the questions and rules of your organization. That folder isn't part of Chevron. If you don't have it, ask the people who gave you Chevron.
 
 ### Choose the folder, the first time only
 
 1. On the left, select **Requests**.
-2. Select **Choose Folder…**, and choose the folder of req_auto.
+2. Select **Choose Folder…**, and choose the folder with the rules.
 3. Select **Use This Folder**. The list of requests opens.
 
 ### Ask for something
@@ -644,7 +644,7 @@ If the request changes something that was approved before, look at **Earlier Req
 2. On the left, select **Requests**, and then the request.
 3. Select the blue button with the name of your project. The board opens with the new tasks.
 
-What was approved is in the project now too, in the folder `delivery`. Leave that file as it is, because the app is checked against it before a release. If your organization uses Slipway for releases, select **List It for Slipway** under **Before a Release**.
+What was approved is in the project now too, in the folder `delivery`. Leave that file as it is, so that the app can be checked against it before a release. **Before a Release**, on the page of the request, says whether it is still the approved one, and can put it back.
 
 To change something that is approved, select **Ask for a Change**.
 

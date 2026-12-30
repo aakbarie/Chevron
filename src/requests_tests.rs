@@ -1,5 +1,6 @@
 use super::*;
 use crate::board::{self, Board, Kind, State};
+use crate::delivery;
 use crate::machine::tests::TempDir;
 use crate::spec;
 
@@ -502,13 +503,24 @@ fn what_is_not_finished_survives() {
     assert_eq!(next.unfinished, Unfinished::default());
 }
 
-/// A copy of the real rules, without a model, so that this takes a moment and says the same each time.
+/// Switches the model off, whatever the settings of the rules are called.
+const WITHOUT_A_MODEL: &str = r#"
+local({
+  name <- ls(globalenv(), pattern = "_config$")
+  before <- get(name, envir = globalenv())
+  assign(name, function(...) utils::modifyList(before(...), list(llm_enabled = FALSE, embed_model = "")), envir = globalenv())
+})
+"#;
+
+/// A copy of the rules in the folder CHEVRON_TEST_RULES, without a model, so that this takes a moment and says the same
+/// each time.
 pub fn real_rules(to: &Path) {
-    let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("../req_auto");
+    let from = PathBuf::from(std::env::var_os("CHEVRON_TEST_RULES").expect("set CHEVRON_TEST_RULES to a folder with rules"));
     for part in ["R", "config"] {
         copy(&from.join(part), &to.join(part));
     }
-    fs::write(to.join(".env"), "REQAUTO_LLM_ENABLED=0\nREQAUTO_EMBED_MODEL=\n").unwrap();
+    // Read after all the others, whose names are ordinary words.
+    fs::write(to.join("R/zzz_without_a_model.R"), WITHOUT_A_MODEL).unwrap();
 }
 
 /// Nothing real is ever touched.
@@ -521,7 +533,7 @@ fn copy(from: &Path, to: &Path) {
 }
 
 #[test]
-#[ignore = "starts the installed R with the rules in ../req_auto"]
+#[ignore = "starts the installed R with the rules in CHEVRON_TEST_RULES"]
 fn the_real_rules() {
     let dir = TempDir::new();
     real_rules(&dir.0.join("rules"));
@@ -530,7 +542,8 @@ fn the_real_rules() {
     let r = session::find(Language::R, "").first().expect("R is installed").clone();
     let ask = asker(r, root.clone(), dir.0.join("run"));
     let office = Office::parse(&ask(&json!({"verb": "about"})).unwrap());
-    assert_eq!((office.questions.len(), office.drafter().as_str()), (20, "The model is switched off, so fixed rules draft the requirements."));
+    assert!(!office.questions.is_empty());
+    assert_eq!(office.drafter(), "The model is switched off, so fixed rules draft the requirements.");
 
     let mut form = Form { requester: "Alex Morgan".into(), problem: "Our weekly report has no languages in it — café. Somebody copies them in by hand every Monday, and mistakes slip in.".into(), wishlist: "I wish the report had each caller's language in it.".into(), ..Default::default() };
     for question in &office.questions {
@@ -544,7 +557,7 @@ fn the_real_rules() {
     assert_eq!(form.first_problem(&office), None);
     let submit = |form: &Form| ask(&json!({"verb": "submit", "requester": form.requester, "problem": form.problem, "wishlist": form.wishlist, "answers": form.answers, "follows": form.follows})).unwrap();
     let wrong = submit(&Form { requester: " ".into(), answers: BTreeMap::new(), ..form.clone() });
-    assert!(wrong["wrong"]["problem"].is_array() && wrong["wrong"]["Q1"].is_array() && wrong["id"].is_null());
+    assert!(wrong["wrong"]["problem"].is_array() && wrong["wrong"][&office.questions[0].id].is_array() && wrong["id"].is_null());
     let id = text(&submit(&form)["id"]);
     let read = || Shelf::load(&office.data, &Shelf::default()).all[0].clone();
     assert_eq!((read().status, read().problem.as_str()), (Status::Drafting, form.problem.as_str()));
@@ -663,14 +676,15 @@ fn the_real_rules() {
     assert_eq!(Shelf::load(&office.data, &Shelf::default()).all.iter().find(|r| r.id == later).unwrap().replaces, [ended]);
     deliver(&later).unwrap();
     assert!(!tests().contains("3271") && fs::read_to_string(Path::new(&project).join(delivery::tests_for(&later))).unwrap().contains("3300"), "a replaced example would fail for ever");
-    fs::write(Path::new(&project).join(delivery::SETTINGS), "[app]\nname = \"calls\"\nmode = \"shiny\"\n").unwrap();
     let shelf = Requests { shelf: Shelf::load(&office.data, &Shelf::default()), ..Default::default() };
     let both: Vec<String> = shelf.agreed(&later).iter().map(|r| r.id.clone()).collect();
     assert_eq!(both, [later.clone(), id.clone()]);
-    delivery::list(&project, &both).unwrap();
     assert_eq!(delivery::Delivery::load(&project).files.len(), 2);
     // Somebody changed what the person who asked had said.
     let file = Path::new(&office.data).join(format!("{id}.json"));
     fs::write(&file, fs::read_to_string(&file).unwrap().replace("every Monday", "every Friday")).unwrap();
     assert!(ask(&json!({"verb": "note", "id": id, "event": "x", "who": "x", "detail": "x"})).unwrap_err().contains("were changed"));
+    // With two functions for the settings, nobody knows which one counts.
+    fs::write(dir.0.join("rules/R/zzzz_second.R"), "second_config <- function(folder) list()\n").unwrap();
+    assert!(ask(&json!({"verb": "about"})).unwrap_err().contains("They have 2."));
 }

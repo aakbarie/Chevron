@@ -2,8 +2,8 @@
 //!
 //! Which questions there are, how requirements are drafted and who may approve them is up to the organization. All of
 //! that is written in R, in a folder of its own, and `assets/run/chevron_requests.R` does what is asked for by those
-//! rules. Chevron reads the files with the requests by itself, but only the rules ever write them. So the app for the
-//! browser and this page can work with the same requests.
+//! rules. Chevron reads the files with the requests by itself, but only the rules ever write them. So other
+//! programs with the same rules can work with the same requests.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
@@ -22,7 +22,7 @@ use crate::agreed::Check;
 use crate::app::{App, Dialog, Event};
 use crate::board::Item;
 use crate::checks::is_key;
-use crate::delivery::{self, Papers};
+use crate::delivery::Papers;
 use crate::explorer::name_of;
 use crate::handover;
 use crate::machine::hidden;
@@ -723,7 +723,7 @@ pub struct Setup {
 
 impl Setup {
     fn of(root: String) -> Self {
-        let trouble = (!has_rules(&root)).then(|| format!("There are no rules for requests in {}. Choose the folder of req_auto.", name_of(&root)));
+        let trouble = (!has_rules(&root)).then(|| format!("There are no rules for requests in {}. Choose the folder with the rules of your organization.", name_of(&root)));
         let programs = if trouble.is_none() { session::find(Language::R, &root) } else { Vec::new() };
         Self { root, programs, chosen: 0, trouble }
     }
@@ -749,9 +749,9 @@ fn asker(program: String, root: String, scripts: PathBuf) -> Ask {
             fs::create_dir_all(&scripts).and_then(|()| fs::write(&script, contents)).map_err(problem)?;
         }
         let mut command = Command::new(&program);
-        // The app for the browser finds its settings in the files that R reads at its start, so they are read here too.
+        // The rules can have settings in the files that R reads at its start, so it reads them here too.
         command.args(["--no-echo", "--no-restore", "--no-save"]).arg(format!("--file={}", script.display())).current_dir(&root);
-        for (name, _) in std::env::vars_os().filter(|(name, _)| name.to_str().is_some_and(|n| is_key(n) && !n.starts_with("REQAUTO_"))) {
+        for (name, _) in std::env::vars_os().filter(|(name, _)| name.to_str().is_some_and(is_key)) {
             command.env_remove(name);
         }
         let mut child = hidden(&mut command).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(problem)?;
@@ -844,7 +844,7 @@ impl Requests {
         self.shelf.all.iter().find(|r| r.id == id)
     }
 
-    /// This request and the earlier ones that it changes, as far as something was agreed for them that Slipway can check.
+    /// This request and the earlier ones that it changes, as far as a file says what was agreed for them.
     pub fn agreed(&self, id: &str) -> Vec<&Arc<Request>> {
         let mut out: Vec<&Arc<Request>> = Vec::new();
         let mut next = self.get(id);
@@ -920,7 +920,7 @@ impl App {
         self.requests.watched.lock().unwrap().clear();
     }
 
-    /// Notice what the app for the browser does, and how far drafting is, while the page is on show.
+    /// Notice what others change, and how far drafting is, while the page is on show.
     pub fn watch_requests(&self, ctx: &Context) {
         let watched = self.requests.watched.clone();
         let mut seen = (String::new(), Vec::new());
@@ -1241,7 +1241,7 @@ impl App {
         }
     }
 
-    // ---- What was agreed, for Slipway
+    // ---- What was agreed, in the project
 
     /// Put what was agreed for a request into the project that it is built in. A file that says something else stays
     /// there, unless the user wants the approved one `again`.
@@ -1261,20 +1261,9 @@ impl App {
         });
     }
 
+    /// Show what is in the project now, on the page and among its files.
     pub fn finish_delivering_agreed(&mut self, ctx: &Context, id: &str, root: &str, result: Result<(), String>) {
         self.requests.working.retain(|(i, w)| (i.as_str(), *w) != (id, Work::Deliver));
-        self.show_delivered(ctx, root, result);
-    }
-
-    /// List a request in the settings for Slipway, together with the earlier ones that it changes.
-    pub fn list_request(&mut self, ctx: &Context, id: &str, root: &str) {
-        let ids: Vec<String> = self.requests.agreed(id).iter().map(|r| r.id.clone()).collect();
-        let root = root.to_owned();
-        self.job(ctx, move || Event::ListedForSlipway { result: delivery::list(&root, &ids), root });
-    }
-
-    /// What is in the project now, on the page and among its files.
-    pub fn show_delivered(&mut self, ctx: &Context, root: &str, result: Result<(), String>) {
         if let Err(e) = result {
             self.fail(ctx, e);
         }

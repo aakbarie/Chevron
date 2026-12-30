@@ -1386,7 +1386,7 @@ const SCENES: &[(&str, Step, f64)] = &[
     ("U0b-requests-start", |app, ctx| app.show_requests(ctx), 0.8),
     ("U1-requests", |app, ctx| {
         app.requests.ask = Some(Arc::new(pretend_rules));
-        app.settings.requests = Some("/Users/sam/Projects/req_auto".into());
+        app.settings.requests = Some("/Users/sam/Projects/request-rules".into());
         app.show_requests(ctx);
     }, 1.2),
     ("U2-request-problem", |app, _| {
@@ -1475,11 +1475,6 @@ const SCENES: &[(&str, Step, f64)] = &[
         app.place_request(ctx, "RQ-20270111-140500-7be2");
     }, 1.5),
     ("UA-request-tasks", |app, ctx| app.show_requests(ctx), 1.2),
-    ("UA2-request-release", |app, ctx| {
-        let text = "[app]\nname = \"visit-report\"\nmode = \"shiny\"\n";
-        std::fs::write(PathBuf::from(in_demo("Requests/Projects/Visit Report")).join("slipway.toml"), text).expect("the demo can be written");
-        app.show_requests(ctx);
-    }, 1.2),
     ("UB-card-meets", |app, ctx| app.open_board_of(ctx, in_demo("Requests/Projects/Visit Report"), Some("VR-3".into())), 1.2),
     ("UC-requests-dark", |app, ctx| {
         app.dialog = None;

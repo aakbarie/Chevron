@@ -67,7 +67,7 @@ fn offer(app: &mut App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) {
         ("What agents see", "For each task, the few passages that fit it, and a list of your projects. With most agents, that leaves this computer. You always see what was shared."),
         ("What is never read", "Data files, the output of notebooks, and anything listed in .gitignore. Passwords, Social Security numbers, dates of birth and medical record numbers are taken out where they can be recognised. Names cannot be."),
         ("What you control", "Every project has a switch. Turn it off, and agents see nothing of it."),
-        ("Where it lives", "Your notes are ordinary Markdown files, the kind that Obsidian and Nevisel use. The search runs on this computer."),
+        ("Where it lives", "Your notes are ordinary Markdown files, the kind that Obsidian uses. The search runs on this computer."),
     ] {
         let left = ui.cursor().min;
         ui.painter().hline(left.x..=left.x + ui.available_width(), left.y, Stroke::new(1.0, look.line));
