@@ -6973,13 +6973,7 @@ fn what_was_agreed_goes_into_the_project() {
         ui.settle();
     };
     look(&mut ui, ASKED);
-    assert!(ui.sees_part("the project needs a slipway.toml"), "{:?}", ui.nodes);
-    ui.make("Projects/Weekly Report/slipway.toml", "# Ours\n[app]\nname = \"weekly\"\nmode = \"shiny\"\n");
-    look(&mut ui, ASKED);
-    assert!(ui.sees_part("slipway.toml doesn't list the request yet") && ui.sees_part("Update Slipway first."));
-    ui.click_below("List It for Slipway");
-    assert_eq!(ui.disk("Projects/Weekly Report/slipway.toml"), format!("# Ours\n[app]\nname = \"weekly\"\nmode = \"shiny\"\n\n[release]\nrequests = [\"{ASKED}\"]\n"));
-    assert!(ui.sees_part("slipway.toml lists the request") && !ui.sees("List It for Slipway"));
+    assert!(ui.sees("Before a Release") && ui.sees_part("just as it was approved"), "{:?}", ui.nodes);
 
     // Somebody changed it, and then somebody deleted it.
     ui.make(&file, "{}");
@@ -6990,22 +6984,19 @@ fn what_was_agreed_goes_into_the_project() {
     fs::remove_file(ui.dir.0.join(&file)).unwrap();
     look(&mut ui, ASKED);
     ui.click_below("Add the Approved File");
-    assert!(ui.disk(&file) == approved && ui.sees_part("slipway.toml lists the request"));
+    assert!(ui.disk(&file) == approved && ui.sees_part("just as it was approved"));
 
-    // A change to it needs the files of both, and Slipway has to know both.
+    // A change to it needs the files of both.
     rules.put(&agreed(LATER, Some(ASKED)));
     look(&mut ui, LATER);
     ui.app.requests.name = Some("Later".into());
     ui.click_below("Put on the Board of Weekly Report");
     look(&mut ui, LATER);
     assert!(ui.disk(&format!("Projects/Weekly Report/delivery/{LATER}.json")).contains(LATER));
-    ui.click_below("List It for Slipway");
-    assert!(ui.disk("Projects/Weekly Report/slipway.toml").contains(&format!("requests = [\"{ASKED}\", \"{LATER}\"]")));
-
-    // Slipway would refuse an app of another kind because of the files.
-    ui.make("Projects/Weekly Report/slipway.toml", "[app]\nname = \"weekly\"\nmode = \"python\"\n");
-    look(&mut ui, ASKED);
-    assert!(ui.sees_part("only in Shiny and Plumber apps so far"));
+    assert!(ui.disk(&file) == approved && ui.sees_part("just as it was approved"));
+    fs::remove_file(ui.dir.0.join(&file)).unwrap();
+    look(&mut ui, LATER);
+    assert!(ui.sees("Add the Approved File"), "the earlier one counts as well");
 }
 
 #[test]
@@ -7228,7 +7219,7 @@ fn nothing_runs_in_a_folder_before_the_user_agrees() {
 }
 
 #[test]
-#[ignore = "starts the installed R with the rules in ../req_auto"]
+#[ignore = "starts the installed R with the rules in CHEVRON_TEST_RULES"]
 fn the_real_rules_in_the_window() {
     let mut ui = Ui::empty();
     crate::requests::tests::real_rules(&ui.dir.0.join("Rules"));

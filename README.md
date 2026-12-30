@@ -413,7 +413,9 @@ Any other agent that speaks MCP can start `chevron mcp <folder>`. Without a fold
 
 **Requests** (Ctrl+Shift+R) is where work begins. Somebody describes a problem, requirements are drafted from that, the business owner decides about each one, and what is approved becomes tasks on a [board](#board).
 
-The questions and the rules for drafting and approving are not part of Chevron. They are written in R, in the folder of [req_auto](https://github.com/aakbarie/req_auto). Its app for the browser goes on working, and both use the same requests. The first time, choose that folder and the R that runs it. Chevron starts nothing in it before you agree.
+The questions and the rules for drafting and approving are not part of Chevron, because every organization has its own. They are written in R, in a folder that you choose the first time, together with the R that runs it. Chevron starts nothing in it before you agree. Without such a folder, only this page has nothing to show.
+
+**What the folder needs:** the questions in `config`, and the rules in `R`, with at least `instrument.R`, `storage.R`, `review.R` and `plan.R`. [chevron_requests.R](assets/run/chevron_requests.R) shows which functions Chevron calls. One of them reads the settings, and its name ends in `_config`. Keys in your environment variables are not passed on. If your model needs one, put it into an `.Renviron` file, which R reads by itself.
 
 1. **Ask.** There is one question on each page. **Finish Later** keeps what you wrote on this computer.
 2. **Draft.** A model on this computer writes the requirements. Without one, fixed rules do, and the page says so.
@@ -426,13 +428,12 @@ The questions and the rules for drafting and approving are not part of Chevron. 
 
 | File | For | What is in it |
 | --- | --- | --- |
-| `delivery/<request>.json` | Slipway, which checks the app before a release | The approved requirements with all checks, byte for byte as they were approved |
+| `delivery/<request>.json` | Whoever checks the app before a release, or a program that does | The approved requirements with all checks, byte for byte as they were approved |
 | `tests/testthat/test-agreed-<request>.R` | Agents and developers | The examples that agents may see, as tests |
 
 - If the request changes earlier ones, their files come along, because their checks still count. Examples that no longer count leave the tests.
-- The page of the request says whether the approved file is there and unchanged, and can put it back. If the project has a `slipway.toml`, **List It for Slipway** adds the request to it and leaves the rest as it is. Do that only if your Slipway knows the setting `requests`: an older one refuses the app because of it.
-- Slipway checks only Shiny and Plumber apps in this way. If `slipway.toml` names another kind of app, Chevron leaves the files out, because Slipway would refuse the app.
-- An older req_auto has no such file. Then only the tasks go into the project.
+- The page of the request says whether the approved file is there and unchanged, and can put it back. Chevron doesn't check the app against it.
+- If your rules write no such file, only the tasks go into the project.
 
 **What is approved stays as it is.** To change something, press **Ask for a Change**. That is a new request, which names the old one.
 
@@ -445,19 +446,19 @@ The questions and the rules for drafting and approving are not part of Chevron. 
 - An approval is refused if a requirement has no check, if it quotes or names the person who asked, or if an example contradicts one that still counts. The reason stays on the page.
 - If somebody else changes a requirement while you work on it, Chevron keeps what you wrote and asks which of the two you want.
 
-An older req_auto has no checks. Then the page only shows what was drafted.
+If your rules have no checks, the page only shows what was drafted.
 
-**What agents see:** the name, the tasks, the approved and rejected requirements with their notes, and the open questions. They don't get the request itself, or an example that is meant to stay hidden from them. No agent in Chevron can read `delivery/<request>.json`, no test that Chevron starts for an agent gets a copy of it, and proposals to change it or the agreed tests are refused. Chevron leaves out a summary, a rejected requirement, a note or a question that quotes or names the person who asked. An approved requirement stays word for word, though. With an older req_auto, nothing stops you from approving one that quotes somebody, so reword it before you approve.
+**What agents see:** the name, the tasks, the approved and rejected requirements with their notes, and the open questions. They don't get the request itself, or an example that is meant to stay hidden from them. No agent in Chevron can read `delivery/<request>.json`, no test that Chevron starts for an agent gets a copy of it, and proposals to change it or the agreed tests are refused. Chevron leaves out a summary, a rejected requirement, a note or a question that quotes or names the person who asked. An approved requirement stays word for word, though. If your rules don't refuse one that quotes somebody, reword it before you approve.
 
 **Limits:**
 
 - Names are typed and not checked. On one computer, one person could ask and approve under two names.
 - The rules run with your rights, like any other R code. Chevron doesn't let them use a model on another computer, but it can't see what else the code in that folder does.
 - Hidden examples are hidden by Chevron, and not by the file. An agent that works in a terminal can open it like any other file. So could a test that an agent wrote, because tests run with your rights. Look at what new tests read before you run them.
-- There is no lock on the files. If the browser and Chevron save the same request within the same moment, the later one wins.
-- Requests are files in the data folder of req_auto. Chevron doesn't send them to anyone and doesn't make copies.
+- There is no lock on the files. If two people or programs save the same request within the same moment, the later one wins.
+- Requests are files in the data folder that the rules name. Chevron doesn't send them to anyone and doesn't make copies.
 
-**How far this is tested:** with the R rules of req_auto on macOS 27, also those with checks, and with made-up requests. The real rules read typed checks, and find the same earlier ones as Chevron. Slipway's own code read the files of such a request and accepted them, but no app has gone through a whole release with them yet. One of them was drafted and planned by a 9B model on the same Mac, which took about two and a half minutes. Nobody has used it for a real request yet, and it has not been tried on Windows or Linux.
+**How far this is tested:** with the R rules of one organization on macOS 27, also those with checks, and with made-up requests. These rules read typed checks, and find the same earlier ones as Chevron. One of the requests was drafted and planned by a 9B model on the same Mac, which took about two and a half minutes. Nobody has used it for a real request yet, and it has not been tried on Windows or Linux.
 
 ## Board
 
@@ -766,7 +767,7 @@ Chevron finds all of this in the folders of R and Python, and starts neither. It
 
 What you learn in one project helps with the next. Chevron reads your projects and your notes. When you give an agent a task, it adds the few passages that fit. It is off until you turn it on.
 
-**Notes** are ordinary Markdown files in one folder, which can be an Obsidian vault or notes saved from Nevisel.
+**Notes** are ordinary Markdown files in one folder, which can be an Obsidian vault.
 
 - `[[Name]]` links to another note or to a project. Type `[[` to choose from a list.
 - `#tag` groups notes. Opening a tag shows its notes.
@@ -823,7 +824,7 @@ The Git tests need Git. They use settings and folders of their own, and no netwo
 
 Tests that start real programs, such as R, Python or a shell, are left out of a plain `cargo test`, because security software may report them. `cargo test -- --ignored with_the_installed` runs them. `with_the_installed_ssh` needs a `cargo build` before it.
 
-`cargo test the_real_rules -- --ignored` takes a request through the rules of req_auto, which has to be in the folder beside Chevron. It works on a copy, and never touches real requests.
+`cargo test the_real_rules -- --ignored` takes a request through your own rules. Set `CHEVRON_TEST_RULES` to their folder first. It works on a copy, and never touches real requests.
 
 `CHEVRON_FIRST=40` starts the pictures at scene 40, which is where Memory Alpha begins. Its projects are made up, and are written to `target/uat-demo/`. `CHEVRON_LAST=38` stops after scene 38.
 
