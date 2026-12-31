@@ -6731,6 +6731,197 @@ fn what_needs_this_computer_says_so() {
 }
 
 #[test]
+fn a_project_on_a_server_has_a_board_and_agents() {
+    use crate::worker::pretend::text;
+    use serde_json::json;
+    let Some(mut ui) = Ui::on_a_server() else { return };
+    ui.make("trial/board/TR-1.md", "---\nkind: task\nstate: to do\norder: 1\n---\n\n# Plot them\n\n## Done when\n\n- [ ] It has a title\n");
+    ui.app.run(&ui.ctx.clone(), Command::ShowBoard);
+    ui.wait_for(|ui| ui.sees_part("Plot them"));
+    ui.app.add_item(&ui.ctx.clone(), crate::board::Item { title: "Count to four".into(), ..Default::default() });
+    ui.wait_for(|ui| ui.sees_part("Count to four"));
+    assert!(ui.disk("trial/board/TR-2.md").contains("# Count to four"), "it is a file in the project");
+
+    ui.let_work(|asked, act, say| {
+        if asked.ends_with("Use two") {
+            assert!(act("take_task", json!({ "task": "TR-1" })).contains("TR-1 is yours now"));
+            let answer = act("propose_edit", json!({ "path": "plot.R", "old_text": "x <- 1", "new_text": "x <- 2", "why": "It has to be two.", "task": "TR-1" }));
+            assert!(answer.contains("The user will see this in Chevron"), "{answer}");
+        }
+        say(text("Done."));
+    });
+    ui.click("plot.R");
+    ui.ask("Use two");
+    ui.answered();
+    ui.wait_for(|ui| ui.sees("Review Change"));
+    let where_it_works = format!("Works in {} on lab through this window", ui.there("trial"));
+    assert!(ui.app.agents.tasks[0].entries.contains(&Entry::Step(where_it_works)), "{:?}", ui.app.agents.tasks[0].entries);
+    ui.click("Review Change");
+    assert!(ui.sees("It has to be two.") && ui.disk("trial/plot.R") == "x <- 1\nx\n", "nothing is saved before the yes");
+    ui.click("Accept plot.R");
+    assert_eq!(ui.disk("trial/plot.R"), "x <- 2\nx\n");
+    ui.app.run(&ui.ctx.clone(), Command::ShowBoard);
+    let task = |ui: &Ui| ui.app.planning.board.get("TR-1").map(|i| (i.state, i.who.clone()));
+    ui.wait_for(|ui| task(ui).is_some_and(|t| t.1.as_deref() == Some("Claude Code")));
+    assert_eq!(task(&ui).unwrap().0, crate::board::State::Doing);
+
+    // The user takes the project back.
+    ui.app.run(&ui.ctx.clone(), Command::AgentsHere);
+    ui.settle();
+    assert_eq!(ui.message(), "Agents get nothing from trial any more");
+    ui.ask("And now?");
+    ui.settle();
+    let entries = &ui.app.agents.tasks[0].entries;
+    assert!(!matches!(entries.last(), Some(Entry::Agent(t)) if t.contains("Done.")) || entries.iter().filter(|e| matches!(e, Entry::Agent(_))).count() == 1, "{entries:?}");
+}
+
+#[test]
+fn a_board_on_a_server_waits_for_the_connection() {
+    let Some(mut ui) = Ui::on_a_server() else { return };
+    ui.make("trial/board/TR-1.md", "---\nkind: task\nstate: to do\norder: 1\n---\n\n# Plot them\n");
+    ui.app.run(&ui.ctx.clone(), Command::ShowBoard);
+    ui.wait_for(|ui| ui.sees_part("Plot them"));
+    let Some(Machine::Ssh(remote)) = ui.app.workspace.as_ref().map(|w| w.machine.clone()) else { panic!() };
+    remote.end();
+    ui.app.look_at_board(&ui.ctx.clone());
+    ui.settle();
+    assert!(ui.sees_part("Plot them"), "what was there stays on show");
+}
+
+#[test]
+fn github_works_for_a_project_on_a_server() {
+    let Some(mut ui) = Ui::on_a_server() else { return };
+    let git = crate::git::tests::alone(&ui.dir);
+    crate::git::tests::serve(&git, &ui.dir, "trial");
+    ui.make("trial/.env", "KEY=1\n");
+    ui.app.repo.git = Some(Some(git));
+    ui.app.run(&ui.ctx.clone(), Command::ShowGit);
+    ui.settle();
+    ui.click("Start a History");
+    assert!(ui.sees(".env, New, Stays on lab"), "{:?}", ui.nodes);
+    ui.app.repo.message = "First version".into();
+    ui.settle();
+    ui.click("Commit 2 Files");
+    assert!(ui.sees("First version, Sam") && ui.app.repo.trouble.is_none(), "{:?} {:?}", ui.app.repo.trouble, ui.nodes);
+    ui.click("Publish to GitHub…");
+    if let Some(Dialog::Publish { address, .. }) = &mut ui.app.dialog {
+        *address = "https://git.example.org/team/trial".into();
+    }
+    ui.settle();
+    ui.click("Publish");
+    assert_eq!((ui.app.status().unwrap().ahead, ui.app.repo.trouble.as_deref()), (0, None));
+    assert!(ui.dir.0.join("server/team/trial.git/refs/heads/main").exists());
+    // Someone changes a file in a terminal on the server.
+    ui.make("trial/plot.R", "x <- 2\nx\n");
+    ui.app.look_at_git(&ui.ctx.clone());
+    ui.settle();
+    ui.click("plot.R");
+    assert!(matches!(&ui.app.repo.open, Some((name, Some(crate::repo::Details::Lines(lines)))) if name == "plot.R" && lines.iter().filter(|l| l.kind != crate::agent::Kind::Same).count() == 2), "{:?}", ui.nodes);
+}
+
+#[test]
+fn files_go_to_a_server_and_come_back() {
+    use crate::app::Pick;
+    let Some(mut ui) = Ui::on_a_server() else { return };
+    let ctx = ui.ctx.clone();
+    ui.make("mine/visits.csv", "id\n1\n");
+    ui.make("mine/.env", "KEY=1\n");
+    let visits = ui.at("mine/visits.csv");
+    ui.app.run(&ctx, Command::Upload);
+    ui.settle();
+    assert_eq!(ui.asked_for(), Some(Pick::Upload));
+    ui.app.picker = None;
+    ui.app.use_pick(&ctx, Pick::Upload, Some(visits.clone()), false);
+    ui.settle();
+    assert!(ui.sees("Upload to lab") && ui.sees("May hold data") && ui.sees("visits.csv"), "{:?}", ui.nodes);
+    let into = |ui: &mut Ui, name: &str| {
+        let Some(Dialog::Upload(upload)) = &mut ui.app.dialog else { panic!("the sheet is gone: {:?}", ui.message()) };
+        upload.folder = name.into();
+    };
+    into(&mut ui, "../elsewhere");
+    ui.settle();
+    ui.click("Upload");
+    assert!(ui.sees("The folder has to be inside of the project."));
+    into(&mut ui, "data/raw");
+    ui.settle();
+    ui.click("Upload");
+    assert_eq!((ui.message(), ui.disk("trial/data/raw/visits.csv").as_str()), ("visits.csv is in data/raw on lab now.", "id\n1\n"));
+    assert!(ui.app.dialog.is_none() && ui.sees("raw") && ui.sees("visits.csv"), "the list of files shows it: {:?}", ui.nodes);
+
+    // The same file again needs a decision.
+    ui.make("mine/visits.csv", "id\n1\n2\n");
+    ui.app.offer_upload(&ctx, vec![visits.clone()], "data/raw".into(), false);
+    ui.settle();
+    ui.click("Upload");
+    assert!(ui.sees("Already there") && ui.disk("trial/data/raw/visits.csv") == "id\n1\n");
+    ui.click("Keep Both");
+    assert_eq!((ui.disk("trial/data/raw/visits.csv").as_str(), ui.disk("trial/data/raw/visits 2.csv").as_str()), ("id\n1\n", "id\n1\n2\n"));
+
+    // Something stays here, and the sheet says why.
+    ui.app.offer_upload(&ctx, vec![ui.at("mine")], String::new(), false);
+    ui.settle();
+    assert!(ui.sees("mine/.env: holds passwords or keys"), "{:?}", ui.nodes);
+    ui.click("Upload");
+    assert!(ui.sees("Not uploaded") && !ui.dir.0.join("trial/mine/.env").exists());
+    ui.click("Done");
+
+    // Back to this computer.
+    ui.app.choose_download(&ctx, &ui.there("trial/data"), true);
+    ui.settle();
+    assert_eq!(ui.asked_for(), Some(Pick::Download));
+    ui.app.picker = None;
+    ui.app.use_pick(&ctx, Pick::Download, Some(ui.at("mine")), false);
+    ui.settle();
+    assert!(ui.sees("Downloaded") && ui.sees("Show in Explorer"), "{:?} {:?}", ui.message(), ui.nodes);
+    assert_eq!(ui.disk("mine/data/raw/visits 2.csv"), "id\n1\n2\n");
+    ui.click("Done");
+    ui.click("plot.R");
+    ui.app.run(&ctx, Command::Download);
+    ui.settle();
+    assert_eq!(ui.asked_for(), Some(Pick::Download));
+    ui.app.picker = None;
+
+    // Dropped files may be meant for the server, or only to look at.
+    ui.app.take_dropped(&ctx, vec![visits]);
+    ui.settle();
+    ui.click("Open Instead");
+    assert!(ui.app.dialog.is_none() && ui.titles().contains(&"visits.csv".to_owned()) || !ui.app.tables.is_empty());
+}
+
+#[test]
+fn uploads_are_for_projects_on_a_server() {
+    let mut ui = Ui::new();
+    for command in [Command::Upload, Command::Download] {
+        ui.app.run(&ui.ctx.clone(), command);
+        ui.settle();
+        assert_eq!(ui.message(), "This is for projects on a server. Open one with Open Folder on a Server… first.");
+        assert!(ui.asked_for().is_none() && ui.app.dialog.is_none());
+    }
+    assert!(!ui.sees("Upload Files…"));
+}
+
+#[test]
+fn smoke_uploads_at_every_size() {
+    use crate::transfer::{Arrived, Pack, Progress, Transfer, Upload};
+    let mut ui = Ui::new();
+    let long = "word ".repeat(60);
+    let names: Vec<String> = (0..150).map(|i| format!("{long}{i}.csv")).collect();
+    let left: Vec<(String, String)> = names.iter().map(|n| (n.clone(), long.clone())).collect();
+    let pack = Pack { from: "x".into(), files: names.iter().map(|n| (n.clone(), 1 << 40)).collect(), data: names.clone(), left: left.clone() };
+    let asked = |pack: Option<Result<Pack, String>>| Dialog::Upload(Box::new(Upload { place: "C:/x".into(), folder: long.clone(), chosen: names.clone(), pack, taken: names.clone(), trouble: Some(long.clone()), dropped: true }));
+    ui.app.transfers.running = Some(Transfer { label: long.clone(), progress: std::sync::Arc::new(Progress::default()) });
+    for size in [vec2(1400.0, 900.0), vec2(720.0, 460.0), vec2(300.0, 200.0), vec2(80.0, 60.0)] {
+        ui.size = size;
+        for dialog in [asked(None), asked(Some(Err(long.clone()))), asked(Some(Ok(pack.clone()))), asked(Some(Ok(Pack::default()))), Dialog::Transfer, Dialog::Arrived(Arrived { text: long.clone(), left: left.clone(), show: Some(long.clone()) })] {
+            ui.app.dialog = Some(dialog);
+            ui.rest();
+        }
+        ui.app.dialog = None;
+        ui.rest();
+    }
+}
+
+#[test]
 fn smoke_every_command_on_a_server() {
     let threads = 4;
     std::thread::scope(|scope| {
