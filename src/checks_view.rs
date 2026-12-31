@@ -31,7 +31,8 @@ pub fn section(app: &App, ui: &mut Ui, look: &Look, task: &Task, actions: &mut V
     let report = &task.checks;
     let tests = report.fits(&task.stands());
     let hidden = task.hidden();
-    if report.wrong.is_empty() && hidden.is_empty() && tests.is_none() && report.has_tests != Some(true) && task.folder.is_local() {
+    let runs = app.runs_once_accepted(task);
+    if report.wrong.is_empty() && hidden.is_empty() && runs.is_empty() && tests.is_none() && report.has_tests != Some(true) && task.folder.is_local() {
         return about_guide(ui, look, task, actions);
     }
     if !report.wrong.is_empty() {
@@ -48,6 +49,11 @@ pub fn section(app: &App, ui: &mut Ui, look: &Look, task: &Task, actions: &mut V
         ui.add_space(4.0);
         faults(ui, look, task, &hidden, actions);
         ui.add_space(12.0);
+    }
+    if !runs.is_empty() {
+        sentence(ui, look, "Some of this can run by itself once you accept it.", Tone::Plain, |_| {});
+        fact(ui, look, &about_running(&runs));
+        ui.add_space(16.0);
     }
     if let Some(tests) = tests {
         result(app, ui, look, task, tests, actions);
@@ -77,6 +83,17 @@ pub fn section(app: &App, ui: &mut Ui, look: &Look, task: &Task, actions: &mut V
     }
     ui.add_space(26.0);
     about_guide(ui, look, task, actions);
+}
+
+/// What it means that some files run without another click.
+fn about_running(files: &[String]) -> String {
+    let (names, decide, them) = match files {
+        [one] => (one.clone(), "decides", "it"),
+        [one, other] => (format!("{one} and {other}"), "decide", "them"),
+        [one, other, rest @ ..] => (format!("{one}, {other} and {} more", rest.len()), "decide", "them"),
+        [] => return String::new(),
+    };
+    format!("{names} {decide} what runs when Rust builds this project. Code help does that in the background, at the latest when you save a Rust file again. Read {them} closely, because what runs can use the network and all your files.")
 }
 
 /// Code has changed, and the texts about it have not. That can be right, so it is only a remark.

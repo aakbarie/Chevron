@@ -377,6 +377,26 @@ fn a_file_is_read_in_the_edition_of_its_package() {
     assert!(rust::is_test("core/tests/a.rs") && !rust::is_test("core/src/tests.rs") && !rust::is_test("tests/a.R"));
 }
 
+#[test]
+fn what_runs_in_a_build_is_found() {
+    let files = [
+        ("Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\", \"c\", \"d\", \"e\"]\n"),
+        ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
+        ("b/Cargo.toml", "[package]\nname = \"b\"\nbuild = \"./steps/main.rs\"\n"),
+        ("c/Cargo.toml", "[package]\nname = \"c\"\n[lib]\nproc-macro = true\n"),
+        ("d/Cargo.toml", "[package]\nname = \"d\"\nbuild = false\n"),
+        ("e/Cargo.toml", "[package]\nname = \"e\"\nbuild = \"src/made.rs\"\n"),
+        ("f/Cargo.toml", "[package]\nname = \"f\"\nbuild = \"tools/prepare\"\n"),
+    ];
+    let text_of = |name: &str| files.iter().find(|f| f.0 == name).map(|f| f.1.to_owned());
+    for name in ["Cargo.toml", "a/Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", "a/.cargo/config.toml", "a/build.rs", "b/steps/main.rs", "b/steps/more/files.rs", "c/src/lib.rs", "c/src/deep/names.rs", "e/src/made.rs", "f/tools/prepare", "f/tools/more.rs", "elsewhere/build.rs"] {
+        assert!(rust::runs_in_build(name, &text_of), "{name}");
+    }
+    for name in ["a/src/lib.rs", "a/src/build.rs", "a/README.md", "b/build.rs", "b/stepsister.rs", "c/tests/all.rs", "d/build.rs", "e/src/lib.rs", "f/tools/notes.md", "c/src/names.csv", "plot.R", "loose.rs"] {
+        assert!(!rust::runs_in_build(name, &text_of), "{name}");
+    }
+}
+
 // ---- With the real programs. These need `target/checks`, see the README.
 
 #[test]

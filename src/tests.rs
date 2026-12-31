@@ -6168,7 +6168,8 @@ fn without_rust_the_sheet_leads_to_it() {
 #[test]
 fn rust_is_checked_when_it_is_saved() {
     let mut ui = with_rust_help("fn totals() {\n    oops();\n}\n");
-    assert_eq!(ui.app.marks_of(ui.app.active).len(), 1, "a file that was just opened is as good as saved");
+    // A file that was just opened is as good as saved.
+    ui.wait_for(|ui| ui.app.marks_of(ui.app.active).len() == 1);
     ui.go(0);
     ui.typing("// Counts");
     ui.press(Modifiers::NONE, Key::Enter);
@@ -6179,8 +6180,8 @@ fn rust_is_checked_when_it_is_saved() {
     ui.press(Modifiers::NONE, Key::Enter);
     assert_eq!(ui.app.marks_of(ui.app.active).len(), 1, "a new mistake shows after saving");
     ui.app.run(&ui.ctx.clone(), Command::Save);
-    ui.settle();
-    assert_eq!(ui.app.marks_of(ui.app.active)[0].line, 0, "and the small server only looks for the first one");
+    // The small server only looks for the first one.
+    ui.wait_for(|ui| ui.app.marks_of(ui.app.active).first().is_some_and(|m| m.line == 0));
 }
 
 #[test]
@@ -8212,6 +8213,56 @@ fn the_audit_log_does_not_keep_why_tests_could_not_run() {
     let tested = entries.iter().find(|e| e.what == "Tested what an agent proposed").unwrap();
     assert_eq!(tested.details()["why"], "The tests could not run.");
     assert!(!entries.iter().any(|e| e.details.contains("Mira")), "the reason may quote data");
+}
+
+#[test]
+fn what_runs_by_itself_is_said_before_it_is_accepted() {
+    const SENTENCE: &str = "Some of this can run by itself once you accept it.";
+    let (mut ui, _) = Ui::with_checks();
+    ui.make("Cargo.toml", "[package]\nname = \"clinic-totals\"\n");
+    ui.make("build.rs", "fn main() {}\n");
+    ui.make("src/lib.rs", "pub fn totals() {}\n");
+    let root = ui.dir.0.to_string_lossy().into_owned();
+    ui.letter(&root, What::File { name: "build.rs".into(), text: "fn main() { println!(\"now\"); }\n".into() });
+    ui.app.run(&ui.ctx.clone(), Command::ReviewChanges);
+    ui.wait_for(|ui| ui.app.agents.tasks.iter().any(|t| t.checks.runs == ["build.rs"]));
+    ui.settle();
+    assert!(!ui.sees(SENTENCE), "nothing builds this project by itself");
+
+    ui.app.settings.analyzed.push(root.clone());
+    ui.settle();
+    assert!(ui.sees(SENTENCE) && ui.sees_part("build.rs decides what runs when Rust builds this project."), "{:?}", ui.nodes);
+    ui.app.settings.code_help = false;
+    ui.settle();
+    assert!(!ui.sees(SENTENCE), "no help, no builds");
+    ui.app.settings.code_help = true;
+
+    // Only the files that it is about are named, and only as long as they wait for an answer.
+    ui.letter(&root, What::File { name: "Cargo.toml".into(), text: "[package]\nname = \"clinic-totals\"\nversion = \"0.2.0\"\n".into() });
+    ui.letter(&root, What::File { name: "src/lib.rs".into(), text: "pub fn totals() -> u32 { 1 }\n".into() });
+    ui.wait_for(|ui| ui.sees_part("build.rs and Cargo.toml decide what runs"));
+    assert!(!ui.sees_part("src/lib.rs decide"));
+    ui.click("Reject build.rs");
+    assert!(ui.sees(SENTENCE) && ui.sees_part("Cargo.toml decides what runs"));
+    ui.click("Accept Cargo.toml");
+    ui.settle();
+    assert!(!ui.sees(SENTENCE) && ui.sees("Not tested yet."), "{:?}", ui.nodes);
+}
+
+#[test]
+fn a_rejected_list_of_packages_takes_no_warning_with_it() {
+    let (mut ui, _) = Ui::with_checks();
+    ui.make("Cargo.toml", "[package]\nname = \"clinic-totals\"\n");
+    ui.make("build.rs", "fn main() {}\n");
+    let root = ui.dir.0.to_string_lossy().into_owned();
+    ui.app.settings.analyzed.push(root.clone());
+    // With the first proposal, the second one would not run any more.
+    ui.letter(&root, What::File { name: "Cargo.toml".into(), text: "[package]\nname = \"clinic-totals\"\nbuild = false\n".into() });
+    ui.letter(&root, What::File { name: "build.rs".into(), text: "fn main() { println!(\"now\"); }\n".into() });
+    ui.app.run(&ui.ctx.clone(), Command::ReviewChanges);
+    ui.wait_for(|ui| ui.sees_part("Cargo.toml and build.rs decide what runs"));
+    ui.click("Reject Cargo.toml");
+    assert!(ui.sees_part("build.rs decides what runs"), "{:?}", ui.nodes);
 }
 
 #[test]

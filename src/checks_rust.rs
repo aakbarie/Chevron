@@ -114,6 +114,39 @@ fn chooses_packages(name: &str) -> bool {
     matches!(file, "Cargo.toml" | "Cargo.lock" | "rust-toolchain" | "rust-toolchain.toml") || name.starts_with(".cargo/")
 }
 
+/// Whether a file runs as soon as anybody builds the project, or decides what else does: a build script, a macro, or
+/// the list of packages. A build script can take in other files. Those are not found here.
+pub fn runs_in_build(name: &str, text_of: &dyn Fn(&str) -> Option<String>) -> bool {
+    if chooses_packages(name) || name.split('/').any(|part| part == ".cargo") {
+        return true;
+    }
+    let is_code = name.ends_with(".rs");
+    let mut folder = name;
+    while !folder.is_empty() {
+        folder = folder.rsplit_once('/').map_or("", |f| f.0);
+        let manifest = if folder.is_empty() { "Cargo.toml".to_owned() } else { format!("{folder}/Cargo.toml") };
+        let Some(manifest) = text_of(&manifest).and_then(|t| t.parse::<toml::Table>().ok()) else { continue };
+        let Some(package) = manifest.get("package") else { continue };
+        let inside = name[folder.len()..].trim_start_matches('/');
+        let scripts: Vec<&str> = match package.get("build") {
+            None | Some(toml::Value::Boolean(true)) => vec!["build.rs"],
+            Some(toml::Value::String(one)) => vec![one],
+            Some(toml::Value::Array(all)) => all.iter().filter_map(toml::Value::as_str).collect(),
+            Some(_) => Vec::new(),
+        };
+        let is_script = |script: &str| {
+            let script = script.trim_start_matches("./");
+            // What is beside it belongs to it, unless that is where all of the code is.
+            let beside = script.rsplit_once('/').map(|f| f.0).filter(|f| *f != "src");
+            inside == script || is_code && beside.is_some_and(|f| inside.strip_prefix(f).is_some_and(|rest| rest.starts_with('/')))
+        };
+        let is_macro = manifest.get("lib").is_some_and(|lib| ["proc-macro", "proc_macro"].iter().any(|k| lib.get(k).and_then(toml::Value::as_bool) == Some(true)));
+        return is_macro && is_code && !is_test(name) || scripts.into_iter().any(is_script);
+    }
+    // Nobody can say which package it belongs to, so its name has to do.
+    crate::document::file_name(name) == "build.rs"
+}
+
 pub fn is_test(name: &str) -> bool {
     name.ends_with(".rs") && name.split('/').rev().skip(1).any(|folder| folder == "tests")
 }
