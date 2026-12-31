@@ -1267,7 +1267,7 @@ fn markdown_wraps_and_is_edited_like_any_other_file() {
     let long = "word ".repeat(200);
     ui.write("page.md", &format!("# Title\n\n{long}\nlast **bold** line\n"));
     ui.open("page.md");
-    ui.click("Write in the text of the page (Ctrl+Shift+E)");
+    ui.click(&format!("Write in the text of the page ({})", crate::view::keys(Command::ReadOrWrite)));
     assert!(ui.nodes.iter().any(|(l, _)| l.contains("Markdown") && l.contains("205 words")));
     ui.ctrl(Key::F);
     ui.typing("last");
@@ -10335,7 +10335,7 @@ fn a_markdown_file_opens_as_a_finished_page_and_is_changed_after_a_click() {
     assert_eq!(ui.text(), PLAN, "it cannot be changed by accident");
     assert!(ui.message().starts_with("This page is open for reading."), "{}", ui.message());
 
-    ui.click("Write in the text of the page (Ctrl+Shift+E)");
+    ui.click(&format!("Write in the text of the page ({})", crate::view::keys(Command::ReadOrWrite)));
     assert!(ui.sees_part("# The plan") && ui.sees_part("Line 1, Column 1"), "{:?}", ui.nodes);
     ui.typing("x");
     assert_eq!(ui.text(), format!("x{PLAN}"));
@@ -10358,7 +10358,7 @@ fn markdown_can_always_open_as_text() {
     assert_eq!(ui.message(), "Markdown files open as text to write in");
     ui.page("plan.md", PLAN);
     assert!(ui.sees_part("# The plan"));
-    ui.click("Read the finished page (Ctrl+Shift+E)");
+    ui.click(&format!("Read the finished page ({})", crate::view::keys(Command::ReadOrWrite)));
     assert!(ui.sees("The plan"));
 }
 
@@ -10580,6 +10580,22 @@ fn answers_of_agents_are_set_like_pages_and_their_links_lead_to_files() {
     ui.click("outside");
     assert_eq!(ui.message(), "This link leads out of the project");
     assert_eq!(ui.titles(), ["lib.rs"]);
+}
+
+#[test]
+fn a_link_in_an_answer_may_name_the_whole_path_and_a_line() {
+    let mut ui = Ui::new();
+    ui.write("src/long.rs", "// one\n// two\n// three\n");
+    let whole = ui.at("src/long.rs").replace('\\', "/").replace(' ', "%20");
+    ui.ask("Where?");
+    ui.hear(Message::Say(format!("[whole]({whole}:3) and [short](src/long.rs:2)\n")));
+    ui.hear(Message::Done);
+    ui.click("whole");
+    assert_eq!(ui.titles(), ["long.rs"], "{}", ui.message());
+    assert!(ui.sees_part("Line 3, Column 1"), "{:?}", ui.nodes);
+    ui.click("short");
+    assert_eq!(ui.titles(), ["long.rs"]);
+    assert!(ui.sees_part("Line 2, Column 1"), "{:?}", ui.nodes);
 }
 
 #[test]

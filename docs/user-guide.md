@@ -449,6 +449,8 @@ To see names while you type, and mistakes in the code:
 3. Wait until **Reading the project…** below the page is gone. For a small project, that takes less than ten seconds.
 4. Save the file to have the compiler look at it. A wavy line shows each mistake. Point at it to read what is wrong.
 
+From then on, Chevron builds the project in the background, and that runs its build scripts and macros. If an agent changes one of them, such as the file `build.rs`, the new version runs as soon as you accept it. Read such a change closely first, or ask somebody who knows Rust.
+
 You can't run single lines of Rust, or go through the code step by step.
 
 ## How to turn research into an app

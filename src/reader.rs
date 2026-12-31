@@ -346,15 +346,15 @@ impl App {
             return ctx.open_url(OpenUrl::new_tab(to.trim()));
         }
         let Some((machine, root)) = self.workspace.as_ref().map(|w| (w.machine.clone(), w.root.clone())) else { return };
-        let whole = markdown::decoded(to.split('#').next().unwrap_or_default());
-        let whole = if machine.is_local() && cfg!(windows) { whole.replace('/', "\\") } else { whole };
-        let inside = machine.relative(&root, &whole).filter(|p| !p.split('/').any(|part| part == ".."));
-        let place = inside.map(|p| p.split('/').fold(root.clone(), |all, part| machine.join(&all, part)));
         // An agent may also say where in the file, as in "plot.R:12".
         let (to, line) = match to.rsplit_once(':') {
             Some((file, line)) if !file.is_empty() && !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit()) => (file, Some(format!("L{line}"))),
             _ => (to, None),
         };
+        let whole = markdown::decoded(to.split('#').next().unwrap_or_default());
+        let whole = if machine.is_local() && cfg!(windows) { whole.replace('/', "\\") } else { whole };
+        let inside = machine.relative(&root, &whole).filter(|p| !p.split('/').any(|part| part == ".."));
+        let place = inside.map(|p| p.split('/').fold(root.clone(), |all, part| machine.join(&all, part)));
         let place = place.or_else(|| file_at(&machine, &machine.join(&root, "answer"), Some(&root), to));
         match place.filter(|p| machine.relative(&root, p).is_some()) {
             Some(path) => self.open_part(ctx, machine, path, line.as_deref().or(markdown::part_of(to))),

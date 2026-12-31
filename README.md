@@ -192,7 +192,7 @@ R's server renames only within the file. Files over 1 MB get no code help.
 
 **Rust is different in three ways:**
 
-- **It asks first.** To get to know a project, rust-analyzer builds it, and that runs the build scripts and macros of the project and its libraries. Chevron starts it only for projects where you have chosen **Start**. What it builds goes to `target/rust-analyzer`, so it never gets in the way of Cargo.
+- **It asks first.** To get to know a project, rust-analyzer builds it, and that runs the build scripts and macros of the project and its libraries. Chevron starts it only for projects where you have chosen **Start**. From then on, a change to a build script such as `build.rs` or to a macro runs as soon as it is saved, also one from an agent that you accept. That happens outside of the [sandbox for tests](#checks-before-you-review), so read such changes closely. What it builds goes to `target/rust-analyzer`, so it never gets in the way of Cargo.
 - **The compiler looks when you save.** Mistakes in how the code is written show while you type. Wrong types and most others show after you save.
 - **It reads first.** The line below the page says "Reading the project…". That took 6 to 9 seconds for a small project, and takes longer for one with many libraries.
 
