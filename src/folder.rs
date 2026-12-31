@@ -72,7 +72,8 @@ const TO_TRASH: &str = concat!(
 /// Where a file really is, or the nearest folder above one that does not exist yet. Links count for what they point at.
 const REALLY: &str = concat!(
     r#"p=$1; while [ ! -e "$p" ] && [ ! -L "$p" ] && [ "$p" != . ]; do case $p in */*) p=${p%/*};; *) p=.;; esac; done; "#,
-    r#"pwd -P; readlink -f -- "$p" 2>/dev/null || realpath -- "$p""#,
+    // A Mac cannot say where a link leads if nothing is there. An empty line is nowhere in the project.
+    r#"pwd -P; r=$(readlink -f -- "$p" 2>/dev/null) || r=$(realpath -- "$p" 2>/dev/null) || r=; printf "%s\n" "$r""#,
 );
 
 #[derive(Clone)]

@@ -30,10 +30,16 @@ pub const STOPPED: &str = "Stopped.";
 /// Runs on a server. Makes the folder `$1`, and in it the files that come in: the name, the size and then exactly so many
 /// bytes. `$2` is the name of the temporary file, and `$3` says whether files may be replaced. It prints 0 for a file
 /// that is there now, and 2 if another one was there. A file that is replaced keeps its owner and who may read it.
+///
+/// Only the `head` of GNU leaves what comes after a file for the next one. Others, such as the one of a Mac, take more
+/// than they need. So there, pieces are read until the file has its size.
 const TAKE: &str = concat!(
+    r#"case $(head --version 2>/dev/null) in *"GNU coreutils"*) take() { head -c "$1" > "$2"; };; *) take() { : > "$2" && h=0; "#,
+    r#"while [ "$h" -lt "$1" ]; do b=$(($1 - h)); [ "$b" -le 65536 ] || b=65536; dd bs="$b" count=1 2>/dev/null >> "$2" || return 1; "#,
+    r#"o=$h; h=$(($(wc -c < "$2"))); [ "$h" -gt "$o" ] || return 1; done; };; esac; "#,
     r#"mkdir -p -- "$1" && cd -- "$1" || exit 1; while IFS= read -r n && IFS= read -r s; do "#,
     r#"case $n in */*) d=${n%/*}/; mkdir -p -- "$d" || exit 1;; *) d=;; esac; t=$d$2; "#,
-    r#"if [ "$s" -gt 0 ]; then head -c "$s" > "$t"; else : > "$t"; fi || { rm -f -- "$t"; exit 1; }; "#,
+    r#"if [ "$s" -gt 0 ]; then take "$s" "$t"; else : > "$t"; fi || { rm -f -- "$t"; exit 1; }; "#,
     r#"[ "$(wc -c < "$t")" -eq "$s" ] || { rm -f -- "$t"; echo "cut short" >&2; exit 1; }; "#,
     r#"if [ -d "$n" ]; then r=2; elif [ -e "$n" ] || [ -L "$n" ]; then if [ "$3" = yes ]; then cat < "$t" > "$n"; r=$?; else r=2; fi; "#,
     // Of two people who bring the same file at the same moment, only one may succeed. Some drives have no links.
