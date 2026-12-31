@@ -17,11 +17,13 @@ use crate::connect::{Client, Computer, Link, State};
 use crate::deploy::{self, Trouble};
 use crate::explorer::Which;
 use crate::git::Look;
+use crate::help::{self, Tongue};
 use crate::history;
 use crate::integrations;
 use crate::maps;
 use crate::mail::{Answer, Letter, What};
 use crate::oauth;
+use crate::planner::Wish;
 use crate::project::{Draft, Kind};
 use crate::running::Starting;
 use crate::server::{Door, Question, Spot};
@@ -225,7 +227,80 @@ const SCENES: &[(&str, Step, f64)] = &[
         doc.focus = true;
         crate::editor::offer_names(ctx, doc);
     }, 0.5),
+    // Markdown as a finished page.
+    ("46a-page-read", |app, ctx| {
+        app.settings.show_agents = false;
+        let page = in_demo("Rain Forecast/docs/How the forecast works.md");
+        let picture = in_demo("Rain Forecast/docs/rain by hour.png");
+        let write = |path: &str, bytes: &[u8]| std::fs::create_dir_all(std::path::Path::new(path).parent().expect("a folder")).and_then(|()| std::fs::write(path, bytes));
+        write(&picture, include_bytes!("../assets/run/samples/plot.png")).expect("the demo can be written");
+        write(&page, PAGE.as_bytes()).expect("the demo can be written");
+        app.open_at(ctx, page, None);
+    }, 1.6),
+    ("46b-page-further-down", |app, _| {
+        let doc = app.active_doc().unwrap();
+        let at = doc.text[..doc.text.find("## What the parts mean").unwrap()].chars().count();
+        let id = doc.id;
+        doc.jump = Some(at..at);
+        app.shown.get_mut(&id).unwrap().goal = [Some((app.shown[&id].blocks.iter().position(|b| b.name.as_deref() == Some("what-the-parts-mean")).unwrap(), false)); 2];
+    }, 1.2),
+    ("46c-page-end", |app, _| {
+        let id = app.active.unwrap();
+        let last = app.shown[&id].blocks.len() - 1;
+        app.shown.get_mut(&id).unwrap().goal = [Some((last, false)); 2];
+    }, 1.2),
+    ("46d-dark-page", |app, ctx| {
+        app.run(ctx, Command::DarkAppearance);
+        let id = app.active.unwrap();
+        app.shown.get_mut(&id).unwrap().goal = [Some((9, false)); 2];
+    }, 1.2),
+    ("46e-page-write", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        let id = app.active.unwrap();
+        app.shown.get_mut(&id).unwrap().goal = [Some((0, false)); 2];
+        app.run(ctx, Command::ReadOrWrite);
+    }, 1.0),
+    ("46f-page-write-and-read", |app, ctx| {
+        app.run(ctx, Command::Beside);
+        let doc = app.active_doc().unwrap();
+        let at = doc.text[..doc.text.find("The forecast looks at").unwrap()].chars().count();
+        doc.jump = Some(at..at);
+    }, 1.2),
+    ("46g-page-find", |app, ctx| {
+        app.run(ctx, Command::Beside);
+        app.run(ctx, Command::ReadOrWrite);
+        app.run(ctx, Command::Find);
+        app.find.as_mut().unwrap().query.text = "station".into();
+        app.find_step(true);
+        app.find_step(true);
+    }, 1.0),
+    ("46h-page-in-a-small-window", |app, ctx| {
+        app.find = None;
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(560.0, 620.0)));
+    }, 1.2),
+    ("46i-page-in-the-explorer", |app, ctx| {
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1360.0, 860.0)));
+        app.show_explorer(ctx);
+        app.browse(ctx, Which::Page, in_demo("Rain Forecast/docs"));
+    }, 1.2),
+    ("46i-page-in-the-explorer-selected", |app, _| {
+        let row = (0..app.explorer.rows.len()).find(|r| app.explorer.item(*r).is_some_and(|i| i.name.ends_with(".md"))).unwrap_or(0);
+        app.explorer.select(row, false, false);
+        app.explorer.previewing = true;
+    }, 1.4),
+    ("46j-answer-of-an-agent", |app, ctx| {
+        app.explorer.previewing = false;
+        app.front();
+        app.settings.show_agents = true;
+        app.agents.connected = Agent::ALL.to_vec();
+        app.agents.draft = "Why does the forecast leave out some stations?".into();
+        app.ask(ctx);
+        let task = app.agents.tasks.last_mut().unwrap();
+        task.entries.push(crate::agent::Entry::Agent(ANSWER.into()));
+    }, 1.4),
     ("47-memory-agent", |app, ctx| {
+        app.agents.tasks.pop();
+        app.agents.current = None;
         app.open(ctx, join(&in_demo("Rain Forecast"), "forecast.py"));
         app.agents.connected = Agent::ALL.to_vec();
         app.settings.show_agents = true;
@@ -523,6 +598,66 @@ const SCENES: &[(&str, Step, f64)] = &[
         app.run(ctx, Command::LightAppearance);
         ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(720.0, 460.0)));
     }, 0.9),
+    // An agent plans. It is pretend: nothing is started, and its answers are made up.
+    ("BP0-plan-start", |app, ctx| {
+        demo_board();
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1280.0, 800.0)));
+        app.dialog = None;
+        app.run(ctx, Command::LightAppearance);
+        (app.settings.show_agents, app.settings.show_files) = (false, true);
+        app.agents = Default::default();
+        app.agents.connected = vec![Agent::Claude];
+        app.planning.next = true;
+        std::fs::create_dir_all(in_demo("Apps/Clinic Report")).expect("the demo can be written");
+        std::fs::write(in_demo("Apps/Clinic Report/README.md"), "# Clinic Report\n\nShows how many people visit the clinics with the flu.\n").expect("the demo can be written");
+        app.open_folder(ctx, in_demo("Apps/Clinic Report"));
+    }, 2.5),
+    ("BP1-plan-under-way", |app, ctx| {
+        app.plan_with_agent(ctx, Wish { text: "A first report for three clinics".into(), part: None });
+        let id = app.agents.tasks[0].id;
+        app.hear(ctx, id, Message::Step("Read README.md".into()));
+        app.hear(ctx, id, Message::Step("Searched Memory Alpha for “weekly report for clinics”".into()));
+    }, 0.8),
+    ("BP2-plan-under-way-dark", |app, ctx| app.run(ctx, Command::DarkAppearance), 0.6),
+    ("BP3-plan-question-dark", |app, ctx| {
+        let id = app.agents.tasks[0].id;
+        app.hear(ctx, id, Message::Say("Before I plan this: should the report show every clinic on its own, or all three in one picture? Both are possible with the data that the README describes.".into()));
+        app.hear(ctx, id, Message::Done);
+    }, 0.8),
+    ("BP4-plan-question", |app, ctx| app.run(ctx, Command::LightAppearance), 0.6),
+    ("BP5-plan-proposed", |app, ctx| {
+        let task = &app.agents.tasks[0];
+        let letter = Letter { by: Some(task.token.clone()), root: task.root.clone(), ..made_up_plan() };
+        app.receive(ctx, vec![letter]);
+    }, 0.8),
+    ("BP6-plan-proposed-small", |_, ctx| ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(720.0, 460.0))), 0.9),
+    ("BP7-milestones-only", |app, ctx| {
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1280.0, 800.0)));
+        app.planning.plans.clear();
+        app.planning.planners.clear();
+        std::fs::create_dir_all(in_demo("Apps/Only A Goal/board")).expect("the demo can be written");
+        std::fs::write(in_demo("Apps/Only A Goal/board/OA-1.md"), "---\nkind: milestone\n---\n\n# A first report for three clinics\n").expect("the demo can be written");
+        app.planning.next = true;
+        app.open_folder(ctx, in_demo("Apps/Only A Goal"));
+    }, 2.5),
+    ("BP8-milestones-only-dark", |app, ctx| app.run(ctx, Command::DarkAppearance), 0.6),
+    ("BP9-plan-next", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        app.planning.next = true;
+        app.open_folder(ctx, in_demo("Apps/Flu Report"));
+    }, 2.5),
+    ("BPA-plan-next-sheet", |app, ctx| app.offer_plan(ctx), 0.8),
+    ("BPB-epic", |app, _| {
+        app.dialog = None;
+        app.planning.only = Some("FR-3".into());
+    }, 0.7),
+    ("BPC-new-project", |app, _| app.dialog = Some(Dialog::Project(flu_season(Kind::R))), 0.8),
+    ("BPD-new-project-small", |_, ctx| ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(720.0, 460.0))), 0.9),
+    ("BPE-board-small", |app, _| {
+        app.dialog = None;
+        app.planning.only = None;
+        app.settings.show_files = false;
+    }, 0.8),
     // Git is never started here. What the page shows is made up.
     ("C0-choose-a-file", |app, ctx| {
         demo_board();
@@ -686,7 +821,38 @@ const SCENES: &[(&str, Step, f64)] = &[
             setup.removing = true;
         }
     }, 0.6),
+    ("E8a-foundry", |app, _| {
+        app.dialog = Some(Dialog::Foundry(crate::foundry::Joining {
+            resource: "flu-models".into(),
+            key: "not a real key at all".into(),
+            claude: "claude-sonnet".into(),
+            small: "claude-haiku".into(),
+            ..Default::default()
+        }));
+    }, 0.6),
+    ("E8b-foundry-refuses", |app, ctx| {
+        app.run(ctx, Command::DarkAppearance);
+        if let Some(Dialog::Foundry(joining)) = &mut app.dialog {
+            (joining.copilot, joining.behind) = ("team-gpt".into(), "gpt-5.4".into());
+            joining.trouble = Some("flu-models does not accept this key. Copy it again from “Endpoints and keys” in the Foundry portal.\n\nAccess denied due to invalid subscription key or wrong API endpoint.".into());
+        }
+    }, 0.8),
+    ("E8c-agents-with-foundry", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        app.settings.foundry = Some(crate::foundry::Foundry { resource: "flu-models".into(), claude: "claude-sonnet".into(), ..Default::default() });
+        app.settings.inside = vec![crate::agent::Agent::Claude];
+        app.outside.links = crate::connect::Client::ALL.map(|client| crate::connect::Link { client, program: Some("C:/Programs/agent".into()), state: crate::connect::State::Off }).into();
+        app.dialog = Some(Dialog::Agents);
+    }, 0.8),
+    ("E8d-foundry-in-a-small-window", |app, ctx| {
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(720.0, 460.0)));
+        app.offer_foundry();
+    }, 0.9),
     ("E9-dark-integrations", |app, ctx| {
+        app.settings.foundry = None;
+        app.settings.inside.clear();
+        app.outside.links.clear();
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1360.0, 860.0)));
         app.dialog = None;
         app.run(ctx, Command::DarkAppearance);
     }, 0.8),
@@ -804,7 +970,7 @@ const SCENES: &[(&str, Step, f64)] = &[
         std::fs::create_dir_all(python.join("include")).expect("the demo can be written");
         std::fs::write(python.join("include").join("patchlevel.h"), "#define PY_VERSION \"3.14.11\"\n").expect("the demo can be written");
         app.settings.use_program(Language::Python, &folder, &python.join("python.exe").to_string_lossy());
-        app.dialog = Some(Dialog::CodeHelp { language: Language::Python, trouble: None });
+        app.dialog = Some(Dialog::CodeHelp { language: Language::Python.into(), trouble: None });
         let _ = ctx;
     }, 0.8),
     ("G9-dark-code", |app, ctx| {
@@ -814,9 +980,47 @@ const SCENES: &[(&str, Step, f64)] = &[
         put_cursor(app, "higher_than");
     }, 1.0),
     ("GA-dark-explained", |app, ctx| app.run(ctx, Command::Explain), 0.8),
+    // The real rust-analyzer stays out of this. A small pretend one answers.
+    ("GB-rust-agree", |app, ctx| {
+        demo();
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1100.0, 720.0)));
+        app.run(ctx, Command::LightAppearance);
+        app.settings.show_agents = false;
+        app.chain.hands = Some(pretend_plain(true));
+        _ = std::fs::remove_dir_all(in_demo("Apps/Clinic Totals"));
+        let root = crate::project::create(&in_demo("Apps"), &clinic_totals()).expect("a project");
+        app.open_folder(ctx, root.clone());
+        app.help.step = help::Step::Agree;
+        app.dialog = Some(Dialog::CodeHelp { language: Tongue::Rust, trouble: None });
+    }, 1.6),
+    ("GC-rust-add", |app, _| app.help.step = help::Step::Add(Some(PathBuf::from("C:\\Users\\areyes\\.cargo\\bin\\rustup.exe"))), 0.6),
+    ("GD-rust-get", |app, _| app.help.step = help::Step::GetRust, 0.6),
+    ("GE-rust-reads", |app, ctx| {
+        app.dialog = None;
+        let folder = app.workspace.as_ref().unwrap().root.clone();
+        app.pretend_help(ctx, Tongue::Rust, &folder);
+        app.open(ctx, join(&folder, "src/lib.rs"));
+        app.pretend_state(true, None);
+    }, 1.0),
+    ("GF-rust-lost", |app, _| app.pretend_state(true, Some("Failed to load workspaces.")), 0.6),
+    ("GG-rust", |app, _| {
+        app.pretend_state(false, None);
+        put_cursor(app, "totals(");
+    }, 1.0),
+    ("GG-rust-explained", |app, ctx| app.run(ctx, Command::Explain), 0.8),
+    ("GH-low-menu", |app, ctx| {
+        app.leave_card();
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(900.0, 500.0)));
+        eframe::egui::Popup::open_id(ctx, Id::unique("more menu"));
+    }, 1.0),
+    ("GI-low-menu-dark", |app, ctx| {
+        app.run(ctx, Command::DarkAppearance);
+        eframe::egui::Popup::open_id(ctx, Id::unique("more menu"));
+    }, 1.0),
     // ---- Agents in the window. What they say here is made up, and nothing is asked.
     ("H0-agents-ready", |app, ctx| {
         demo();
+        eframe::egui::Popup::close_all(ctx);
         ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1280.0, 860.0)));
         app.run(ctx, Command::LightAppearance);
         app.settings.animations = false;
@@ -827,7 +1031,12 @@ const SCENES: &[(&str, Step, f64)] = &[
         app.outside.links = made_up_links();
         app.choose_agents();
     }, 1.2),
-    ("H1-connect-agents", |app, _| app.dialog = Some(Dialog::Agents), 0.8),
+    ("H0a-who-should-answer", |app, _| app.dialog = Some(Dialog::AskWho { plan: Default::default() }), 0.8),
+    ("H0b-who-dark", |app, ctx| app.run(ctx, Command::DarkAppearance), 0.6),
+    ("H1-connect-agents", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        app.dialog = Some(Dialog::Agents);
+    }, 0.8),
     ("H2-copilot-switched-on", |app, ctx| app.let_agent_in(ctx, Agent::Copilot, true), 0.6),
     ("H3-ask", |app, ctx| {
         app.dialog = None;
@@ -985,6 +1194,44 @@ const SCENES: &[(&str, Step, f64)] = &[
         let path = w.machine.join(&w.root, "R/plot_weeks.R");
         app.open(ctx, path);
     }, 1.8),
+    ("K5a-upload", |app, _| {
+        let files = [("visits/2026-week-51.csv", 48_200), ("visits/2026-week-52.csv", 51_900), ("visits/README.md", 1_300)];
+        let pack = crate::transfer::Pack {
+            files: files.iter().map(|f| (f.0.to_owned(), f.1)).collect(),
+            data: files[..2].iter().map(|f| f.0.to_owned()).collect(),
+            left: vec![("visits/.env".into(), "holds passwords or keys".into())],
+            ..Default::default()
+        };
+        let place = app.workspace.as_ref().map(crate::folder::Folder::from).unwrap();
+        app.dialog = Some(Dialog::Upload(Box::new(crate::transfer::Upload { place, folder: "data/raw".into(), chosen: Vec::new(), pack: Some(Ok(pack)), taken: Vec::new(), trouble: None, dropped: false })));
+    }, 0.8),
+    ("K5b-upload-taken", |app, ctx| {
+        app.run(ctx, Command::DarkAppearance);
+        if let Some(Dialog::Upload(upload)) = &mut app.dialog {
+            upload.taken = vec!["visits/README.md".into()];
+        }
+    }, 0.8),
+    ("K5c-uploading", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        let progress = crate::transfer::Progress::default();
+        progress.total.store(101_400_000, std::sync::atomic::Ordering::Relaxed);
+        progress.done.store(43_000_000, std::sync::atomic::Ordering::Relaxed);
+        app.transfers.running = Some(crate::transfer::Transfer { label: "Uploading 3 files to server01".into(), progress: std::sync::Arc::new(progress) });
+        app.dialog = Some(Dialog::Transfer);
+    }, 0.6),
+    ("K5d-uploading-hidden", |app, _| app.dialog = None, 0.6),
+    ("K5e-downloaded", |app, ctx| {
+        app.run(ctx, Command::DarkAppearance);
+        app.transfers.running = None;
+        app.dialog = Some(Dialog::Arrived(crate::transfer::Arrived { text: "visits is in Downloads now, with 3 files.".into(), left: vec![(".env".into(), "holds passwords or keys".into())], show: Some("x".into()) }));
+    }, 0.6),
+    ("K5f-board-on-a-server", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        app.dialog = None;
+        app.run(ctx, Command::ShowBoard);
+    }, 5.0),
+    ("K5g-git-on-a-server", |app, ctx| app.run(ctx, Command::ShowGit), 1.0),
+    ("K5h-git-has-answered", |_, _| {}, 14.0),
     ("K6-start-r-there", |app, _| {
         let code = Code { text: "1".into(), file: "x.R".into(), line: 0, scope: crate::session::Scope::Part };
         app.offer(Starting { language: Language::R, programs: vec!["/opt/R/4.5.1/bin/R".into(), "/usr/bin/R".into()], chosen: 0, host: Some("server01".into()), typed: String::new(), code: vec![code] });
@@ -996,6 +1243,68 @@ const SCENES: &[(&str, Step, f64)] = &[
         app.settings.servers = vec![Spot { host: "server01".into(), folder: "/srv/projects/flu-watch".into() }, Spot { host: "server02".into(), folder: "/srv/projects/air-quality".into() }];
         app.run(ctx, Command::CloseFolder);
     }, 0.9),
+    // The user guide shows two of these, so a page is behind them and not the list with folders of this computer.
+    ("K8-connect-servers", |app, ctx| {
+        app.open_folder(ctx, in_demo("Apps/Flu Watch"));
+        app.open(ctx, in_demo("Apps/Flu Watch/R/plot_weeks.R"));
+        app.settings.steady = vec!["server01".into(), "gpu-box".into(), "server02".into()];
+        app.keep_servers(ctx);
+        app.servers.names = vec!["connect-test".into()];
+        app.dialog = Some(Dialog::Servers);
+    }, 2.5),
+    ("K8a-some-need-you", |app, ctx| {
+        app.pretend_held(ctx, "gpu-box", crate::steady::State::Away("ssh: connect to host gpu-box port 22: Connection timed out".into()));
+        app.pretend_held(ctx, "server02", crate::steady::State::Needs("ana@server02: Permission denied (publickey,password).".into()));
+    }, 0.8),
+    ("K8b-servers-in-dark", |app, ctx| app.run(ctx, Command::DarkAppearance), 0.8),
+    ("K9-add-a-server", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        app.offer_folder_on(None);
+    }, 0.8),
+    ("KA-connect-github", |app, _| {
+        app.settings.hubs.clear();
+        app.dialog = Some(Dialog::Github(crate::hub::Joining { host: "github.example.org".into(), keys: made_up_keys(), ..Default::default() }));
+    }, 0.8),
+    ("KB-key-not-known", |app, ctx| {
+        app.hubs.pretend = Some(|hub| if hub.host == "github.com" { Ok("ana-reyes".into()) } else { Err(format!("git@{}: Permission denied (publickey).", hub.host)) });
+        let Some(Dialog::Github(joining)) = app.dialog.take() else { return };
+        app.join_github(ctx, joining);
+    }, 0.9),
+    ("KC-no-key-yet", |app, _| app.dialog = Some(Dialog::Github(crate::hub::Joining { host: "github.example.org".into(), ..Default::default() })), 0.8),
+    ("KD-new-passphrase", |app, ctx| {
+        let (reply, _) = std::sync::mpsc::channel();
+        let question = Question::new("+1@new-key".into(), "", "Enter passphrase for \"C:\\Users\\ana/.ssh/id_ed25519\" (empty for no passphrase): ".into(), reply);
+        app.server_happened(ctx, crate::server::Happened::Asked(question));
+    }, 0.8),
+    ("KE-github-connected", |app, ctx| {
+        app.answer_ssh(Some(String::new()));
+        app.hubs.pretend = Some(|_| Ok("ana-reyes".into()));
+        for host in ["github.com", "github.example.org"] {
+            app.settings.hubs.push(crate::hub::Hub { host: host.into(), user: "git".into(), account: "ana-reyes".into() });
+        }
+        app.run(ctx, Command::ConnectGithub);
+    }, 0.8),
+    ("KF-github-in-a-small-window", |app, ctx| {
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(720.0, 460.0)));
+        app.dialog = Some(Dialog::Github(crate::hub::Joining { host: "github.example.org".into(), adding: true, keys: made_up_keys(), ..Default::default() }));
+    }, 0.9),
+    ("KG-servers-in-a-small-window", |app, ctx| app.run(ctx, Command::ConnectServers), 0.8),
+    ("KH-both-on-the-page", |app, ctx| {
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1280.0, 860.0)));
+        app.dialog = None;
+        app.run(ctx, Command::ShowIntegrations);
+    }, 1.0),
+    ("KI-servers-put-away", |app, ctx| {
+        app.run(ctx, Command::ShowIntegrations);
+        for host in std::mem::take(&mut app.settings.steady) {
+            app.servers.lines.retain(|l| l.host != host);
+        }
+        app.settings.hubs.clear();
+        app.settings.github = None;
+        app.hubs.pretend = None;
+        app.docs.clear();
+        app.active = None;
+    }, 0.5),
     ("L0-breakpoints", |app, ctx| {
         demo_scripts();
         app.run(ctx, Command::LightAppearance);
@@ -1122,7 +1431,7 @@ const SCENES: &[(&str, Step, f64)] = &[
     ("N4-specification-dark", |app, ctx| {
         app.run(ctx, Command::DarkAppearance);
         app.agents.connected = vec![Agent::Claude];
-        app.say_to_agent(ctx, crate::spec::plan_it("FR-4"));
+        app.say_to_agent(ctx, crate::spec::write_it("FR-4"));
     }, 0.9),
     ("N5-epic-dark", |app, _| {
         app.planning.shown = true;
@@ -1225,7 +1534,7 @@ const SCENES: &[(&str, Step, f64)] = &[
         app.dialog = None;
         app.agents.tasks.clear();
         app.settings.show_agents = true;
-        let id = app.agents.begin(crate::agent::Who::Elsewhere(made_up_agent()), crate::machine::Machine::Local, in_demo("Apps/Flu Report"), "FR-9 Compare with last winter".into());
+        let id = app.agents.begin(crate::agent::Who::Elsewhere(made_up_agent()), in_demo("Apps/Flu Report").into(), "FR-9 Compare with last winter".into());
         app.agents.current = Some(id);
         if let Some(task) = app.agents.task(id) {
             use crate::agent::Entry;
@@ -1964,7 +2273,7 @@ fn made_up_log() -> Vec<crate::audit::Note> {
         note(1_490, Sort::Program, "Opened a project", "Flu Report".into()),
         note(1_488, Sort::Files, "Opened a file", file("scripts/01-load.R")).sum(before.into()),
         note(1_475, Sort::Code, "Ran code", file("scripts/01-load.R")).text("code", "visits <- read.csv(\"data/visits.csv\")").ended(Outcome::Started),
-        note(1_475, Sort::Code, "Finished code", file("scripts/01-load.R")).ended(Outcome::Failed("cannot open file 'data/visits.csv': No such file or directory".into())),
+        note(1_475, Sort::Code, "Finished code", file("scripts/01-load.R")).ended(Outcome::Failed("The code ended with an error.".into())),
         note(1_460, Sort::Settings, "Changed a setting", "code help".into()).with("change", serde_json::json!({ "was": false, "is": true })),
         note(58, Sort::Agents, "Asked an agent", "Plot visits for every week".into()).with("agent", "Claude Code").text("question", "Draw one line for each clinic."),
         note(57, Sort::Left, "Sent to agents", "Claude Code".into()).with("what", serde_json::json!(["R/plot_weeks.R"])).with("bytes", 612),
@@ -2126,6 +2435,10 @@ fn propose(app: &mut App, ctx: &Context, name: &str, text: &str) {
     let what = What::File { name: name.into(), text: text.into() };
     let letter = Letter { id: format!("0000000001-{}-{name}", task.token), agent: task.who.name().into(), by: Some(task.token.clone()), root: task.root.clone(), why: String::new(), task: None, what, answer: Answer::Waiting, checks: None };
     app.receive(ctx, vec![letter]);
+}
+
+fn made_up_keys() -> Vec<crate::hub::Key> {
+    [("id_ed25519", "Ed25519"), ("id_rsa", "RSA")].map(|(name, kind)| crate::hub::Key { name: name.into(), kind, line: "made up".into() }).into()
 }
 
 /// A pretend language server for the small project.
@@ -2411,6 +2724,81 @@ fn in_demo(name: &str) -> String {
 }
 
 /// Writes the made-up projects. Everything in them is invented.
+/// A page with everything that a page can have.
+const PAGE: &str = "# How the forecast works
+
+The model reads **twelve stations** every hour and says how likely rain is in the next six. It is described in [the plan](../README.md), and its code is in `forecast.py`.
+
+> [!NOTE]
+> All numbers on this page are made up. They show what the page looks like, and nothing else.
+
+## What happens every hour
+
+1. The readings of the last day are loaded.
+2. Stations that report twice are counted once.
+   - The later reading stays.
+   - A station that is silent for ~~two~~ three hours is left out.
+3. The model is fitted again[^fit].
+
+![Rain in the last day, by hour](<rain by hour.png>)
+
+## What the parts mean
+
+| Part | Unit | Weight |
+|:-----|:----:|-------:|
+| Pressure | hPa | 0.42 |
+| Humidity | % | 0.31 |
+| Wind from the west | m/s | 0.18 |
+
+The chance of rain follows from all of them:
+
+$$\\log\\left(\\frac{p}{1-p}\\right) = \\beta_0 + \\sum_{i=1}^{n} \\beta_i x_i$$
+
+Here $x_i$ is the reading of a station, and $\\beta_i$ its weight.
+
+```python
+def chance(readings, weights):
+    \"\"\"How likely rain is in the next six hours.\"\"\"
+    score = sum(w * r for w, r in zip(weights, readings))
+    return 1 / (1 + math.exp(-score))  # between 0 and 1
+```
+
+## What is still open
+
+- [x] Drop the duplicates
+- [x] Compare with last winter
+- [ ] Ask the harbour for its readings
+- [ ] Write about it on https://example.org/rain
+
+### Words
+
+The forecast looks at a *region*, which is a group of stations that are no more than 40 km apart.
+
+[^fit]: Not from the start. It goes on from the weights of the hour before.
+";
+
+const ANSWER: &str = "## Three stations are left out
+
+They were silent for more than **three hours**, and `drop_silent` in [forecast.py](forecast.py#L12) removes them before the model sees anything.
+
+1. **Harbour**: no readings since 04:00
+2. **North Pier**: sends the same value every hour
+
+| Station | Last reading |
+|:--|--:|
+| Harbour | 04:00 |
+| North Pier | 06:00 |
+
+To keep them, raise the limit:
+
+```python
+readings = drop_silent(readings, hours=6)
+```
+
+- [x] Looked at the readings
+- [ ] Ask who looks after them
+";
+
 fn demo() {
     // Made by scene 54 of an earlier run.
     _ = std::fs::remove_dir_all(in_demo("Flu Season"));

@@ -184,7 +184,7 @@ impl App {
         let mut seen = Vec::new();
         self.keep_looking(ctx, PAUSE, move || {
             let roots = watched.lock().unwrap().clone();
-            let now: Vec<_> = roots.into_iter().map(|r| (board::versions(&r), delivery::version(&r), r)).collect();
+            let now: Vec<_> = roots.into_iter().map(|r| (board::versions(&r).unwrap_or_default(), delivery::version(&r), r)).collect();
             let changed = !now.is_empty() && !seen.is_empty() && seen != now;
             seen = now;
             changed.then_some(Event::BoardsTouched)

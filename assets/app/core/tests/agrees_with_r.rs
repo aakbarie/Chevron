@@ -11,12 +11,27 @@ fn the_core_finds_the_same_as_r() {
     let expected = include_str!("from_r.csv");
     let mut checked = 0;
     for line in expected.lines().skip(1) {
-        let r: Vec<f64> = line.split(',').map(|value| value.parse().unwrap()).collect();
+        let r: Vec<f64> = line
+            .split(',')
+            .map(|value| value.parse().unwrap())
+            .collect();
         let found = difference(&weeks, r[0]).unwrap();
-        for (what, ours, theirs) in [("effect", found.effect, r[1]), ("standard_error", found.standard_error, r[2]), ("low", found.low, r[3]), ("high", found.high, r[4])] {
-            assert!((ours - theirs).abs() <= CLOSE * theirs.abs().max(1.0), "{what} at level {}: the core has {ours}, R has {theirs}", r[0]);
+        for (what, ours, theirs) in [
+            ("effect", found.effect, r[1]),
+            ("standard_error", found.standard_error, r[2]),
+            ("low", found.low, r[3]),
+            ("high", found.high, r[4]),
+        ] {
+            assert!(
+                (ours - theirs).abs() <= CLOSE * theirs.abs().max(1.0),
+                "{what} at level {}: the core has {ours}, R has {theirs}",
+                r[0]
+            );
             checked += 1;
         }
     }
-    assert!(checked > 0, "from_r.csv is empty. Run research/estimate.R first.");
+    assert!(
+        checked > 0,
+        "from_r.csv is empty. Run research/estimate.R first."
+    );
 }

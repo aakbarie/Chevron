@@ -2,6 +2,7 @@
 //! and checks what ends up on screen and on disk.
 
 use std::fs;
+use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
 use dataflow::{Flow, Journal, Rules};
@@ -11,6 +12,7 @@ use crate::agent::{Agent, Entry, Message, Request, Verdict};
 use crate::app::{App, Command, Dialog, Pick};
 use crate::editor;
 use crate::explorer::{Done, Order, Preview, Which, Work};
+use crate::help::{Piece, Step, Tongue};
 use crate::history::{self, History};
 use crate::machine::Machine;
 use crate::machine::tests::TempDir;
@@ -134,8 +136,9 @@ impl Ui {
     fn settle(&mut self) {
         let start = Instant::now();
         self.frame(vec![]);
-        while self.app.busy > 0 || self.app.dial.is_some() || self.app.memory.busy() || self.app.team_is_busy() || self.app.board_is_busy() || self.app.overview_is_busy() || self.app.services_are_busy() || self.app.git_is_busy() || self.app.search_is_busy() || self.app.chain_is_busy() || self.app.requests.busy() || self.app.help_is_busy() || self.app.errands.busy() || self.app.others_are_busy() || self.app.log_is_busy() || self.previewing() {
-            assert!(start.elapsed() < Duration::from_secs(60), "background work did not finish");
+        while self.app.busy > 0 || self.app.dial.is_some() || self.app.memory.busy() || self.app.team_is_busy() || self.app.board_is_busy() || self.app.overview_is_busy() || self.app.services_are_busy() || self.app.git_is_busy() || self.app.search_is_busy() || self.app.chain_is_busy() || self.app.requests.busy() || self.app.help_is_busy() || self.app.errands.busy() || self.app.others_are_busy() || self.previewing() || self.app.log_is_busy() {
+            // Git on the pretend server takes many small steps, each with a shell of its own, and other tests run beside this one.
+            assert!(start.elapsed() < Duration::from_secs(240), "background work did not finish");
             // Each frame counts as a moment for messages that go away again, so long waits need longer pauses.
             std::thread::sleep(if start.elapsed() < Duration::from_millis(200) { Duration::from_millis(1) } else { Duration::from_millis(25) });
             self.frame(vec![]);
@@ -192,10 +195,13 @@ impl Ui {
 
     /// Wait until the page has stopped gliding.
     fn rest(&mut self) {
+        let mut still = 0;
         for _ in 0..200 {
             let before: Vec<_> = self.nodes.iter().map(|n| n.1).collect();
             self.frame(vec![]);
-            if self.nodes.iter().map(|n| n.1).eq(before) {
+            // It begins so slowly that nothing seems to move at first.
+            still = if self.nodes.iter().map(|n| n.1).eq(before) { still + 1 } else { 0 };
+            if still == 4 {
                 return;
             }
         }
@@ -316,6 +322,8 @@ impl Ui {
                         }
                         write!(replies, "\u{1e}{kind} {}\n", crate::session::escape(&text))
                     }
+                    // An error that quotes data.
+                    [id, _, _, _, code] if code.contains("no_such_week") => write!(replies, "\u{1e}error Mira Holm has no such week\n\u{1e}done {id}\n"),
                     [id, kind, _, _, code] if code != "wait" => write!(replies, "\u{1e}out {kind} <{code}>\n\u{1e}done {id}\n"),
                     // Asked to stop what never answered.
                     [_] => write!(replies, "\u{1e}error Stopped\n\u{1e}done 1\n"),
@@ -466,11 +474,20 @@ fn smoke_every_screen_at_every_size() {
         ui.settle();
         ui.press(Modifiers::NONE, Key::Escape);
         assert!(ui.app.review.is_none());
-        for dialog in [Dialog::Close(id), Dialog::Quit, Dialog::Conflict(id), Dialog::Create { parent: "x".into(), folder: true, name: String::new() }] {
+        for dialog in [Dialog::Close(id), Dialog::Quit, Dialog::Conflict(id), Dialog::Create { parent: "x".into(), folder: true, name: String::new() }, Dialog::Wish(Default::default()), Dialog::AskWho { plan: Default::default() }] {
             ui.app.dialog = Some(dialog);
             ui.settle();
             ui.app.dialog = None;
         }
+        // An agent plans, first on an empty board and then with its last words on it.
+        ui.app.plan_with_agent(&ui.ctx.clone(), Default::default());
+        ui.settle();
+        let id = ui.app.planning.planners[0].task;
+        for message in [Message::Step("long ".repeat(200)), Message::Say("Why? ".repeat(200)), Message::Done] {
+            ui.app.hear(&ui.ctx.clone(), id, message);
+            ui.settle();
+        }
+        ui.wait_for(|ui| ui.app.planning.planners[0].stage == crate::planner::Stage::Silent);
     }
 }
 
@@ -1250,6 +1267,7 @@ fn markdown_wraps_and_is_edited_like_any_other_file() {
     let long = "word ".repeat(200);
     ui.write("page.md", &format!("# Title\n\n{long}\nlast **bold** line\n"));
     ui.open("page.md");
+    ui.click(&format!("Write in the text of the page ({})", crate::view::keys(Command::ReadOrWrite)));
     assert!(ui.nodes.iter().any(|(l, _)| l.contains("Markdown") && l.contains("205 words")));
     ui.ctrl(Key::F);
     ui.typing("last");
@@ -1271,6 +1289,51 @@ fn menus_and_the_search_field_work_with_the_mouse() {
     ui.typing("lib");
     ui.press(Modifiers::NONE, Key::Enter);
     assert_eq!(ui.text(), "pub fn lib() {}\n");
+}
+
+#[test]
+fn everything_in_a_menu_can_be_reached_in_a_low_window() {
+    let last = |ui: &Ui| ui.nodes.iter().rfind(|(l, _)| l.starts_with(Command::Commands.label())).map(|n| n.1).expect("the last command is there");
+    for size in [vec2(720.0, 460.0), vec2(720.0, 300.0), vec2(1280.0, 800.0)] {
+        let mut ui = Ui::new();
+        ui.size = size;
+        ui.settle();
+        ui.click("More");
+        let button = ui.nodes.iter().find(|(l, _)| l == "More").unwrap().1;
+        assert!(last(&ui).bottom() > size.y - 20.0, "it does not fit in {size}, or this test proves nothing");
+        // An arrow says that there is more, and leads there while the pointer is on it.
+        assert!(!ui.sees("More Above"));
+        let arrow = ui.nodes.iter().find(|(l, _)| l == "More Below").unwrap().1.center();
+        ui.frame(vec![Event::PointerMoved(arrow)]);
+        for _ in 0..400 {
+            ui.frame(vec![]);
+        }
+        assert!(last(&ui).bottom() < size.y, "{} in {size}", last(&ui));
+        assert!(ui.sees("More Above") && !ui.sees("More Below"));
+        ui.press(Modifiers::NONE, Key::Escape);
+        ui.click("More");
+
+        // With the wheel, over the menu.
+        ui.frame(vec![Event::PointerMoved(pos2(last(&ui).center().x, button.bottom() + 80.0))]);
+        for _ in 0..60 {
+            ui.frame(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -40.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Modifiers::NONE }]);
+        }
+        ui.rest();
+        let place = last(&ui);
+        assert!(place.top() > button.bottom() && place.bottom() < size.y, "{place} in {size}");
+        ui.click_at(place.center());
+        assert!(ui.app.palette.is_some(), "and it works there");
+
+        // With the arrow keys. Up goes to the end of the menu.
+        ui.press(Modifiers::NONE, Key::Escape);
+        ui.click("More");
+        ui.press(Modifiers::NONE, Key::ArrowUp);
+        ui.rest();
+        assert!(last(&ui).bottom() < size.y, "{} in {size}", last(&ui));
+        let chosen = ui.ctx.memory(|m| m.focused()).and_then(|id| ui.ctx.read_response(id)).map(|r| (r.rect, r.sense));
+        ui.press(Modifiers::NONE, Key::Enter);
+        assert!(ui.app.palette.is_some(), "{chosen:?}, not {} in {size}", last(&ui));
+    }
 }
 
 #[test]
@@ -1924,14 +1987,20 @@ impl Ui {
     /// Let a pretend Claude Code work in the window. It has the real tools of Chevron, and does what the function
     /// says: with the text of each question, a way to use a tool, and a way to say something.
     fn with_worker(act: impl Fn(&str, &dyn Fn(&str, serde_json::Value) -> String, &mut dyn FnMut(serde_json::Value)) + Send + Sync + 'static) -> Self {
-        use serde_json::{Value, json};
         let mut ui = Self::new();
-        let mailbox = Mailbox { folder: ui.dir.0.join("Agents") };
-        ui.app.watch_mail(&ui.ctx.clone(), mailbox.clone());
-        ui.app.agents.connected = vec![Agent::Claude];
+        ui.let_work(act);
+        ui
+    }
+
+    /// The same for a window that is there already.
+    fn let_work(&mut self, act: impl Fn(&str, &dyn Fn(&str, serde_json::Value) -> String, &mut dyn FnMut(serde_json::Value)) + Send + Sync + 'static) {
+        use serde_json::{Value, json};
+        let mailbox = Mailbox { folder: self.dir.0.join("Agents") };
+        self.app.watch_mail(&self.ctx.clone(), mailbox);
+        self.app.agents.connected = vec![Agent::Claude];
         let act = std::sync::Arc::new(act);
-        ui.app.agents.start = Some(Box::new(move |_, ctx, agent, root, token| {
-            let server = crate::mcp::Server::new(Ok((root.to_owned(), mailbox.clone())), Flow::default(), Settings::default).for_task(Some(token.to_owned()));
+        self.app.agents.start = Some(Box::new(move |app, ctx, agent, root, token| {
+            let server = crate::agent::answers(app, root, token, Settings::default)?();
             let (ctx, act) = (ctx.clone(), act.clone());
             Ok(crate::worker::pretend::agent(agent, move || ctx.request_repaint(), move |m, say| {
                 let Some(text) = crate::worker::pretend::question(m) else { return true };
@@ -1959,7 +2028,6 @@ impl Ui {
                 true
             }))
         }));
-        ui
     }
 
     /// Wait until no agent works any more.
@@ -2077,6 +2145,19 @@ fn agents_in_the_window_are_switched_on_and_off_by_the_user() {
 }
 
 #[test]
+fn planning_without_an_agent_on_this_computer_says_what_is_missing() {
+    let mut ui = Ui::new();
+    let dir = TempDir::new();
+    let computer = crate::connect::tests::made_up(&dir);
+    fs::remove_dir_all(&computer.home).unwrap();
+    ui.app.outside.computer = Some(computer);
+    ui.app.plan_with_agent(&ui.ctx.clone(), Default::default());
+    ui.wait_for(|ui| ui.sees_part("Neither Claude Code nor GitHub Copilot was found"));
+    ui.click("More Ways…");
+    assert!(ui.sees("Connect Agents"));
+}
+
+#[test]
 fn an_agent_is_not_even_asked_about_a_closed_project() {
     let mut ui = Ui::with_worker(|_, _, _| panic!("nobody should ask"));
     let root = ui.dir.0.to_string_lossy().into_owned();
@@ -2135,6 +2216,8 @@ fn what_the_user_decided_can_be_found_later() {
     ui.ctrl(Key::R);
     ui.click("Accept plot.R");
     ui.wait_for(|ui| ui.disk("Flu Watch/plot.R") == "plot(1:52)\n");
+    // Each decision is written down in the background, so the second one could overtake the first.
+    ui.wait_for(|_| History { folder: folder.clone() }.recent(10, |_| true).len() == 1);
     ui.click("Reject extra.R");
     ui.letter(&root, What::Edit { name: "plot.R".into(), old: "nothing like it".into(), new: "x".into() });
     ui.letter(&root, What::Plan { ideas: vec![Idea { title: "Colours".into(), kind: Kind::Task, ..Default::default() }, Idea { title: "Sounds".into(), kind: Kind::Task, ..Default::default() }] });
@@ -2215,6 +2298,15 @@ fn logging() -> (Ui, TempDir) {
 }
 
 impl Ui {
+    /// Turn the log on for a window that is there already. It ends with the folder that this returns.
+    fn keep_a_log(&mut self) -> TempDir {
+        let place = TempDir::new();
+        self.app.settings.name = Some("Ana".into());
+        self.app.keep_log(&self.ctx.clone(), crate::audit::tests::book_in(&place));
+        self.app.turn_log(true);
+        place
+    }
+
     /// All entries from the first to the last, once everything is written.
     fn log(&mut self) -> Vec<crate::audit::Entry> {
         assert!(self.app.audit.log.finish(Duration::from_secs(20)), "{:?}", self.app.audit.log.trouble());
@@ -2300,6 +2392,21 @@ fn the_audit_log_tells_what_ran_and_what_the_user_chose() {
     let changed: Vec<&str> = entries.iter().filter(|e| e.what == "Changed a setting").map(|e| e.about.as_str()).collect();
     assert_eq!(changed, ["code help"]);
     assert!(!entries.iter().any(|e| e.details.contains("<token")), "what code prints stays out");
+}
+
+#[test]
+fn the_audit_log_does_not_keep_what_an_error_says() {
+    let (mut ui, _place) = logging();
+    ui.app.turn_log(true);
+    ui.echo(Language::R, "weeks.R", "no_such_week(cases)\n");
+    ui.app.run(&ui.ctx.clone(), Command::RunFile);
+    ui.finish();
+    assert!(ui.printed().iter().any(|t| t.contains("Mira Holm")), "the page still says it");
+    assert_eq!(ui.logged("Code"), ["Ran code: weeks.R (Ana, Started)", "Finished code: weeks.R (Ana, Failed)"]);
+    let entries = ui.log();
+    let ended = entries.iter().find(|e| e.what == "Finished code").unwrap();
+    assert_eq!(ended.details()["why"], "The code ended with an error.");
+    assert!(!entries.iter().any(|e| format!("{} {}", e.about, e.details).contains("Mira")), "an error may quote data");
 }
 
 #[test]
@@ -2769,6 +2876,8 @@ fn agents_are_connected_with_a_button() {
     ui.app.outside.computer = Some(crate::connect::tests::made_up(&dir));
     ui.app.look_for_agents(&ui.ctx.clone());
     ui.wait_for(|ui| ui.sees("Claude Code: Ready to use"));
+    // The whole sheet fits, so nobody has to scroll to its last lines.
+    ui.size.y = 1200.0;
     ui.click("Connect Agents…");
     ui.wait_for(|ui| ui.sees("Codex: Not found here"));
     assert!(!dir.0.join("home/.claude.json").exists(), "nothing changes until the user says so");
@@ -2923,6 +3032,7 @@ fn ctrl_click_opens_a_link() {
     let mut ui = Ui::with_memory();
     ui.make("notes/A.md", "[[B]]\n\nthe end");
     ui.make("notes/B.md", "This is B. #tagged");
+    ui.app.settings.read_first = false;
     ui.app.open_at(&ui.ctx.clone(), ui.at("notes/A.md"), None);
     ui.app.learn(&ui.ctx.clone(), None);
     ui.settle();
@@ -3025,6 +3135,8 @@ fn smoke_the_second_memory_at_every_size() {
         ui.app.dialog = None;
         ui.app.open_at(&ui.ctx.clone(), ui.at("notes/Note 1.md"), None);
         ui.settle();
+        assert!(ui.sees_part("Linked from") || ui.sees("Note 7"), "{:?}", ui.nodes);
+        ui.keys_of(Command::ReadOrWrite);
         ui.typing("[[");
         ui.press(Modifiers::NONE, Key::ArrowDown);
         ui.press(Modifiers::NONE, Key::Tab);
@@ -3118,6 +3230,9 @@ fn a_new_project_has_a_guide_and_its_agents_know_that() {
     ui.app.check_files(&ui.ctx.clone());
     ui.wait_for(|ui| ui.front_doc().is_some_and(|d| d.text.contains("| `app.R` | Shows the visits of each clinic. |")));
     // While somebody writes in it, Chevron leaves it alone.
+    ui.typing("Mine. ");
+    assert!(ui.message().starts_with("This page is open for reading.") && !ui.text().contains("Mine"), "{}", ui.message());
+    ui.keys_of(Command::ReadOrWrite);
     ui.typing("Mine. ");
     ui.make("Projects/Flu Season/b.R", "# Another one.\n");
     ui.app.check_files(&ui.ctx.clone());
@@ -3585,6 +3700,189 @@ fn a_plan_from_an_agent_needs_a_yes() {
     assert!(ui.app.planning.plans.is_empty());
 }
 
+/// A plan as an agent sends it: an epic with two tasks, or only tasks for something that is there.
+fn made_up_plan(below: Option<&str>) -> serde_json::Value {
+    use serde_json::json;
+    let task = |id: &str, title: &str, after: &[&str]| json!({ "id": id, "kind": "task", "title": title, "part_of": below.unwrap_or("data"), "done_when": ["It works"], "after": after });
+    let mut items = vec![task("load", "Load the visits", &[]), task("clean", "Clean the visits", &["load"])];
+    if below.is_none() {
+        items.insert(0, json!({ "id": "first", "kind": "milestone", "title": "A first report" }));
+        items.insert(1, json!({ "id": "data", "kind": "epic", "title": "Data", "part_of": "first" }));
+    }
+    json!({ "why": "Data first, as everything needs it.", "items": items })
+}
+
+#[test]
+fn an_agent_plans_and_the_user_only_accepts() {
+    use crate::worker::pretend::{text, tool};
+    let mut ui = Ui::with_worker(|asked, act, say| {
+        assert!(asked.contains("Plan this project for me. This is what I want: A report for three clinics.\n\n"), "{asked}");
+        say(tool("propose_plan", serde_json::json!({})));
+        let answer = act("propose_plan", made_up_plan(None));
+        assert!(answer.contains("It takes the place of this one"), "{answer}");
+        say(text("The plan is on your board."));
+    });
+    ui.make("Flu Watch/README.md", "# Flu Watch\n");
+    let folder = ui.at("Flu Watch");
+    ui.app.open_folder(&ui.ctx.clone(), folder);
+    ui.settle();
+    // What the user is writing to an agent stays there.
+    ui.app.agents.draft = "Something else".into();
+    ui.ctrl(Key::K);
+    ui.typing("A report for three clinics");
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert!(!ui.sees("What should be ready first?") && ui.app.planning.quick.is_empty(), "{:?}", ui.nodes);
+    ui.wait_for(|ui| ui.sees("Add 4 to Board"));
+    ui.answered();
+    assert!(ui.sees("Data first, as everything needs it.") && !ui.sees("Stop"));
+    assert!(!std::path::Path::new(&ui.at("Flu Watch/board")).exists(), "nothing is added yet");
+    assert_eq!((ui.app.agents.current, ui.app.agents.draft.as_str(), ui.app.agents.tasks[0].title.as_str()), (None, "Something else", "Plan Flu Watch"));
+    ui.click("Add 4 to Board");
+    assert!(ui.sees("FW-4 Clean the visits, Waits for FW-3"), "{:?}", ui.nodes);
+    assert!(ui.app.planning.planners.is_empty() && ui.sees("New Task…"));
+}
+
+#[test]
+fn an_agent_that_asks_back_gets_an_answer_and_plans_again() {
+    use crate::worker::pretend::text;
+    let mut ui = Ui::with_worker(|asked, act, say| {
+        let made = |plan| assert!(act("propose_plan", plan).contains("The user will see this"));
+        if asked.ends_with("Per week") {
+            made(made_up_plan(Some("FW-2")));
+        } else if asked.ends_with("Only one") {
+            let mut plan = made_up_plan(Some("FW-2"));
+            plan["items"].as_array_mut().unwrap().pop();
+            made(plan);
+        } else {
+            assert!(asked.contains("Plan FW-2 “Report” for me.\n\nRead it on the board together with its specification"), "{asked}");
+            say(text("Is the report per week or per day?"));
+        }
+    });
+    let _place = ui.keep_a_log();
+    for (name, text) in [("README.md", "# Flu Watch\n"), ("board/FW-1.md", "---\nkind: milestone\n---\n\n# Spring\n"), ("board/FW-2.md", "---\nkind: epic\npart of: FW-1\n---\n\n# Report\n")] {
+        ui.make(&format!("Flu Watch/{name}"), text);
+    }
+    let folder = ui.at("Flu Watch");
+    ui.app.open_folder(&ui.ctx.clone(), folder);
+    ui.settle();
+    ui.ctrl(Key::K);
+    // A board without tasks says what comes next, and an epic can be planned by itself.
+    assert!(ui.sees("What has to be done for it?") && ui.sees("Plan with Claude Code"));
+    ui.click("Epic Report");
+    ui.click("Ask Claude Code to Plan It");
+    ui.wait_for(|ui| ui.sees("Answer…"));
+    assert!(ui.sees("Is the report per week or per day?"), "{:?}", ui.nodes);
+    ui.click("Answer…");
+    ui.typing("Per week");
+    ui.press(Modifiers::NONE, Key::Enter);
+    ui.wait_for(|ui| ui.sees("Add 2 to Board"));
+    ui.answered();
+    assert!(!ui.sees("Answer…") && !ui.sees("Stop") && ui.app.agents.tasks.len() == 1);
+    // The user wants it to be different. The new plan takes the place of the old one.
+    ui.click("Ask for Changes…");
+    ui.typing("Only one");
+    ui.press(Modifiers::NONE, Key::Enter);
+    ui.wait_for(|ui| ui.sees("Add 1 to Board"));
+    ui.answered();
+    assert!(!ui.sees("Add 2 to Board"));
+    ui.click("Add 1 to Board");
+    assert_eq!(ui.answers(), [Answer::Failed("Your newer plan took its place.".into()), Answer::Accepted]);
+    let decided: Vec<String> = ui.logged("Agents").into_iter().filter(|e| e.contains("what an agent proposed")).map(|e| e.split(':').next().unwrap().to_owned()).collect();
+    assert_eq!(decided, ["Did not take what an agent proposed", "Accepted what an agent proposed"]);
+    assert_eq!(ui.item("FW-3").part_of.as_deref(), Some("FW-2"));
+    assert!(!ui.sees("What has to be done for it?"));
+}
+
+#[test]
+fn a_new_project_is_planned_as_soon_as_it_is_there() {
+    let mut ui = Ui::with_worker(|asked, act, _| {
+        assert!(asked.contains("This is what I want: A first report."), "{asked}");
+        assert!(act("read_board", serde_json::json!({})).contains("A first report"), "the milestone is there already");
+        act("propose_plan", made_up_plan(Some("FW-1")));
+    });
+    let create = |ui: &mut Ui, name: &str| {
+        ui.app.run(&ui.ctx.clone(), Command::NewProject);
+        ui.settle();
+        ui.typing(name);
+        if let Some(Dialog::Project(draft)) = &mut ui.app.dialog {
+            draft.goal = "A first report".into();
+        }
+        ui.settle();
+    };
+    create(&mut ui, "Flu Watch");
+    assert!(ui.app.settings.plan_projects);
+    ui.click("Create Project");
+    ui.wait_for(|ui| ui.sees("Add 2 to Board"));
+    ui.answered();
+    ui.click("Add 2 to Board");
+    assert!(ui.sees("FW-3 Clean the visits, Waits for FW-2"), "{:?}", ui.nodes);
+    // Only as long as the user wants that.
+    create(&mut ui, "Rain");
+    ui.click("Claude Code proposes epics and tasks for it");
+    assert!(!ui.app.settings.plan_projects);
+    ui.click("Create Project");
+    assert!(ui.sees("Milestone A first report") && ui.sees("Plan with Claude Code"), "{:?}", ui.nodes);
+    assert_eq!(ui.app.agents.tasks.len(), 1);
+}
+
+#[test]
+fn a_plan_waits_until_the_user_says_who_makes_it() {
+    let mut ui = Ui::with_worker(|_, act, _| _ = act("propose_plan", made_up_plan(None)));
+    let dir = TempDir::new();
+    ui.app.agents.connected.clear();
+    ui.app.outside.computer = Some(crate::connect::tests::made_up(&dir));
+    ui.ctrl(Key::K);
+    ui.typing("A first report");
+    ui.click("Plan with an Agent…");
+    ui.wait_for(|ui| ui.sees("Claude Code"));
+    assert!(ui.sees("Who should plan this?") && ui.app.agents.tasks.is_empty());
+    ui.click("Cancel");
+    assert_eq!(ui.app.planning.quick, "A first report", "nothing that was typed is lost");
+    ui.click("Plan with an Agent…");
+    ui.click("Claude Code");
+    ui.wait_for(|ui| ui.sees("Add 4 to Board"));
+    ui.answered();
+    ui.click("Reject Plan");
+    assert!(ui.sees("What should be ready first?") && ui.app.planning.planners.is_empty());
+}
+
+#[test]
+fn planning_can_be_stopped_and_says_when_it_fails() {
+    let mut ui = Ui::with_worker(|_, _, _| {});
+    let root = ui.dir.0.to_string_lossy().into_owned();
+    ui.app.agents.start = None;
+    ui.ctrl(Key::K);
+    ui.click("Plan with Claude Code");
+    assert!(ui.sees("Stop") && ui.sees("Show Conversation") && !ui.sees("Plan with Claude Code"), "{:?}", ui.nodes);
+    ui.app.plan_with_agent(&ui.ctx.clone(), Default::default());
+    ui.settle();
+    assert_eq!((ui.message(), ui.app.agents.tasks.len()), ("Claude Code is planning this already", 1));
+    ui.click("Stop");
+    assert!(ui.sees("What should be ready first?") && !ui.app.agents.working());
+    // The user does not let agents see this project.
+    ui.app.agents.start = Some(Box::new(|_, _, _, _, _| Err("no".into())));
+    ui.app.settings.closed.push(root);
+    ui.click("Plan with Claude Code");
+    ui.wait_for(|ui| ui.sees("Try Again"));
+    assert!(ui.sees_part("You do not let agents use"), "{:?}", ui.nodes);
+    ui.click("Try Again");
+    ui.wait_for(|ui| ui.sees("Try Again"));
+    assert_eq!(ui.app.planning.planners.len(), 1, "it takes the place of the first");
+    ui.click("Hide");
+    assert!(!ui.sees("Try Again") && ui.sees("What should be ready first?"));
+    // With something on the board, the command asks what comes next.
+    ui.app.planning.quick = "First".into();
+    ui.app.add_quickly(&ui.ctx.clone(), crate::board::Kind::Milestone);
+    ui.settle();
+    ui.app.run(&ui.ctx.clone(), Command::PlanProject);
+    ui.settle();
+    assert!(ui.sees("What comes next?"));
+    ui.typing("Faster");
+    assert!(matches!(&ui.app.dialog, Some(Dialog::Wish(w)) if w.text == "Faster"));
+    ui.click("Cancel");
+    assert!(ui.app.dialog.is_none());
+}
+
 #[test]
 fn an_epic_has_one_page_that_says_what_it_is_for() {
     let mut ui = Ui::with_board(&["kind: epic|Report", "kind: task; part of: FW-1|Plot them", "kind: milestone|Spring"]);
@@ -3609,10 +3907,10 @@ fn an_epic_has_one_page_that_says_what_it_is_for() {
     let board = ui.app.planning.board.clone();
     assert!(board.brief(board.get("FW-2").unwrap()).contains("Clinics see the week on Monday."));
 
+    // A page that is there is not written again.
     ui.app.agents.connected = vec![Agent::Claude];
     ui.settle();
-    ui.click("Ask Claude Code to Plan It");
-    assert!(ui.app.agents.draft.starts_with("Use Chevron to plan FW-1:") && ui.app.agents.tasks.is_empty(), "the user sends it");
+    assert!(ui.sees("Ask Claude Code to Plan It") && !ui.sees("Ask Claude Code to Write It"));
 
     // The same page from the sheet, with what was changed there.
     ui.app.open_card("FW-1");
@@ -5798,6 +6096,134 @@ fn code_help_is_set_up_after_a_click_and_can_be_turned_off() {
     assert!(!ui.sees("Set Up Code Help…"));
 }
 
+/// A page of Rust with a small server beside it.
+fn with_rust_help(text: &str) -> Ui {
+    let mut ui = Ui::new();
+    ui.write("Cargo.toml", "[package]\nname = \"clinic-totals\"\n");
+    ui.write("lib.rs", text);
+    ui.open("lib.rs");
+    let folder = ui.dir.0.to_string_lossy().into_owned();
+    ui.app.pretend_help(&ui.ctx.clone(), Tongue::Rust, &folder);
+    ui.settle();
+    ui
+}
+
+#[test]
+fn help_for_rust_waits_until_the_user_trusts_the_project() {
+    let mut ui = Ui::new();
+    ui.write("Cargo.toml", "[package]\nname = \"clinic-totals\"\n");
+    ui.write("lib.rs", "fn totals() {}\n");
+    // A Rust that is only there by name, so that nothing runs.
+    let end = std::env::consts::EXE_SUFFIX;
+    let (cargo, rustup) = (format!("Rust/cargo{end}"), format!("Rust/rustup{end}"));
+    ui.make(&cargo, "not a program");
+    ui.app.help.cargo = Some(PathBuf::from(ui.at(&cargo)));
+    ui.open("lib.rs");
+    assert!(!ui.app.help.is_running(), "nothing starts by itself");
+    ui.click("Set Up Code Help…");
+    assert!(ui.sees("Start code help for Rust?") && ui.sees_part("only for a project that you trust"));
+    ui.click("Cancel");
+    assert!(ui.app.settings.analyzed.is_empty() && !ui.app.help.is_running());
+
+    // With the user's word it looks for the helper, which is not a part of this Rust.
+    ui.click("Set Up Code Help…");
+    ui.click("Start");
+    ui.settle();
+    assert_eq!(ui.app.settings.analyzed, [ui.dir.0.to_string_lossy().into_owned()]);
+    assert!(ui.sees("Set up code help for Rust?") && ui.sees_part("did not come from rustup"));
+    ui.click("Install");
+    assert!(ui.app.help.installing.is_none(), "there is nothing to install it with");
+    ui.click("Cancel");
+
+    ui.make(&rustup, "not a program");
+    ui.click("Set Up Code Help…");
+    assert!(!ui.sees("Start code help for Rust?"), "it asks only once");
+    assert!(ui.sees_part("component add rust-analyzer rust-src") && !ui.sees_part("did not come from rustup"));
+    ui.click("Install");
+    ui.settle();
+    assert!(matches!(&ui.app.dialog, Some(Dialog::CodeHelp { trouble: Some(_), .. })), "this is no rustup, and it says so");
+    ui.click("Cancel");
+
+    // Another project needs a yes of its own.
+    let other = ui.dir.0.join("Other");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("main.rs"), "fn main() {}\n").unwrap();
+    ui.app.open_folder(&ui.ctx.clone(), other.to_string_lossy().into_owned());
+    ui.settle();
+    ui.app.open(&ui.ctx.clone(), other.join("main.rs").to_string_lossy().into_owned());
+    ui.settle();
+    ui.click("Set Up Code Help…");
+    assert!(ui.sees("Start code help for Rust?"));
+}
+
+#[test]
+fn without_rust_the_sheet_leads_to_it() {
+    let mut ui = with_rust_help("fn totals() {}\n");
+    ui.app.help.step = Step::GetRust;
+    ui.app.dialog = Some(Dialog::CodeHelp { language: Tongue::Rust, trouble: None });
+    ui.settle();
+    assert!(ui.sees("Rust is not on this computer") && ui.sees("Get Rust"), "{:?}", ui.nodes);
+}
+
+#[test]
+fn rust_is_checked_when_it_is_saved() {
+    let mut ui = with_rust_help("fn totals() {\n    oops();\n}\n");
+    assert_eq!(ui.app.marks_of(ui.app.active).len(), 1, "a file that was just opened is as good as saved");
+    ui.go(0);
+    ui.typing("// Counts");
+    ui.press(Modifiers::NONE, Key::Enter);
+    let mark = ui.app.marks_of(ui.app.active)[0].clone();
+    assert_eq!((mark.line, mark.cols), (2, 4..8), "it moves with the text, although the compiler has not seen that yet");
+    ui.go(0);
+    ui.typing("fn more() { oops() }");
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert_eq!(ui.app.marks_of(ui.app.active).len(), 1, "a new mistake shows after saving");
+    ui.app.run(&ui.ctx.clone(), Command::Save);
+    ui.settle();
+    assert_eq!(ui.app.marks_of(ui.app.active)[0].line, 0, "and the small server only looks for the first one");
+}
+
+#[test]
+fn rust_names_are_offered_after_a_dot_and_two_colons() {
+    let mut ui = with_rust_help("fn totals() {\n    \n}\n");
+    ui.go(18);
+    ui.typing("weeks.");
+    assert!(ui.app.help.names.is_some());
+    ui.press(Modifiers::NONE, Key::Escape);
+    ui.typing(" let all:");
+    assert!(ui.app.help.names.is_none(), "one colon says what kind of thing it is");
+    ui.typing(" Vec:");
+    ui.press(Modifiers::NONE, Key::Escape);
+    ui.typing(":");
+    assert!(ui.app.help.names.is_some());
+    ui.press(Modifiers::NONE, Key::Escape);
+    ui.typing(" // co");
+    assert!(ui.app.help.names.is_none(), "comments are left alone");
+}
+
+#[test]
+fn the_line_below_a_rust_page_says_how_far_it_is() {
+    let mut ui = with_rust_help("fn totals() {}\n");
+    ui.go(4);
+    ui.app.pretend_state(true, None);
+    ui.app.run(&ui.ctx.clone(), Command::Definition);
+    // It is busy for as long as it reads, so waiting for it would never end here.
+    ui.frame(vec![]);
+    ui.frame(vec![]);
+    assert!(ui.sees("Reading the project…"));
+    assert_eq!(ui.message(), "Code help is still reading the project");
+    ui.app.pretend_state(true, Some("Failed to load workspaces."));
+    ui.settle();
+    assert!(ui.sees("Code Help Can't Read This Project") && !ui.sees("Reading the project…"));
+    ui.app.pretend_state(false, None);
+    ui.settle();
+    assert!(!ui.sees("Code Help Can't Read This Project") && !ui.sees("Reading the project…"));
+    // An explanation begins with what the thing looks like.
+    ui.press(Modifiers::NONE, Key::F1);
+    let about = ui.app.help.card.as_ref().map(|c| c.about.clone()).unwrap_or_default();
+    assert_eq!(about[..2], [Piece::Code("fn totals(visits)".into()), Piece::Words("In clinic_totals".into())]);
+}
+
 /// The whole way with a real language: the sheet, the installation, the server and its answers.
 fn with_a_real_server(language: Language, name: &str, text: &str, places: [&str; 2]) {
     let kept = std::env::current_dir().unwrap().join("target").join("servers");
@@ -5811,7 +6237,7 @@ fn with_a_real_server(language: Language, name: &str, text: &str, places: [&str;
     ui.open(name);
     if ui.sees("Set Up Code Help…") {
         ui.click("Set Up Code Help…");
-        ui.app.install_help(&ui.ctx.clone(), language);
+        ui.app.install_help(&ui.ctx.clone(), language.into());
         let start = Instant::now();
         while ui.app.help.installing.is_some() {
             assert!(start.elapsed() < Duration::from_secs(400), "the installation takes too long");
@@ -5876,6 +6302,94 @@ fn real_r_help_from_the_sheet_to_the_answers() {
 }
 
 #[test]
+#[ignore = "builds a small project in target/servers with the installed Rust and rust-analyzer"]
+fn real_rust_help_from_the_sheet_to_the_answers() {
+    let root = std::env::current_dir().unwrap().join("target/servers/tried-in-the-window");
+    for (name, text) in crate::starter::plain("tried-in-the-window") {
+        fs::create_dir_all(root.join(&name).parent().unwrap()).unwrap();
+        fs::write(root.join(&name), text).unwrap();
+    }
+    let page = root.join("src/lib.rs").to_string_lossy().into_owned();
+    let before = fs::read_to_string(&page).unwrap().replace("\r\n", "\n");
+    let mut ui = Ui::empty();
+    ui.app.open_folder(&ui.ctx.clone(), root.to_string_lossy().into_owned());
+    ui.settle();
+    ui.app.open(&ui.ctx.clone(), page.clone());
+    ui.settle();
+    ui.click("Set Up Code Help…");
+    assert!(ui.sees("Start code help for Rust?"));
+    let until = |ui: &mut Ui, what: &str, done: &dyn Fn(&Ui) -> bool| {
+        let start = Instant::now();
+        while !done(ui) {
+            assert!(start.elapsed() < Duration::from_secs(60), "{what}: {}, {:?}", ui.message(), ui.app.marks_of(ui.app.active));
+            std::thread::sleep(Duration::from_millis(10));
+            ui.frame(vec![]);
+        }
+        println!("{what} after {:?}", start.elapsed());
+    };
+    // Waiting for quiet would take as long as the first reading.
+    let place = ui.nodes.iter().rfind(|(l, _)| l == "Start").unwrap().1.center();
+    let button = |pressed| Event::PointerButton { pos: place, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    for event in [Event::PointerMoved(place), button(true), button(false)] {
+        ui.frame(vec![event]);
+    }
+    until(&mut ui, "a word about reading", &|ui| ui.sees("Reading the project…"));
+    until(&mut ui, "the end of reading", &|ui| !ui.app.help_is_busy());
+    assert!(ui.app.dialog.is_none() && !ui.sees("Reading the project…"), "{:?}", ui.app.standing());
+
+    // A file that Chevron has made is tidy.
+    ui.press(Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+    until(&mut ui, "tidying", &|ui| !ui.message().is_empty());
+    assert_eq!(ui.message(), "It is tidy already");
+    assert_eq!(ui.text(), before);
+
+    // Names while typing, also after two colons.
+    ui.go(before.chars().count());
+    ui.typing("\nfn tried(all: &[Visits]) -> String {");
+    ui.press(Modifiers::NONE, Key::Enter);
+    ui.typing("let sums = tot");
+    until(&mut ui, "names", &|ui| ui.offered().contains(&"totals"));
+    ui.press(Modifiers::NONE, Key::Escape);
+    ui.typing("als(all); sums.");
+    until(&mut ui, "names after a dot", &|ui| ui.offered().contains(&"len"));
+    ui.press(Modifiers::NONE, Key::Escape);
+    ui.typing("len()");
+    ui.press(Modifiers::NONE, Key::Enter);
+    ui.typing("}");
+
+    // The compiler looks when the file is saved.
+    ui.app.run(&ui.ctx.clone(), Command::Save);
+    until(&mut ui, "a mistake from the compiler", &|ui| ui.app.marks_of(ui.app.active).iter().any(|m| m.source == "rustc" && m.text.contains("mismatched types")));
+    let line = |ui: &Ui| ui.app.marks_of(ui.app.active).iter().find(|m| m.text.contains("mismatched types")).map(|m| m.line);
+    let at = line(&ui).unwrap();
+    ui.go(0);
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert_eq!(line(&ui), Some(at + 1), "it moves with the text");
+
+    // Explained, found, and renamed in the other files as well.
+    let used = ui.text()[..ui.text().find("= totals(").unwrap()].chars().count() + 3;
+    ui.go(used);
+    ui.rest();
+    ui.press(Modifiers::NONE, Key::F1);
+    until(&mut ui, "explanation", &|ui| ui.app.help.card.as_ref().is_some_and(|c| !c.about.is_empty()));
+    let about = &ui.app.help.card.as_ref().unwrap().about;
+    assert!(matches!(&about[0], Piece::Code(c) if c.starts_with("pub fn totals(")), "{about:?}");
+    let defined = ui.text()[..ui.text().find("fn totals(").unwrap()].chars().count() + 3;
+    ui.press(Modifiers::NONE, Key::F12);
+    until(&mut ui, "definition", &|ui| ui.app.docs[0].cursor.start == defined);
+    ui.press(Modifiers::SHIFT, Key::F12);
+    until(&mut ui, "uses", &|ui| ui.app.search.shown);
+    assert!(found(&ui).len() > 3, "{:?}", found(&ui));
+    ui.press(Modifiers::NONE, Key::Escape);
+    ui.go(defined + 1);
+    ui.press(Modifiers::NONE, Key::F2);
+    ui.typing("sums_of");
+    ui.press(Modifiers::NONE, Key::Enter);
+    until(&mut ui, "renaming", &|ui| ui.app.dialog.is_none() && ui.app.docs[0].text.contains("fn sums_of("));
+    until(&mut ui, "the other files", &|_| fs::read_to_string(root.join("src/main.rs")).unwrap().contains("sums_of"));
+}
+
+#[test]
 fn smoke_code_help_at_every_size() {
     let mut ui = Ui::with_help(COUNTED);
     for size in [vec2(720.0, 460.0), vec2(300.0, 200.0), vec2(1400.0, 900.0)] {
@@ -5890,7 +6404,7 @@ fn smoke_code_help_at_every_size() {
         ui.go(6);
         ui.press(Modifiers::NONE, Key::F2);
         ui.press(Modifiers::NONE, Key::Escape);
-        ui.app.dialog = Some(Dialog::CodeHelp { language: Language::R, trouble: Some("It is not there".into()) });
+        ui.app.dialog = Some(Dialog::CodeHelp { language: Language::R.into(), trouble: Some("It is not there".into()) });
         ui.settle();
         ui.app.dialog = None;
     }
@@ -6507,7 +7021,7 @@ fn code_runs_on_the_server_that_its_file_is_on() {
 #[test]
 fn what_needs_this_computer_says_so() {
     let Some(mut ui) = Ui::on_a_server() else { return };
-    for command in [Command::ShowBoard, Command::ShowGit, Command::Deploy, Command::ShareProject, Command::NewTask] {
+    for command in [Command::Deploy, Command::ShareProject] {
         ui.app.run(&ui.ctx.clone(), command);
         ui.settle();
         assert!(ui.message().ends_with(" only for folders on this computer. This one is on lab."), "{command:?}: {}", ui.message());
@@ -6517,6 +7031,225 @@ fn what_needs_this_computer_says_so() {
     ui.settle();
     let start = &ui.app.terminals[0].start;
     assert!(start.program.contains("ssh") && start.args.iter().any(|a| a == "lab"), "the terminal is one on the server");
+}
+
+#[test]
+fn a_project_on_a_server_has_a_board_and_agents() {
+    use crate::worker::pretend::text;
+    use serde_json::json;
+    let Some(mut ui) = Ui::on_a_server() else { return };
+    let _place = ui.keep_a_log();
+    ui.make("trial/board/TR-1.md", "---\nkind: task\nstate: to do\norder: 1\n---\n\n# Plot them\n\n## Done when\n\n- [ ] It has a title\n");
+    ui.app.run(&ui.ctx.clone(), Command::ShowBoard);
+    ui.wait_for(|ui| ui.sees_part("Plot them"));
+    ui.app.add_item(&ui.ctx.clone(), crate::board::Item { title: "Count to four".into(), ..Default::default() });
+    ui.wait_for(|ui| ui.sees_part("Count to four"));
+    assert!(ui.disk("trial/board/TR-2.md").contains("# Count to four"), "it is a file in the project");
+
+    ui.let_work(|asked, act, say| {
+        if asked.ends_with("Use two") {
+            assert!(act("take_task", json!({ "task": "TR-1" })).contains("TR-1 is yours now"));
+            let answer = act("propose_edit", json!({ "path": "plot.R", "old_text": "x <- 1", "new_text": "x <- 2", "why": "It has to be two.", "task": "TR-1" }));
+            assert!(answer.contains("The user will see this in Chevron"), "{answer}");
+        }
+        say(text("Done."));
+    });
+    ui.click("plot.R");
+    ui.ask("Use two");
+    ui.answered();
+    ui.wait_for(|ui| ui.sees("Review Change"));
+    let where_it_works = format!("Works in {} on lab through this window", ui.there("trial"));
+    assert!(ui.app.agents.tasks[0].entries.contains(&Entry::Step(where_it_works)), "{:?}", ui.app.agents.tasks[0].entries);
+    ui.click("Review Change");
+    assert!(ui.sees("It has to be two.") && ui.disk("trial/plot.R") == "x <- 1\nx\n", "nothing is saved before the yes");
+    ui.click("Accept plot.R");
+    assert_eq!(ui.disk("trial/plot.R"), "x <- 2\nx\n");
+    ui.app.run(&ui.ctx.clone(), Command::ShowBoard);
+    let task = |ui: &Ui| ui.app.planning.board.get("TR-1").map(|i| (i.state, i.who.clone()));
+    ui.wait_for(|ui| task(ui).is_some_and(|t| t.1.as_deref() == Some("Claude Code")));
+    assert_eq!(task(&ui).unwrap().0, crate::board::State::Doing);
+
+    let of_agents: Vec<_> = ui.log().into_iter().filter(|e| e.sort == "Agents" && !e.what.starts_with("Did a step")).collect();
+    let short: Vec<String> = of_agents.iter().map(|e| format!("{}: {} ({})", e.what, e.about, e.who)).collect();
+    let expected = [
+        "Asked an agent: Use two (Ana)", "Used the tool take_task: TR-1 (Claude Code)", "Used the tool propose_edit: plot.R (Claude Code)",
+        "Answered: Use two (Claude Code)", "Accepted what an agent proposed: plot.R (Ana)",
+    ];
+    assert_eq!(short, expected, "the window answers for the agent, and writes it down");
+    let project = format!("ssh://lab{}", ui.there("trial"));
+    assert!(of_agents.iter().all(|e| e.project == project), "{of_agents:?}");
+    ui.app.audit.only_here = true;
+    let question = ui.app.log_question();
+    assert_eq!(ui.app.audit.log.book().unwrap().find(&question, 100).unwrap().entries.iter().filter(|e| e.sort == "Agents").count(), of_agents.len());
+
+    // The user takes the project back.
+    ui.app.run(&ui.ctx.clone(), Command::AgentsHere);
+    ui.settle();
+    assert_eq!(ui.message(), "Agents get nothing from trial any more");
+    ui.ask("And now?");
+    ui.settle();
+    assert!(ui.logged("Agents").last().unwrap().starts_with("Did not ask an agent: Use two (Ana, Refused"), "{:?}", ui.logged("Agents"));
+    let entries = &ui.app.agents.tasks[0].entries;
+    assert!(!matches!(entries.last(), Some(Entry::Agent(t)) if t.contains("Done.")) || entries.iter().filter(|e| matches!(e, Entry::Agent(_))).count() == 1, "{entries:?}");
+}
+
+#[test]
+fn a_board_on_a_server_waits_for_the_connection() {
+    let Some(mut ui) = Ui::on_a_server() else { return };
+    ui.make("trial/board/TR-1.md", "---\nkind: task\nstate: to do\norder: 1\n---\n\n# Plot them\n");
+    ui.app.run(&ui.ctx.clone(), Command::ShowBoard);
+    ui.wait_for(|ui| ui.sees_part("Plot them"));
+    let Some(Machine::Ssh(remote)) = ui.app.workspace.as_ref().map(|w| w.machine.clone()) else { panic!() };
+    remote.end();
+    ui.app.look_at_board(&ui.ctx.clone());
+    ui.settle();
+    assert!(ui.sees_part("Plot them"), "what was there stays on show");
+}
+
+#[test]
+fn github_works_for_a_project_on_a_server() {
+    let Some(mut ui) = Ui::on_a_server() else { return };
+    let git = crate::git::tests::alone(&ui.dir);
+    crate::git::tests::serve(&git, &ui.dir, "trial");
+    ui.make("trial/.env", "KEY=1\n");
+    ui.app.repo.git = Some(Some(git));
+    ui.app.run(&ui.ctx.clone(), Command::ShowGit);
+    ui.settle();
+    ui.click("Start a History");
+    assert!(ui.sees(".env, New, Stays on lab"), "{:?}", ui.nodes);
+    ui.app.repo.message = "First version".into();
+    ui.settle();
+    ui.click("Commit 2 Files");
+    assert!(ui.sees("First version, Sam") && ui.app.repo.trouble.is_none(), "{:?} {:?}", ui.app.repo.trouble, ui.nodes);
+    ui.click("Publish to GitHub…");
+    if let Some(Dialog::Publish { address, .. }) = &mut ui.app.dialog {
+        *address = "https://git.example.org/team/trial".into();
+    }
+    ui.settle();
+    ui.click("Publish");
+    assert_eq!((ui.app.status().unwrap().ahead, ui.app.repo.trouble.as_deref()), (0, None));
+    assert!(ui.dir.0.join("server/team/trial.git/refs/heads/main").exists());
+    // Someone changes a file in a terminal on the server.
+    ui.make("trial/plot.R", "x <- 2\nx\n");
+    ui.app.look_at_git(&ui.ctx.clone());
+    ui.settle();
+    ui.click("plot.R");
+    assert!(matches!(&ui.app.repo.open, Some((name, Some(crate::repo::Details::Lines(lines)))) if name == "plot.R" && lines.iter().filter(|l| l.kind != crate::agent::Kind::Same).count() == 2), "{:?}", ui.nodes);
+}
+
+#[test]
+fn files_go_to_a_server_and_come_back() {
+    use crate::app::Pick;
+    let Some(mut ui) = Ui::on_a_server() else { return };
+    let ctx = ui.ctx.clone();
+    let _place = ui.keep_a_log();
+    ui.make("mine/visits.csv", "id\n1\n");
+    ui.make("mine/.env", "KEY=1\n");
+    let visits = ui.at("mine/visits.csv");
+    ui.app.run(&ctx, Command::Upload);
+    ui.settle();
+    assert_eq!(ui.asked_for(), Some(Pick::Upload));
+    ui.app.picker = None;
+    ui.app.use_pick(&ctx, Pick::Upload, Some(visits.clone()), false);
+    ui.settle();
+    assert!(ui.sees("Upload to lab") && ui.sees("May hold data") && ui.sees("visits.csv"), "{:?}", ui.nodes);
+    let into = |ui: &mut Ui, name: &str| {
+        let Some(Dialog::Upload(upload)) = &mut ui.app.dialog else { panic!("the sheet is gone: {:?}", ui.message()) };
+        upload.folder = name.into();
+    };
+    into(&mut ui, "../elsewhere");
+    ui.settle();
+    ui.click("Upload");
+    assert!(ui.sees("The folder has to be inside of the project."));
+    into(&mut ui, "data/raw");
+    ui.settle();
+    ui.click("Upload");
+    assert_eq!((ui.message(), ui.disk("trial/data/raw/visits.csv").as_str()), ("visits.csv is in data/raw on lab now.", "id\n1\n"));
+    assert!(ui.app.dialog.is_none() && ui.sees("raw") && ui.sees("visits.csv"), "the list of files shows it: {:?}", ui.nodes);
+
+    // The same file again needs a decision.
+    ui.make("mine/visits.csv", "id\n1\n2\n");
+    ui.app.offer_upload(&ctx, vec![visits.clone()], "data/raw".into(), false);
+    ui.settle();
+    ui.click("Upload");
+    assert!(ui.sees("Already there") && ui.disk("trial/data/raw/visits.csv") == "id\n1\n");
+    ui.click("Keep Both");
+    assert_eq!((ui.disk("trial/data/raw/visits.csv").as_str(), ui.disk("trial/data/raw/visits 2.csv").as_str()), ("id\n1\n", "id\n1\n2\n"));
+
+    // Something stays here, and the sheet says why.
+    ui.app.offer_upload(&ctx, vec![ui.at("mine")], String::new(), false);
+    ui.settle();
+    assert!(ui.sees("mine/.env: holds passwords or keys"), "{:?}", ui.nodes);
+    ui.click("Upload");
+    assert!(ui.sees("Not uploaded") && !ui.dir.0.join("trial/mine/.env").exists());
+    ui.click("Done");
+
+    // Back to this computer.
+    ui.app.choose_download(&ctx, &ui.there("trial/data"), true);
+    ui.settle();
+    assert_eq!(ui.asked_for(), Some(Pick::Download));
+    ui.app.picker = None;
+    ui.app.use_pick(&ctx, Pick::Download, Some(ui.at("mine")), false);
+    ui.settle();
+    assert!(ui.sees("Downloaded") && ui.sees("Show in Explorer"), "{:?} {:?}", ui.message(), ui.nodes);
+    assert_eq!(ui.disk("mine/data/raw/visits 2.csv"), "id\n1\n2\n");
+    ui.click("Done");
+    let (there, entries) = (ui.there("trial"), ui.log());
+    let moved: Vec<String> = entries.iter().filter(|e| e.what.contains("load")).map(|e| format!("{}: {} ({})", e.what, e.about.replace(&there, ""), e.outcome)).collect();
+    let expected = [
+        "Uploaded files: /data/raw (Done)", "Uploaded files: /data/raw (Done)", "Uploaded files:  (Done)",
+        "Began a download: This computer, from lab (Done)", "Downloaded files: /data (Done)",
+    ];
+    assert_eq!(moved, expected, "a question about files that are there already is not worth an entry");
+    let uploads: Vec<_> = entries.iter().filter(|e| e.what == "Uploaded files").collect();
+    assert_eq!(uploads[2].details()["not uploaded"][0], "mine/.env: holds passwords or keys");
+    assert!(uploads.iter().all(|e| e.project == format!("ssh://lab{there}") && e.sort == "Files"));
+    let left: Vec<_> = entries.iter().filter(|e| e.sort == "What left this computer" || e.what.starts_with("Sent to")).collect();
+    assert!(left.len() == 3 && left.iter().all(|e| e.what == "Sent to other computers"), "a download leaves nothing: {left:?}");
+    ui.click("plot.R");
+    ui.app.run(&ctx, Command::Download);
+    ui.settle();
+    assert_eq!(ui.asked_for(), Some(Pick::Download));
+    ui.app.picker = None;
+
+    // Dropped files may be meant for the server, or only to look at.
+    ui.app.take_dropped(&ctx, vec![visits]);
+    ui.settle();
+    ui.click("Open Instead");
+    assert!(ui.app.dialog.is_none() && ui.titles().contains(&"visits.csv".to_owned()) || !ui.app.tables.is_empty());
+}
+
+#[test]
+fn uploads_are_for_projects_on_a_server() {
+    let mut ui = Ui::new();
+    for command in [Command::Upload, Command::Download] {
+        ui.app.run(&ui.ctx.clone(), command);
+        ui.settle();
+        assert_eq!(ui.message(), "This is for projects on a server. Open one with Open Folder on a Server… first.");
+        assert!(ui.asked_for().is_none() && ui.app.dialog.is_none());
+    }
+    assert!(!ui.sees("Upload Files…"));
+}
+
+#[test]
+fn smoke_uploads_at_every_size() {
+    use crate::transfer::{Arrived, Pack, Progress, Transfer, Upload};
+    let mut ui = Ui::new();
+    let long = "word ".repeat(60);
+    let names: Vec<String> = (0..150).map(|i| format!("{long}{i}.csv")).collect();
+    let left: Vec<(String, String)> = names.iter().map(|n| (n.clone(), long.clone())).collect();
+    let pack = Pack { from: "x".into(), files: names.iter().map(|n| (n.clone(), 1 << 40)).collect(), data: names.clone(), left: left.clone() };
+    let asked = |pack: Option<Result<Pack, String>>| Dialog::Upload(Box::new(Upload { place: "C:/x".into(), folder: long.clone(), chosen: names.clone(), pack, taken: names.clone(), trouble: Some(long.clone()), dropped: true }));
+    ui.app.transfers.running = Some(Transfer { label: long.clone(), progress: std::sync::Arc::new(Progress::default()) });
+    for size in [vec2(1400.0, 900.0), vec2(720.0, 460.0), vec2(300.0, 200.0), vec2(80.0, 60.0)] {
+        ui.size = size;
+        for dialog in [asked(None), asked(Some(Err(long.clone()))), asked(Some(Ok(pack.clone()))), asked(Some(Ok(Pack::default()))), Dialog::Transfer, Dialog::Arrived(Arrived { text: long.clone(), left: left.clone(), show: Some(long.clone()) })] {
+            ui.app.dialog = Some(dialog);
+            ui.rest();
+        }
+        ui.app.dialog = None;
+        ui.rest();
+    }
 }
 
 #[test]
@@ -6594,6 +7327,384 @@ fn passwords_are_asked_for_and_remembered_only_if_wanted() {
     ui.click("Continue");
     assert_eq!(code.try_recv().unwrap().as_deref(), Some("123456"));
     assert!(ssh_asks(&mut ui, "six", "Verification code: ").try_recv().is_err());
+}
+
+#[test]
+fn passwords_for_git_and_steady_servers_are_kept_for_longer() {
+    let mut ui = Ui::new();
+    ui.app.settings.steady = vec!["ana@lab".into()];
+    for (process, prompt) in [("1@ana@lab", "ana@lab's password: "), ("+2@git", "Enter passphrase for key 'id_ed25519': ")] {
+        let first = ssh_asks(&mut ui, process, prompt);
+        assert!(ui.sees("Remember it until Chevron is closed"), "{:?}", ui.nodes);
+        ui.typing("secret");
+        ui.click("Continue");
+        assert_eq!(first.try_recv().unwrap().as_deref(), Some("secret"));
+    }
+    // Something else that needs the same passphrase for a shorter time changes nothing.
+    assert!(ssh_asks(&mut ui, "3@other", "Enter passphrase for key 'id_ed25519': ").try_recv().unwrap().is_some());
+    ui.app.forget_passwords();
+    // Nobody is bothered in the middle of something else, but what is known helps.
+    assert_eq!(ssh_asks(&mut ui, "~4@ana@lab", "ana@lab's password: ").try_recv().unwrap().as_deref(), Some("secret"));
+    assert_eq!(ssh_asks(&mut ui, "~5@ana@lab", "Verification code: ").try_recv().unwrap(), None);
+    assert_eq!(ssh_asks(&mut ui, "~5@ana@lab", "Verification code: ").try_recv().unwrap(), None);
+    assert!(ui.app.servers.questions.is_empty());
+    assert!(ssh_asks(&mut ui, "+6@git", "Enter passphrase for key 'id_ed25519': ").try_recv().unwrap().is_some());
+    // Once it is switched off, its password goes too.
+    ui.app.stay_connected(&ui.ctx.clone(), "ana@lab", false);
+    let again = ssh_asks(&mut ui, "7@ana@lab", "ana@lab's password: ");
+    assert!(again.try_recv().is_err() && ui.sees("Remember it until the folder is closed"));
+    ui.press(Modifiers::NONE, Key::Escape);
+
+    // A new key may do without a passphrase.
+    let new = ssh_asks(&mut ui, "+8@new key", "Enter passphrase for \"id_ed25519\" (empty for no passphrase): ");
+    assert!(ui.sees("Choose a Passphrase") && !ui.sees("Remember it until Chevron is closed"));
+    ui.click("Continue");
+    assert_eq!(new.try_recv().unwrap().as_deref(), Some(""));
+    ssh_asks(&mut ui, "+8@new key", "Enter same passphrase again: ");
+    assert!(ui.sees("Repeat the Passphrase"));
+}
+
+#[test]
+fn servers_stay_connected_and_come_back_after_a_restart() {
+    use crate::steady::State;
+    let Some(mut ui) = Ui::with_a_server() else { return };
+    let ctx = ui.ctx.clone();
+    let keep = ui.dir.0.join("keep");
+    let _place = ui.keep_a_log();
+    ui.app.keep_safe(&ctx, &keep);
+    let folder = ui.there("trial");
+    ui.app.run(&ctx, Command::ConnectServers);
+    ui.settle();
+    ui.click("Add a Server…");
+    ui.typing("lab");
+    let Some(Dialog::Server(door)) = &mut ui.app.dialog else { panic!() };
+    assert_eq!(door.stay, Some(true), "whoever adds one wants to keep it");
+    door.folder.clone_from(&folder);
+    ui.settle();
+    ui.click("Connect");
+    assert_eq!((ui.app.host(), ui.app.settings.steady.as_slice()), (Some("lab"), ["lab".to_owned()].as_slice()));
+    ui.wait_for(|ui| ui.app.line("lab").is_some_and(|l| l.state == State::On));
+
+    // Another folder on the same server uses the same connection.
+    ui.app.run(&ctx, Command::ConnectServers);
+    ui.settle();
+    assert!(ui.sees("lab: Connected"), "{:?}", ui.nodes);
+    ui.click("Open a folder on lab");
+    let Some(Dialog::Server(door)) = &mut ui.app.dialog else { panic!() };
+    assert_eq!((door.host.as_str(), door.stay), ("lab", None));
+    door.folder = format!("{folder}/notes");
+    ui.settle();
+    ui.click("Connect");
+    let line = ui.app.line("lab").unwrap().remote.clone();
+    let shared = ui.app.all_workspaces().filter(|w| matches!(&w.machine, Machine::Ssh(r) if std::sync::Arc::ptr_eq(r, &line))).count();
+    assert_eq!((ui.projects(), shared), (vec!["trial".to_owned(), "*notes".into()], 2));
+
+    // A break is on show, and what is open there is read again after it.
+    ui.app.pretend_held(&ctx, "lab", State::Away("ssh: connect to host lab port 22: Connection timed out".into()));
+    ui.settle();
+    assert!(ui.sees("On lab  ·  not connected") && ui.message() == "lab can't be reached. Chevron tries again by itself", "{}", ui.message());
+    ui.make("trial/notes/new.md", "x\n");
+    ui.app.pretend_held(&ctx, "lab", State::On);
+    ui.frame(vec![]);
+    assert_eq!(ui.message(), "lab is connected again");
+    ui.wait_for(|ui| ui.sees("On lab") && ui.sees("new.md"));
+    ui.app.pretend_held(&ctx, "lab", State::Needs("ana@lab: Permission denied (publickey,password).".into()));
+    ui.app.run(&ctx, Command::ConnectServers);
+    ui.settle();
+    assert!(ui.sees("lab: Needs you") && ui.sees("lab did not let you in. Check the user name, and the password or the key."), "{:?}", ui.nodes);
+    // The same news again is none.
+    ui.app.pretend_held(&ctx, "lab", State::Needs("ana@lab: Permission denied (publickey,password).".into()));
+    let held: Vec<String> = ui.log().iter().filter(|e| e.details().get("stays connected").is_some_and(|s| s == true)).map(|e| format!("{}: {} ({})", e.what, e.about, e.outcome)).collect();
+    let expected = ["Connected to another computer: lab (Done)", "Lost the connection to another computer: lab (Failed)", "Connected to another computer: lab (Done)", "Connected to another computer: lab (Failed)"];
+    assert_eq!(held, expected);
+    ui.click("Try lab now");
+    ui.wait_for(|ui| ui.sees("lab: Connected"));
+    ui.click("Done");
+    ui.app.clear_desk();
+
+    // The next day.
+    let start = |steady: bool| {
+        let mut again = Ui::empty();
+        again.app.servers.pretend = Some(|host| crate::ssh::fake(host).ok_or("no shell".into()));
+        again.app.settings.steady = if steady { vec!["lab".into()] } else { vec![] };
+        let ctx = again.ctx.clone();
+        again.app.keep_servers(&ctx);
+        again.app.keep_safe(&ctx, &keep);
+        again.app.open_last(&ctx);
+        again.settle();
+        again
+    };
+    let mut again = start(true);
+    assert_eq!((again.projects(), again.app.host()), (vec!["trial".to_owned(), "*notes".into()], Some("lab")));
+    assert!(again.sees("new.md"));
+    again.click("trial");
+    assert!(again.sees("plot.R"));
+    // What is open goes on when it is switched off, but does not come back any more.
+    again.app.run(&again.ctx.clone(), Command::ConnectServers);
+    again.settle();
+    again.click("Stay connected to lab");
+    assert!(again.app.settings.steady.is_empty() && again.app.line("lab").is_none());
+    again.click("Done");
+    again.click("plot.R");
+    assert_eq!(again.text(), "x <- 1\nx\n");
+    again.app.clear_desk();
+    assert_eq!(start(false).app.host(), None);
+}
+
+#[test]
+fn projects_here_and_on_a_server_keep_their_places() {
+    let Some(mut ui) = Ui::with_a_server() else { return };
+    let (ctx, keep) = (ui.ctx.clone(), ui.dir.0.join("keep"));
+    ui.app.keep_safe(&ctx, &keep);
+    ui.app.settings.steady = vec!["lab".into()];
+    ui.app.keep_servers(&ctx);
+    ui.make("one/a.txt", "");
+    ui.make("two/b.txt", "");
+    ui.app.open_folder(&ctx, ui.at("one"));
+    ui.settle();
+    ui.app.return_to(&ctx, crate::server::Spot { host: "lab".into(), folder: ui.there("trial") });
+    ui.settle();
+    ui.app.open_folder(&ctx, ui.at("two"));
+    ui.settle();
+    ui.app.clear_desk();
+    for steady in [true, false] {
+        let mut again = Ui::empty();
+        again.app.servers.pretend = ui.app.servers.pretend;
+        again.app.settings.steady = if steady { vec!["lab".into()] } else { vec![] };
+        let ctx = again.ctx.clone();
+        again.app.keep_servers(&ctx);
+        again.app.keep_safe(&ctx, &keep);
+        again.app.open_last(&ctx);
+        again.settle();
+        assert_eq!(again.projects(), if steady { vec!["one", "trial", "*two"] } else { vec!["one", "*two"] });
+    }
+}
+
+#[test]
+fn github_is_connected_with_the_key_of_this_computer() {
+    let mut ui = Ui::with_server();
+    let ctx = ui.ctx.clone();
+    let _place = ui.keep_a_log();
+    ui.make("ssh/config", "");
+    ui.app.servers.config = Some(ui.dir.0.join("ssh/config"));
+    ui.app.hubs.pretend = Some(|hub| if hub.host == "git.example.org" { Ok("ana-reyes".into()) } else { Err(format!("{}@{}: Permission denied (publickey).", hub.user, hub.host)) });
+    ui.app.run(&ctx, Command::ShowIntegrations);
+    ui.settle();
+    ui.click("GitHub");
+    assert!(ui.sees("Make a Key…"), "{:?}", ui.nodes);
+    ui.make("ssh/id_ed25519", "PRIVATE");
+    ui.make("ssh/id_ed25519.pub", "ssh-ed25519 AAAA ana\n");
+    ui.app.run(&ctx, Command::ConnectGithub);
+    ui.settle();
+    ui.click("Copy id_ed25519");
+    assert!(ui.sees("The key of this computer") && ui.message().starts_with("The public half of your key is copied"));
+    for (typed, says) in [("nonsense", "Enter the server the way it stands in the browser, such as github.com or github.example.org."), ("code.example.org", "code.example.org does not know the key of this computer yet. Add it there, and try again.")] {
+        let Some(Dialog::Github(joining)) = &mut ui.app.dialog else { panic!() };
+        joining.host = typed.into();
+        ui.settle();
+        ui.click("Connect");
+        assert!(ui.sees(says), "{:?}", ui.nodes);
+        assert!(ui.app.settings.hubs.is_empty());
+    }
+    let Some(Dialog::Github(joining)) = &mut ui.app.dialog else { panic!() };
+    joining.host = "https://git.example.org/".into();
+    ui.settle();
+    ui.click("Connect");
+    assert!(ui.sees("git.example.org: Connected as ana-reyes"), "{:?}", ui.nodes);
+    assert_eq!(ui.app.settings.github.as_deref(), Some("git.example.org"), "team/project is enough from now on");
+    let with_key: Vec<String> = ui.logged("Settings").into_iter().filter(|e| e.contains("GitHub")).collect();
+    assert_eq!(with_key, ["Connected GitHub with a key: code.example.org (Ana, Failed)", "Connected GitHub with a key: git.example.org (Ana, Done)"]);
+    ui.click("Done");
+
+    // A project comes over SSH, and goes back that way.
+    let mut git = ui.app.git().unwrap();
+    crate::git::tests::over_pretend_ssh(&mut git, &ui.dir);
+    git.hubs.clear();
+    ui.app.repo.git = Some(Some(git));
+    let draft = crate::project::Draft { address: "team/flu-watch".into(), ..crate::repo::draft_from_github() };
+    ui.app.create_project(&ctx, draft);
+    ui.settle();
+    ui.make("Projects/flu-watch/app.R", "one\nmine\nthree\n");
+    ui.app.run(&ctx, Command::ShowGit);
+    ui.settle();
+    ui.app.repo.message = "Mine".into();
+    ui.settle();
+    ui.click("Commit 1 File");
+    ui.click("Push 1");
+    assert_eq!(ui.message(), "Everything is on git.example.org/team/flu-watch");
+    ui.click("Pull");
+    let asked = ui.disk("asked.txt");
+    assert_eq!(asked.lines().map(|l| l.split(' ').nth(1).unwrap()).collect::<Vec<_>>(), ["git-upload-pack", "git-receive-pack", "git-upload-pack"], "{asked}");
+    assert!(asked.lines().all(|l| l.starts_with("git@git.example.org ")));
+
+    ui.app.run(&ctx, Command::ConnectGithub);
+    ui.settle();
+    ui.click("Disconnect git.example.org");
+    assert!(ui.app.settings.hubs.is_empty() && ui.sees("The key of this computer"));
+}
+
+#[test]
+fn agents_use_models_from_foundry() {
+    use crate::foundry::{Joining, NAME};
+    let mut ui = Ui::with_worker(|_, _, _| {});
+    let _place = ui.keep_a_log();
+    let ctx = ui.ctx.clone();
+    ui.app.foundry.pretend = Some(|f, key| match key {
+        Some("right") | None => Ok(()),
+        Some(_) => Err(format!("{} does not accept this key.", f.resource)),
+    });
+    ui.app.run(&ctx, Command::ShowIntegrations);
+    ui.settle();
+    ui.click(NAME);
+    let fill = |ui: &mut Ui, change: &dyn Fn(&mut Joining)| {
+        let Some(Dialog::Foundry(joining)) = &mut ui.app.dialog else { panic!("{:?}", ui.nodes) };
+        change(joining);
+        ui.settle();
+        ui.click("Connect");
+    };
+    let wrong: [(&dyn Fn(&mut Joining), &str); 4] = [
+        (&|j| (j.resource, j.claude) = ("https://models.example.org".into(), "flu-claude".into()), "Enter the name of the resource, or its address, such as https://my-resource.services.ai.azure.com."),
+        (&|j| (j.resource, j.claude) = ("https://flu-models.services.ai.azure.com/api/projects/flu".into(), "--help".into()), "“--help” is no name for a deployment. It has only letters, digits, hyphens, dots and underscores."),
+        (&|j| (j.claude, j.copilot) = (String::new(), "team-gpt".into()), "GitHub Copilot needs a key. Only Claude Code can use your Microsoft account."),
+        (&|j| (j.claude, j.key) = ("flu-claude".into(), "wrong".into()), "flu-models does not accept this key."),
+    ];
+    for (change, says) in wrong {
+        fill(&mut ui, change);
+        assert!(ui.sees(says), "{says}: {:?}", ui.nodes);
+        assert!(ui.app.settings.foundry.is_none());
+    }
+    ui.app.settings.inside = vec![Agent::Claude];
+    fill(&mut ui, &|j| (j.key, j.copilot) = ("right".into(), String::new()));
+    assert_eq!(ui.message(), "Claude Code uses Microsoft Foundry from now on");
+    let foundry = ui.app.settings.foundry.clone().unwrap();
+    assert_eq!((foundry.resource.as_str(), foundry.key(), foundry.by_account), ("flu-models", Ok(Some("right".into())), false));
+    assert!(!serde_json::to_string(&ui.app.settings).unwrap().contains("right"), "the settings are a file, and the key is not in there");
+    assert!(crate::integrations::keys(&ui.app.settings).contains(&"right".to_owned()), "nothing with this key leaves");
+    assert!(ui.app.foundry_for(Agent::Claude).is_some() && ui.app.foundry_for(Agent::Copilot).is_none());
+
+    ui.ask("Which models?");
+    ui.answered();
+    let entries = ui.log();
+    let connected: Vec<&str> = entries.iter().filter(|e| e.what == "Connected Microsoft Foundry").map(|e| e.outcome.as_str()).collect();
+    assert_eq!(connected, ["Failed", "Done"], "a key that does not work is on record, too");
+    let asked = entries.iter().find(|e| e.what == "Asked an agent").unwrap();
+    assert_eq!(asked.details()["models from"], "flu-claude in Microsoft Foundry (flu-models)");
+    assert!(!format!("{entries:?}").contains("right\"") && !format!("{entries:?}").contains("wrong"), "the keys are not: {entries:?}");
+
+    // The key stays where it is unless somebody types another one, and only for this resource.
+    ui.app.run(&ctx, Command::ConnectFoundry);
+    ui.settle();
+    let Some(Dialog::Foundry(joining)) = &mut ui.app.dialog else { panic!() };
+    assert!(joining.has_key() && joining.key.is_empty());
+    joining.small = "flu-quick".into();
+    ui.settle();
+    ui.click("Save");
+    let next = ui.app.settings.foundry.clone().unwrap();
+    assert_eq!((next.version, next.small.as_str(), next.key()), (foundry.version + 1, "flu-quick", Ok(Some("right".into()))));
+    ui.app.run(&ctx, Command::ConnectFoundry);
+    let Some(Dialog::Foundry(joining)) = &mut ui.app.dialog else { panic!() };
+    joining.resource = "other-models".into();
+    assert!(!joining.has_key());
+    ui.settle();
+    ui.click("Save");
+    let next = ui.app.settings.foundry.clone().unwrap();
+    assert!(next.by_account && next.key() == Ok(None) && crate::web::key_for(NAME, "flu-models").is_none(), "the old key is gone");
+
+    // Agents that are on show where their models are.
+    ui.app.outside.links = vec![crate::connect::Link { client: crate::connect::Client::Claude, program: Some("claude".into()), state: crate::connect::State::Off }];
+    ui.app.dialog = Some(Dialog::Agents);
+    ui.settle();
+    assert!(ui.sees("Uses flu-claude in Microsoft Foundry, not your own account"), "{:?}", ui.nodes);
+    ui.click(NAME);
+    ui.click("Disconnect");
+    assert_eq!(ui.message(), "Agents use your own accounts again");
+    assert!(ui.app.settings.foundry.is_none() && crate::web::key_for(NAME, "other-models").is_none());
+}
+
+#[test]
+fn an_agent_starts_again_when_its_models_move() {
+    let mut ui = Ui::with_worker(|_, _, _| {});
+    // Each start asks where the models are, as the real one does.
+    let start = ui.app.agents.start.take().unwrap();
+    let count = std::rc::Rc::new(std::cell::Cell::new(0));
+    let counted = count.clone();
+    ui.app.agents.start = Some(Box::new(move |app, ctx, agent, place, token| {
+        counted.set(counted.get() + 1);
+        let mut worker = start(app, ctx, agent, place, token)?;
+        worker.foundry = app.foundry_for(agent).cloned();
+        Ok(worker)
+    }));
+    ui.ask("One");
+    ui.wait_for(|ui| !ui.app.agents.working());
+    ui.ask("Two");
+    ui.wait_for(|ui| !ui.app.agents.working());
+    assert_eq!(count.get(), 1, "it only rested");
+    let mut foundry = crate::foundry::Foundry { resource: "flu-models".into(), by_account: true, claude: "flu-claude".into(), ..Default::default() };
+    for (question, starts) in [("Three", 2), ("Four", 2)] {
+        ui.app.settings.foundry = Some(foundry.clone());
+        ui.ask(question);
+        ui.wait_for(|ui| !ui.app.agents.working());
+        assert_eq!(count.get(), starts, "{question}");
+    }
+    assert!(ui.sees("Uses flu-claude in Microsoft Foundry"), "{:?}", ui.nodes);
+    foundry.version += 1;
+    ui.app.settings.foundry = Some(foundry);
+    ui.ask("Five");
+    ui.wait_for(|ui| !ui.app.agents.working());
+    ui.app.settings.foundry = None;
+    ui.ask("Six");
+    ui.wait_for(|ui| !ui.app.agents.working());
+    assert_eq!(count.get(), 4, "another key, and then none of it");
+}
+
+#[test]
+fn smoke_foundry_at_every_size() {
+    let mut ui = Ui::new();
+    let long = "x".repeat(300);
+    for size in [vec2(1400.0, 900.0), vec2(720.0, 460.0), vec2(300.0, 200.0), vec2(80.0, 60.0), vec2(3840.0, 2160.0)] {
+        ui.size = size;
+        for there in [false, true] {
+            ui.app.settings.foundry = there.then(|| crate::foundry::Foundry { resource: long.clone(), claude: long.clone(), copilot: long.clone(), ..Default::default() });
+            for (busy, trouble) in [(false, None), (true, None), (false, Some("word ".repeat(200) + "\n\n" + &long))] {
+                ui.app.dialog = Some(Dialog::Foundry(crate::foundry::Joining { resource: long.clone(), claude: long.clone(), copilot: long.clone(), busy, trouble, ..Default::default() }));
+                ui.settle();
+            }
+            ui.app.dialog = Some(Dialog::Agents);
+            ui.settle();
+        }
+        ui.app.dialog = None;
+    }
+}
+
+#[test]
+fn smoke_connecting_servers_and_github_at_every_size() {
+    use crate::steady::State;
+    let Some(mut ui) = Ui::with_a_server() else { return };
+    let ctx = ui.ctx.clone();
+    let long = format!("server-{}", "x".repeat(300));
+    ui.app.servers.pretend = Some(|host| crate::ssh::fake(host).ok_or("no shell".into()));
+    ui.app.settings.steady = vec!["lab".into(), long.clone(), "third".into()];
+    ui.app.settings.servers = (0..8).map(|n| crate::server::Spot { host: format!("before{n}"), folder: "/srv/".repeat(80) }).collect();
+    ui.app.keep_servers(&ctx);
+    let why = "word ".repeat(200);
+    let hub = |host: &str| crate::hub::Hub { host: host.into(), user: "git".into(), account: "a".repeat(200) };
+    let key = |name: &str| crate::hub::Key { name: name.into(), kind: "Ed25519", line: "ssh-ed25519 x".into() };
+    for size in [vec2(1400.0, 900.0), vec2(720.0, 460.0), vec2(300.0, 200.0), vec2(80.0, 60.0), vec2(3840.0, 2160.0)] {
+        ui.size = size;
+        ui.app.pretend_held(&ctx, "lab", State::Away(why.clone()));
+        ui.app.pretend_held(&ctx, &long, State::Needs(why.clone()));
+        ui.app.run(&ctx, Command::ConnectServers);
+        ui.settle();
+        assert_eq!(ui.app.known_servers().len(), 11);
+        for hubs in [vec![], vec![hub("github.com"), hub(&long)]] {
+            ui.app.settings.hubs = hubs;
+            for (adding, busy, keys, trouble) in [(false, false, vec![], None), (true, true, vec![key("id_ed25519"), key(&long)], Some(why.clone()))] {
+                ui.app.dialog = Some(Dialog::Github(crate::hub::Joining { host: long.clone(), adding, keys, busy, trouble }));
+                ui.settle();
+            }
+        }
+        ui.app.dialog = None;
+    }
 }
 
 #[test]
@@ -6884,7 +7995,7 @@ impl Ui {
             while code.contains("forever") && !brake.is_pulled() {
                 std::thread::sleep(Duration::from_millis(2));
             }
-            Ok(())
+            if code.contains("breaks") { Err("ValueError: Mira Holm has no such week".into()) } else { Ok(()) }
         }));
         (ui, asked)
     }
@@ -7086,6 +8197,21 @@ fn running_tests_can_be_stopped() {
     ui.click("Stop");
     assert!(ui.sees("You stopped the tests.") && ui.sees("Run Again"));
     ui.wait_for(|ui| std::fs::read_dir(ui.dir.0.join("Copies")).unwrap().count() == 0);
+}
+
+#[test]
+fn the_audit_log_does_not_keep_why_tests_could_not_run() {
+    let (mut ui, _) = Ui::with_checks();
+    let _place = ui.keep_a_log();
+    ui.count_becomes("breaks\n");
+    ui.wait_for(|ui| ui.sees("Run Tests"));
+    ui.click("Run Tests");
+    ui.wait_for(|ui| ui.sees("The tests could not run."));
+    assert!(ui.sees_part("Mira Holm"), "the page still says it");
+    let entries = ui.log();
+    let tested = entries.iter().find(|e| e.what == "Tested what an agent proposed").unwrap();
+    assert_eq!(tested.details()["why"], "The tests could not run.");
+    assert!(!entries.iter().any(|e| e.details.contains("Mira")), "the reason may quote data");
 }
 
 #[test]
@@ -9159,4 +10285,406 @@ fn a_map_file_goes_through_the_installed_r_onto_the_page() {
     }
     ui.drawn();
     assert_eq!(ui.app.map().unwrap().count(), (0, 0), "{:?}", ui.nodes);
+}
+
+// ---- Markdown to read
+
+impl Ui {
+    /// A page with this text, open in the project.
+    fn page(&mut self, name: &str, text: &str) {
+        self.write(name, text);
+        self.open(name);
+    }
+
+    /// Whether something with this name can be seen, and does not only exist further up or down.
+    fn on_show(&self, label: &str) -> bool {
+        let page = Rect::from_min_max(pos2(0.0, 100.0), pos2(self.size.x, self.size.y - 34.0));
+        self.nodes.iter().any(|(l, r)| l == label && page.contains(r.center()))
+    }
+}
+
+fn long_page() -> String {
+    let parts: String = (1..=60).map(|n| format!("## Part {n}\n\nWhat part {n} says.\n\n")).collect();
+    format!("# A long page\n\n{parts}")
+}
+
+#[test]
+fn the_finished_page_follows_what_is_written_beside_it() {
+    let mut ui = Ui::new();
+    ui.page("long.md", &long_page());
+    ui.app.run(&ui.ctx.clone(), Command::Beside);
+    ui.settle();
+    let at = ui.text().find("What part 40 says").unwrap();
+    ui.go(at);
+    ui.rest();
+    assert!(ui.on_show("What part 40 says."), "{:?}", ui.nodes.iter().filter(|n| n.0.starts_with("What part 40")).collect::<Vec<_>>());
+    ui.typing("Now: ");
+    ui.rest();
+    assert!(ui.on_show("Now: What part 40 says."));
+}
+
+const PLAN: &str = "# The plan\n\nSee [the end](#the-end), [the code](src/lib.rs#L1), [another page](other.md#second-part) and [the web](https://example.org/a).\n\n- [ ] Write it\n- [x] Think\n\n```r\nx <- 1\n```\n\n## Middle\n\nMore words, and an alpha.\n\n## The end\n\nLast alpha.\n";
+
+#[test]
+fn a_markdown_file_opens_as_a_finished_page_and_is_changed_after_a_click() {
+    let mut ui = Ui::new();
+    ui.page("plan.md", PLAN);
+    assert!(ui.sees("The plan") && ui.sees("More words, and an alpha."), "{:?}", ui.nodes);
+    assert!(!ui.sees_part("# The plan") && !ui.sees_part("Column"), "a finished page has no signs and no lines");
+    ui.typing("x");
+    assert_eq!(ui.text(), PLAN, "it cannot be changed by accident");
+    assert!(ui.message().starts_with("This page is open for reading."), "{}", ui.message());
+
+    ui.click(&format!("Write in the text of the page ({})", crate::view::keys(Command::ReadOrWrite)));
+    assert!(ui.sees_part("# The plan") && ui.sees_part("Line 1, Column 1"), "{:?}", ui.nodes);
+    ui.typing("x");
+    assert_eq!(ui.text(), format!("x{PLAN}"));
+    ui.press(CTRL_SHIFT, Key::E);
+    assert!(ui.sees("Middle") && !ui.sees_part("## Middle"), "what was written is on the page before it is saved: {:?}", ui.nodes);
+    assert_eq!(ui.disk("plan.md"), PLAN);
+
+    // Whatever is empty or not Markdown is there to be written.
+    ui.page("empty.md", "");
+    assert!(!ui.app.active_doc().unwrap().is_read());
+    ui.open("main.rs");
+    ui.press(CTRL_SHIFT, Key::E);
+    assert_eq!(ui.message(), "Only Markdown files, reports and notebooks can be read as a finished page");
+}
+
+#[test]
+fn markdown_can_always_open_as_text() {
+    let mut ui = Ui::new();
+    ui.app.run(&ui.ctx.clone(), Command::ToggleReading);
+    assert_eq!(ui.message(), "Markdown files open as text to write in");
+    ui.page("plan.md", PLAN);
+    assert!(ui.sees_part("# The plan"));
+    ui.click(&format!("Read the finished page ({})", crate::view::keys(Command::ReadOrWrite)));
+    assert!(ui.sees("The plan"));
+}
+
+#[test]
+fn points_are_ticked_off_on_the_finished_page() {
+    let mut ui = Ui::new();
+    ui.page("plan.md", PLAN);
+    ui.click("Done: Write it");
+    assert_eq!(ui.text(), PLAN.replace("[ ] Write", "[x] Write"));
+    ui.click("Done: Think");
+    assert_eq!(ui.text(), PLAN.replace("[ ] Write", "[x] Write").replace("[x] Think", "[ ] Think"));
+    assert!(ui.app.active_doc().unwrap().dirty && ui.disk("plan.md") == PLAN, "it is saved like any other change");
+    ui.ctrl(Key::S);
+    assert_eq!(ui.disk("plan.md"), PLAN.replace("[ ] Write", "[x] Write").replace("[x] Think", "[ ] Think"));
+    ui.ctrl(Key::Z);
+    assert_eq!(ui.text(), PLAN.replace("[ ] Write", "[x] Write"), "and taken back like any other");
+    ui.ctrl(Key::Z);
+    assert_eq!(ui.text(), PLAN);
+    ui.ctrl(Key::Z);
+    assert_eq!(ui.text(), PLAN, "there is nothing before that");
+    ui.press(CTRL_SHIFT, Key::Z);
+    assert_eq!(ui.text(), PLAN.replace("[ ] Write", "[x] Write"));
+}
+
+#[test]
+fn links_on_a_page_lead_where_they_say() {
+    let mut ui = Ui::new();
+    let middle = "Some words that take up room.\n\n".repeat(80);
+    ui.write("other.md", &format!("# Other\n\n{middle}## Second part\n\nHere it is.\n\n{middle}"));
+    ui.page("plan.md", &PLAN.replace("More words", &format!("{middle}More words")));
+    assert!(!ui.on_show("The end"));
+    ui.click("the end");
+    ui.rest();
+    assert!(ui.on_show("The end") && ui.titles() == ["plan.md"], "{:?}", ui.nodes);
+
+    ui.press(Modifiers::NONE, Key::Home);
+    ui.rest();
+    ui.click("the web");
+    assert_eq!(ui.opened, ["https://example.org/a"]);
+    ui.click("another page");
+    ui.rest();
+    assert_eq!(ui.titles(), ["plan.md", "other.md"]);
+    assert!(ui.on_show("Second part") && ui.on_show("Here it is."), "it opens at the part that was meant");
+    ui.keys_of(Command::GoBack);
+    assert_eq!(ui.front_doc().unwrap().title(), "plan.md");
+    ui.rest();
+    assert!(ui.on_show("The plan"), "and back to where the link was");
+    ui.click("the code");
+    assert_eq!(ui.text(), "pub fn lib() {}\n");
+
+    // A key counts from where the page is, even while it glides somewhere else.
+    ui.click("plan.md");
+    ui.click("the end");
+    ui.press(Modifiers::NONE, Key::Home);
+    ui.rest();
+    assert!(ui.on_show("The plan"));
+
+    // Nothing leads out of the places that belong to the page.
+    ui.page("bad.md", "[a](file:///c:/x) [b](//server/share) [c](#nowhere) [d](missing.md)\n");
+    ui.click("a");
+    assert!(ui.message().starts_with("Chevron opens web pages, and files that are near this one."), "{}", ui.message());
+    ui.click("c");
+    assert_eq!(ui.message(), "There is no place called “nowhere” on this page");
+    ui.click("d");
+    assert!(ui.message().starts_with("Could not open missing.md"), "{}", ui.message());
+    assert_eq!(ui.opened.len(), 1);
+}
+
+#[test]
+fn links_and_points_can_be_reached_with_the_keyboard() {
+    let mut ui = Ui::new();
+    ui.page("plan.md", PLAN);
+    let named = |ui: &Ui| ui.ctx.memory(|m| m.focused()).and_then(|id| ui.ctx.read_response(id)).map(|r| r.rect);
+    let place = |ui: &Ui, name: &str| ui.nodes.iter().rfind(|n| n.0 == name).unwrap().1;
+    let mut met = Vec::new();
+    for _ in 0..40 {
+        ui.press(Modifiers::NONE, Key::Tab);
+        let Some(here) = named(&ui) else { continue };
+        for name in ["the end", "the web", "Done: Write it", "Copy Code"] {
+            if place(&ui, name).contains(here.center()) && !met.contains(&name) {
+                met.push(name);
+                if name == "the web" || name == "Done: Write it" {
+                    ui.press(Modifiers::NONE, Key::Enter);
+                }
+            }
+        }
+    }
+    met.sort_unstable();
+    assert_eq!(met, ["Copy Code", "Done: Write it", "the end", "the web"]);
+    assert_eq!(ui.opened, ["https://example.org/a"]);
+    assert!(ui.text().contains("[x] Write it"));
+}
+
+#[test]
+fn a_page_moves_with_the_keys() {
+    let mut ui = Ui::new();
+    ui.page("long.md", &long_page());
+    ui.click("A long page");
+    for (key, there) in [(Key::End, "What part 60 says."), (Key::Home, "A long page")] {
+        ui.press(Modifiers::NONE, key);
+        ui.rest();
+        assert!(ui.on_show(there), "{key:?}");
+    }
+    let top = |ui: &Ui| ui.nodes.iter().find(|n| n.0 == "What part 5 says.").unwrap().1.top();
+    let before = top(&ui);
+    ui.press(Modifiers::NONE, Key::ArrowDown);
+    ui.rest();
+    assert!((before - top(&ui) - 60.0).abs() < 2.0, "{before} {}", top(&ui));
+    ui.press(Modifiers::NONE, Key::Space);
+    ui.rest();
+    assert!(before - top(&ui) > 400.0);
+    ui.press(Modifiers::SHIFT, Key::Space);
+    ui.press(Modifiers::NONE, Key::ArrowUp);
+    ui.rest();
+    assert!((before - top(&ui)).abs() < 2.0, "{before} {}", top(&ui));
+}
+
+#[test]
+fn writing_begins_where_somebody_was_reading() {
+    let mut ui = Ui::new();
+    ui.page("long.md", &long_page());
+    let middle = pos2(ui.size.x / 2.0, ui.size.y / 2.0);
+    ui.frame(vec![Event::PointerMoved(middle)]);
+    for _ in 0..40 {
+        ui.frame(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -100.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Modifiers::NONE }]);
+    }
+    ui.rest();
+    let first = (1..=60).find(|n| ui.on_show(&format!("What part {n} says."))).unwrap();
+    assert!(first > 10, "{first}");
+    ui.press(CTRL_SHIFT, Key::E);
+    let at = ui.cursor().start;
+    let line = ui.text()[..at].matches("## Part").count();
+    assert!(line.abs_diff(first) <= 1, "read {first}, and writes in {line}");
+    // And back to the same place.
+    ui.press(CTRL_SHIFT, Key::E);
+    ui.rest();
+    assert!(ui.on_show(&format!("What part {} says.", first + 1)));
+}
+
+#[test]
+fn headings_beside_a_long_page_lead_to_its_parts() {
+    let mut ui = Ui::new();
+    ui.size = vec2(1700.0, 900.0);
+    ui.app.settings.show_agents = false;
+    ui.page("long.md", &long_page());
+    ui.click("Go to Part 20");
+    ui.rest();
+    assert!(ui.on_show("What part 20 says."));
+    ui.size = vec2(900.0, 700.0);
+    ui.settle();
+    assert!(!ui.sees("Go to Part 20"), "a narrow window has no room for them");
+}
+
+#[test]
+fn a_search_marks_what_it_finds_on_the_finished_page() {
+    let mut ui = Ui::new();
+    ui.page("long.md", &long_page());
+    ui.ctrl(Key::F);
+    ui.typing("part 41 says");
+    ui.press(Modifiers::NONE, Key::Enter);
+    ui.rest();
+    assert!(ui.sees("1 of 1") && ui.on_show("What part 41 says."), "{:?}", ui.nodes);
+    let spot = ui.app.shown.values().next().unwrap().chosen(ui.front_doc().unwrap()).unwrap();
+    assert_eq!((spot.1.as_str(), spot.2), ("part 41 says", 0));
+}
+
+#[test]
+fn code_on_a_page_is_copied_with_a_click() {
+    let mut ui = Ui::new();
+    ui.page("plan.md", PLAN);
+    ui.click("Copy Code");
+    assert_eq!(ui.copied, "x <- 1");
+}
+
+#[test]
+fn pictures_hang_on_the_page_and_none_comes_from_elsewhere() {
+    let mut ui = Ui::new();
+    fs::create_dir(ui.dir.0.join("images")).unwrap();
+    fs::write(ui.dir.0.join("images/a b.png"), include_bytes!("../assets/run/samples/plot.png")).unwrap();
+    ui.write("images/drawing.svg", "<svg></svg>");
+    ui.page("p.md", "![A plot](<images/a b.png>)\n\n![Gone](images/gone.png)\n\n![Drawn](images/drawing.svg)\n\n![Far](https://example.org/a.png)\n\n![Out](../../../out.png)\n");
+    ui.wait_for(|ui| ui.sees("A plot"));
+    ui.wait_for(|ui| ui.sees("Picture: Gone (it is not there)"));
+    ui.wait_for(|ui| ui.sees("Picture: Drawn (it can only be seen outside of Chevron)"));
+    assert!(ui.sees("Picture elsewhere: Far") && ui.sees_part("Picture: Out ("), "{:?}", ui.nodes);
+    assert!(ui.opened.is_empty());
+
+    // Another program makes the one that was missing.
+    fs::copy(ui.dir.0.join("images/a b.png"), ui.dir.0.join("images/gone.png")).unwrap();
+    ui.app.look_at_pictures();
+    ui.wait_for(|ui| ui.sees("Gone"));
+    assert!(ui.sees("A plot"));
+}
+
+#[test]
+fn a_part_stays_in_view_while_pictures_arrive_above_it() {
+    let mut ui = Ui::new();
+    fs::write(ui.dir.0.join("a.png"), include_bytes!("../assets/run/samples/plot.png")).unwrap();
+    let words = "Words.\n\n".repeat(60);
+    ui.write("p.md", &format!("# P\n\n![A plot](a.png)\n\n![A plot](a.png)\n\n## Here\n\nThis is it.\n\n{words}"));
+    ui.page("start.md", "[go](p.md#here) there\n");
+    ui.click("go");
+    ui.wait_for(|ui| ui.sees("A plot"));
+    ui.rest();
+    assert!(ui.on_show("This is it."), "{:?}", ui.nodes.iter().filter(|n| n.0.starts_with("This is")).collect::<Vec<_>>());
+}
+
+#[test]
+fn answers_of_agents_are_set_like_pages_and_their_links_lead_to_files() {
+    let mut ui = Ui::new();
+    ui.ask("Which file?");
+    ui.hear(Message::Say("Look at **both**:\n\n| File | Lines |\n|---|--:|\n| lib | 1 |\n\n1. [the library](src/lib.rs#L1)\n2. [outside](../../../etc/passwd) of it\n\n```rust\nfn main() {}\n```\n".into()));
+    ui.hear(Message::Done);
+    assert!(ui.sees("Look at both:") && ui.sees("Lines") && !ui.sees_part("|---|"), "{:?}", ui.nodes);
+    ui.click("Copy Code");
+    assert_eq!(ui.copied, "fn main() {}");
+    ui.click("the library");
+    assert_eq!(ui.titles(), ["lib.rs"]);
+    ui.click("outside");
+    assert_eq!(ui.message(), "This link leads out of the project");
+    assert_eq!(ui.titles(), ["lib.rs"]);
+}
+
+#[test]
+fn a_link_in_an_answer_may_name_the_whole_path_and_a_line() {
+    let mut ui = Ui::new();
+    ui.write("src/long.rs", "// one\n// two\n// three\n");
+    let whole = ui.at("src/long.rs").replace('\\', "/").replace(' ', "%20");
+    ui.ask("Where?");
+    ui.hear(Message::Say(format!("[whole]({whole}:3) and [short](src/long.rs:2)\n")));
+    ui.hear(Message::Done);
+    ui.click("whole");
+    assert_eq!(ui.titles(), ["long.rs"], "{}", ui.message());
+    assert!(ui.sees_part("Line 3, Column 1"), "{:?}", ui.nodes);
+    ui.click("short");
+    assert_eq!(ui.titles(), ["long.rs"]);
+    assert!(ui.sees_part("Line 2, Column 1"), "{:?}", ui.nodes);
+}
+
+#[test]
+fn the_explorer_shows_markdown_as_a_page_before_it_is_opened() {
+    let mut ui = exploring();
+    ui.write("plan.md", PLAN);
+    fs::write(ui.dir.0.join("photo.webp"), {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(8, 4).write_to(&mut bytes, image::ImageFormat::WebP).unwrap();
+        bytes.into_inner()
+    }).unwrap();
+    ui.press(Modifiers::NONE, Key::F5);
+    ui.click("plan.md");
+    ui.press(Modifiers::NONE, Key::Space);
+    assert!(ui.sees("The plan") && ui.sees("Middle") && ui.titles().is_empty(), "{:?}", ui.nodes);
+    ui.click("photo.webp");
+    assert!(matches!(&ui.app.explorer.preview, Some((_, Preview::Picture(..)))));
+    ui.click("plan.md");
+    ui.click("the code");
+    assert_eq!(ui.titles(), ["lib.rs"]);
+    assert_eq!(ui.text(), "pub fn lib() {}\n");
+}
+
+#[test]
+fn a_page_on_a_server_is_read_like_any_other() {
+    let Some(mut ui) = Ui::on_a_server() else { return };
+    ui.make("trial/notes/plan.md", "# On the server\n\n[ideas](ideas.md)\n\n![A plot](a.png)\n");
+    fs::write(ui.dir.0.join("trial/notes/a.png"), include_bytes!("../assets/run/samples/plot.png")).unwrap();
+    let (machine, path) = (ui.app.workspace.as_ref().unwrap().machine.clone(), ui.there("trial/notes/plan.md"));
+    ui.app.open_on(&ui.ctx.clone(), machine, path);
+    ui.settle();
+    assert!(ui.sees("On the server"), "{:?} {}", ui.nodes, ui.message());
+    ui.wait_for(|ui| ui.sees("A plot"));
+    ui.click("ideas");
+    assert_eq!(ui.titles(), ["plan.md", "ideas.md"]);
+    assert!(ui.sees("Harbour and HARBOUR and é"));
+}
+
+#[test]
+fn smoke_finished_pages_at_every_size() {
+    let long = "word ".repeat(120);
+    let wide = "w".repeat(400);
+    let row = |n: usize| format!("| {n} | {long} | {wide} |\n");
+    let strange = format!(
+        "---\ntitle: \"{long}\"\n---\n\n# {long}\n\n{wide} `{wide}` [{long}](https://example.org) [](x.md) <b>{wide}</b>\n\n> [!WARNING]\n> {long}\n>\n> > 1. {long}\n> >    - [ ] {wide}\n\n- {long}\n  - {long}\n    - {wide}\n      - [x] `{wide}`\n\n![{long}](a.png)\n![](b.png)\n\n| {long} | b | {wide} |\n|---|:-:|--:|\n{}\n```python\n{wide}\n```\n\n```\n```\n\n$$\\frac{{{wide}}}{{2}}$$\n\n---\n\n## \n\n{long}[^1]\n\n[^1]: {long}\n\n<table><tr><td>{wide}</td></tr></table>\n\n| |\n|-|\n| |\n",
+        (0..30).map(row).collect::<String>());
+    for (name, text) in [("strange.md", strange), ("many.md", "- [ ] a **b** [c](#d)\n\n".repeat(2_000)), ("open.md", "```\n[a](\n**b\n| c\n$$x\n[^2]\n".into()), ("arabic.md", "# مرحبا\n\n日本語 **テスト** 🙂\n".into())] {
+        let mut ui = Ui::new();
+        fs::write(ui.dir.0.join("a.png"), include_bytes!("../assets/run/samples/plot.png")).unwrap();
+        ui.write("b.png", "broken");
+        ui.page(name, &text);
+        for size in [vec2(1400.0, 900.0), vec2(720.0, 460.0), vec2(300.0, 200.0), vec2(80.0, 60.0), vec2(3840.0, 2160.0)] {
+            ui.size = size;
+            ui.settle();
+            ui.press(Modifiers::NONE, Key::End);
+            ui.press(Modifiers::NONE, Key::Home);
+            ui.app.run(&ui.ctx.clone(), Command::Beside);
+            ui.settle();
+            ui.app.run(&ui.ctx.clone(), Command::Beside);
+            ui.app.run(&ui.ctx.clone(), Command::ReadOrWrite);
+            ui.settle();
+            if !ui.app.active_doc().unwrap().is_read() {
+                ui.app.run(&ui.ctx.clone(), Command::ReadOrWrite);
+            }
+        }
+        assert_eq!(ui.text(), text, "looking at {name} changes nothing");
+    }
+}
+
+#[test]
+fn a_shortcut_with_more_keys_comes_before_the_same_one_with_fewer() {
+    // egui lets the shorter one take the keys of the longer one, so the longer one has to be asked first.
+    let all: Vec<_> = Command::ALL.iter().filter_map(|c| Some((c.label(), c.shortcut()?))).collect();
+    for (i, (name, first)) in all.iter().enumerate() {
+        for (later, second) in &all[i + 1..] {
+            let taken = first.logical_key == second.logical_key && first.modifiers != second.modifiers && second.modifiers.matches_logically(first.modifiers);
+            assert!(!taken, "“{name}” takes the keys of “{later}”");
+        }
+    }
+}
+
+#[test]
+fn the_audit_log_tells_which_pictures_a_page_showed() {
+    let (mut ui, _place) = logging();
+    ui.app.turn_log(true);
+    fs::write(ui.dir.0.join("a.png"), include_bytes!("../assets/run/samples/plot.png")).unwrap();
+    ui.page("p.md", "# P\n\n![A plot](a.png)\n\n![Gone](gone.png)\n");
+    ui.wait_for(|ui| ui.sees("A plot") && ui.sees("Picture: Gone (it is not there)"));
+    assert_eq!(ui.logged("Files"), ["Opened a file: p.md (Ana, Done)", "Showed a picture on a page: p.md (Ana, Done)"]);
+    let shown = ui.log().into_iter().find(|e| e.what == "Showed a picture on a page").unwrap();
+    assert_eq!(shown.details()["picture"], "a.png");
 }

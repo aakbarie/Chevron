@@ -17,6 +17,7 @@ use crate::chain::Chain;
 use crate::debug::Debugging;
 use crate::deploy::Deploy;
 use crate::document::{Document, file_name};
+use crate::folder::Folder;
 use crate::guide::Guide;
 use crate::help::Help;
 use crate::highlight::Cache;
@@ -27,6 +28,8 @@ use crate::planning::Planning;
 use crate::repo::Repo;
 use crate::running::{Results, Starting};
 use crate::search::Search;
+use crate::reader::Shown;
+use crate::server::Spot;
 use crate::session::Session;
 use crate::table::Viewer;
 use crate::team::Near;
@@ -78,6 +81,7 @@ room! {
     right: bool = false;
     share: f32 = 0.5;
     caches: HashMap<u64, Cache> = HashMap::new();
+    shown: HashMap<u64, Shown> = HashMap::new();
     find: Option<Find> = None;
     search: Search = Search::default();
     help: Help = Help::default();
@@ -87,6 +91,8 @@ room! {
     repo: Repo = Repo::default();
     review: Option<u64> = None;
     arrive: Option<(String, usize, Range<usize>)> = None;
+    part_next: Option<(String, String)> = None;
+    write_next: Option<String> = None;
     sessions: Vec<Session> = Vec::new();
     terminals: Vec<Terminal> = Vec::new();
     results: Results = Results::default();
@@ -286,6 +292,10 @@ impl App {
         self.docs.iter().chain(self.rooms.all.iter().flat_map(|r| &r.docs))
     }
 
+    pub fn all_boards(&self) -> impl Iterator<Item = &Planning> {
+        std::iter::once(&self.planning).chain(self.rooms.all.iter().map(|r| &r.planning))
+    }
+
     pub fn all_terminals(&self) -> impl Iterator<Item = &Terminal> {
         self.terminals.iter().chain(self.rooms.all.iter().flat_map(|r| &r.terminals))
     }
@@ -297,6 +307,15 @@ impl App {
     /// The project that is open at this folder.
     pub fn room_of(&self, machine: &Machine, root: &str) -> Option<u64> {
         let is = |w: &Option<Workspace>| w.as_ref().is_some_and(|w| w.machine.same(machine) && same_path(&w.root, root));
+        if is(&self.workspace) {
+            return Some(self.rooms.here);
+        }
+        self.rooms.all.iter().find(|r| is(&r.workspace)).map(|r| r.id)
+    }
+
+    /// The same for the name of a project, as tasks and letters have it.
+    pub fn room_at(&self, key: &str) -> Option<u64> {
+        let is = |w: &Option<Workspace>| w.as_ref().is_some_and(|w| Folder::from(w).is(key));
         if is(&self.workspace) {
             return Some(self.rooms.here);
         }
@@ -354,6 +373,7 @@ impl App {
         let mut room = Room::new(id);
         // These are the same for every project.
         room.help.home.clone_from(&self.help.home);
+        room.help.cargo.clone_from(&self.help.cargo);
         room.repo.git.clone_from(&self.repo.git);
         room.planning.watched = self.planning.watched.clone();
         room.search.share_with(&self.search);
@@ -623,10 +643,9 @@ impl App {
         }
     }
 
-    /// Look at every board that is open, for as long as its project is.
     pub fn watch_open_boards(&self) {
-        let roots = self.rooms.all.iter().map(|r| &r.planning.root).chain([&self.planning.root]);
-        *self.planning.watched.lock().unwrap() = roots.filter(|r| !r.is_empty()).cloned().collect();
+        let folders = self.rooms.all.iter().map(|r| &r.planning.folder).chain([&self.planning.folder]);
+        self.watch_these(folders.filter(|f| !f.root.is_empty()).cloned().collect());
     }
 
     /// These boards have changed on disk.
@@ -635,6 +654,21 @@ impl App {
         for id in ids {
             self.within(id, |app| if roots.contains(&app.planning.root) { app.look_at_board(ctx) });
         }
+    }
+
+    /// A server is back. What is on show from there may be old, or was never read.
+    pub fn refresh_on(&mut self, ctx: &Context, host: &str) {
+        let ids: Vec<u64> = self.rooms.others().into_iter().chain([self.rooms.here]).collect();
+        for id in ids {
+            self.within(id, |app| {
+                if app.host() == Some(host) {
+                    // That looks at Git as well.
+                    app.check_files(ctx);
+                    app.look_at_board(ctx);
+                }
+            });
+        }
+        self.open_kept_letters(ctx);
     }
 
     /// Do something in each of them, also in those that nobody has looked at yet.
@@ -647,28 +681,29 @@ impl App {
 
     // ---- From one day to the next
 
-    /// The folders of all open projects on this computer, and which of them is in front.
-    pub fn open_folders(&self) -> (Vec<String>, usize) {
+    /// The folders of all open projects that can come back by themselves, and which of them is in front. Those are the
+    /// ones on this computer, without a host, and those on servers that Chevron stays connected to.
+    pub fn open_folders(&self) -> (Vec<Spot>, usize) {
         let mut folders = Vec::new();
         let mut front = 0;
         for room in &self.rooms.all {
             let workspace = if room.id == self.rooms.here { &self.workspace } else { &room.workspace };
-            if let Some(w) = workspace.as_ref().filter(|w| w.machine.is_local()) {
+            if let Some(w) = workspace.as_ref().filter(|w| w.machine.host().is_none_or(|h| self.stays_connected(h))) {
                 if room.id == self.rooms.front {
                     front = folders.len();
                 }
-                folders.push(w.root.clone());
+                folders.push(Spot { host: w.machine.host().unwrap_or_default().to_owned(), folder: w.root.clone() });
             }
         }
         (folders, front)
     }
 
     /// Put projects from the last time beside the one that opens in `front`. They only start once somebody looks at them.
-    pub fn let_sleep(&mut self, folders: Vec<String>, before: usize, front: &str) {
-        for (i, root) in folders.into_iter().enumerate() {
+    pub fn let_sleep(&mut self, folders: Vec<(Machine, String)>, before: usize, front: &str) {
+        for (i, (machine, root)) in folders.into_iter().enumerate() {
             let id = self.new_room();
             let Some(mut room) = self.rooms.all.pop() else { return };
-            room.workspace = Some(Workspace::new(Machine::Local, root));
+            room.workspace = Some(Workspace::new(machine, root));
             room.about.asleep = true;
             debug_assert_eq!(room.id, id);
             let end = self.rooms.all.len();
@@ -740,7 +775,7 @@ impl App {
         let about = self.rooms.all.iter().find(|r| r.id == id).map(|r| &r.about);
         let behind = about.and_then(|a| a.behind);
         let tasks = || self.agents.tasks.iter().filter(|t| parts.workspace.is_some_and(|w| t.is_in(w)));
-        let plans = parts.workspace.is_some_and(|w| w.machine.is_local() && self.planning.plans.iter().any(|p| same_path(&p.letter.root, &w.root)));
+        let plans = parts.workspace.map(Folder::from).is_some_and(|f| self.planning.plans.iter().any(|p| f.is(&p.letter.root)));
         if parts.asks || plans || tasks().any(|t| t.asks || t.waiting() > 0) || parts.sessions.iter().any(Session::waits) || parts.terminals.iter().any(|t| t.rang) {
             return Doing::Waits;
         }

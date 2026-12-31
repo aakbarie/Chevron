@@ -1,7 +1,7 @@
 //! The column where you work with agents, and the page where you review what they propose.
 
 use eframe::egui::{
-    self, Align, Align2, Frame, Id, Key, Label, Layout, Modifiers, Panel, Popup, Rect, RichText, ScrollArea, Sense, TextEdit, Ui,
+    self, Align, Align2, Frame, Id, Key, Label, Layout, Modifiers, Panel, Rect, RichText, ScrollArea, Sense, TextEdit, Ui,
     UiBuilder, pos2,
     text::{LayoutJob, TextFormat},
     vec2,
@@ -16,9 +16,11 @@ use crate::connect::State;
 use crate::connect_view;
 use crate::memory::Source;
 use crate::document::file_name;
-use crate::help::{Piece, pieces};
+use crate::highlight::Syntaxes;
+use crate::markdown::Taste;
+use crate::reader_view::{self, Click, Set};
 use crate::theme::{self, Icon, Kind, Look, button, describe, icon_button};
-use crate::view::{Action, TOP, Tab, marked_tab, quiet, row, tip};
+use crate::view::{Action, Tab, TOP, list_menu, marked_tab, menu, quiet, row, tip};
 
 const PAD: f32 = 18.0;
 
@@ -91,7 +93,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
                 if can_ask {
                     voice(ui, look, task, moves, &mut actions);
                 }
-                conversation(ui, look, task, Around { can_keep: app.memory_is_on(), reviewing: app.review == Some(task.id), has_cloud: can_ask }, &mut actions);
+                conversation(ui, look, &app.syntaxes, task, Around { can_keep: app.memory_is_on(), reviewing: app.review == Some(task.id), has_cloud: can_ask }, &mut actions);
             }
             None if can_ask => nobody_yet(app, ui, look, moves),
             None => {}
@@ -233,17 +235,15 @@ fn put_away(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
         return;
     }
     let button = icon_button(ui, Icon::Down, "Other Conversations");
-    Popup::menu(&button).show(|ui| {
+    list_menu(&button, 420.0, |ui| {
         ui.set_min_width(210.0);
-        ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-            for task in rest {
-                let id = task.id;
-                let place = app.elsewhere(task).map(|_| format!("{}  ·  ", name_of(&task.root))).unwrap_or_default();
-                if ui.button(&task.title).on_hover_text(format!("{place}{}  ·  {}", task.who.name(), state(task))).clicked() {
-                    actions.push(Box::new(move |app, ctx| app.go_to_task(ctx, Some(id))));
-                }
+        for task in rest {
+            let id = task.id;
+            let place = app.elsewhere(task).map(|_| format!("{}  ·  ", name_of(&task.root))).unwrap_or_default();
+            if ui.button(&task.title).on_hover_text(format!("{place}{}  ·  {}", task.who.name(), state(task))).clicked() {
+                actions.push(Box::new(move |app, ctx| app.go_to_task(ctx, Some(id))));
             }
-        });
+        }
     });
     button.on_hover_text("Other Conversations");
 }
@@ -332,7 +332,7 @@ struct Around {
     has_cloud: bool,
 }
 
-fn conversation(ui: &mut Ui, look: &Look, task: &Task, Around { can_keep, reviewing, has_cloud }: Around, actions: &mut Vec<Action>) {
+fn conversation(ui: &mut Ui, look: &Look, syntaxes: &Syntaxes, task: &Task, Around { can_keep, reviewing, has_cloud }: Around, actions: &mut Vec<Action>) {
     let id = task.id;
     ScrollArea::vertical().id_salt(("conversation", id)).auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
         column(ui, |ui| {
@@ -347,7 +347,13 @@ fn conversation(ui: &mut Ui, look: &Look, task: &Task, Around { can_keep, review
                         ui.add_space(12.0);
                     }
                     Entry::Agent(text) => {
-                        prose(ui, look, text);
+                        let clicks = reader_view::aside(ui, &Set::small(look, syntaxes, 18.0), (id, i), text, Taste { lines: true, ..Default::default() });
+                        for click in clicks {
+                            if let Click::Link { to, note } = click {
+                                actions.push(Box::new(move |app, ctx| app.follow_answer(ctx, &to, note)));
+                            }
+                        }
+                        ui.add_space(2.0);
                     }
                     Entry::Step(text) => {
                         ui.label(RichText::new(text).font(theme::body(12.5)).color(look.soft));
@@ -405,43 +411,6 @@ fn conversation(ui: &mut Ui, look: &Look, task: &Task, Around { can_keep, review
             ui.add_space(12.0);
         });
     });
-}
-
-/// What an agent says. Code and lists look like what they are.
-fn prose(ui: &mut Ui, look: &Look, text: &str) {
-    for piece in pieces(text) {
-        match piece {
-            Piece::Title(title) => {
-                ui.add_space(4.0);
-                ui.label(RichText::new(title).font(theme::prose_strong(18.0)).line_height(Some(25.0)));
-                ui.add_space(4.0);
-            }
-            Piece::Words(words) => match words.strip_prefix("- ").or_else(|| words.strip_prefix("* ")) {
-                Some(point) => {
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        let (dot, _) = ui.allocate_exact_size(vec2(16.0, 25.0), Sense::hover());
-                        ui.painter().circle_filled(dot.left_center() + vec2(4.0, 1.0), 2.0, look.soft);
-                        ui.add(Label::new(RichText::new(point).font(theme::prose(18.0)).line_height(Some(25.0))).wrap());
-                    });
-                    ui.add_space(3.0);
-                }
-                None => {
-                    ui.label(RichText::new(words).font(theme::prose(18.0)).line_height(Some(25.0)));
-                    ui.add_space(8.0);
-                }
-            },
-            Piece::Code(code) => {
-                ui.add_space(4.0);
-                Frame::NONE.fill(look.page).corner_radius(10.0).inner_margin(egui::Margin::symmetric(11, 9)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.add(Label::new(RichText::new(code).font(theme::code(12.0)).line_height(Some(18.0))).wrap());
-                });
-                ui.add_space(9.0);
-            }
-        }
-    }
-    ui.add_space(2.0);
 }
 
 /// Everything the agent got from Memory Alpha. Each passage opens to show the exact text.
@@ -580,7 +549,7 @@ fn composer(app: &mut App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) 
                     ui.label(RichText::new(name).font(theme::body(12.0)).color(look.soft));
                 } else {
                     let chosen = quiet(ui, look, name(agents.chosen));
-                    Popup::menu(&chosen).show(|ui| {
+                    menu(&chosen, |ui| {
                         for i in 0..agents.connected.len() {
                             if ui.button(name(i)).clicked() {
                                 actions.push(Box::new(move |app, _| {

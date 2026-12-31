@@ -70,7 +70,8 @@ pub fn buttons(ui: &mut Ui, main: Option<(&str, bool, Action)>, close: &str, oth
         {
             out = Reaction::Do(action);
         }
-        if button(ui, close, if alone { Kind::Main } else { Kind::Plain }).clicked() {
+        // Leaving is only the main thing to do where nothing else is left to do.
+        if button(ui, close, if alone && close != "Cancel" { Kind::Main } else { Kind::Plain }).clicked() {
             out = Reaction::Close;
         }
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {

@@ -32,6 +32,9 @@ mod locked;
 mod lsp;
 #[cfg(target_os = "macos")]
 mod mac;
+mod folder;
+mod foundry;
+mod foundry_view;
 mod guide;
 mod guide_view;
 mod handover;
@@ -40,6 +43,7 @@ mod maps;
 mod map_paint;
 mod map_view;
 mod markdown;
+mod maths;
 mod mail;
 mod mcp;
 mod memory;
@@ -65,6 +69,8 @@ mod history_view;
 mod integrations;
 mod integrations_view;
 mod html;
+mod hub;
+mod hub_view;
 mod network;
 mod network_view;
 mod oauth;
@@ -72,10 +78,16 @@ mod outside;
 mod overview;
 mod overview_view;
 mod places;
+mod planner;
+mod planner_view;
 mod planning;
 mod project;
 mod prose;
+mod tags;
+mod reader;
+mod reader_view;
 mod recall;
+mod relay;
 mod repo;
 mod request_form_view;
 mod requests;
@@ -99,6 +111,8 @@ mod split;
 mod sqlite;
 mod ssh;
 mod statement;
+mod steady;
+mod steady_view;
 mod table;
 mod table_view;
 mod terminal;
@@ -106,6 +120,8 @@ mod terminal_view;
 mod tdx;
 mod team;
 mod theme;
+mod transfer;
+mod transfer_view;
 mod view;
 mod web;
 mod worker;
@@ -255,9 +271,17 @@ fn main() -> eframe::Result {
         && rest.len() < 2
     {
         // An agent started this. It reads and writes messages, and there is no window.
-        let project = settings::mailbox().ok_or("Chevron's own folder was not found.".into()).and_then(|m| Ok((mcp::project(rest.first().map(String::as_str))?, m)));
+        let task = std::env::var(worker::TASK).ok();
         let (log, flow) = audited::without_window(settings::audit_log(), Settings::load().my_name(), settings::flow());
-        mcp::Server::new(project, flow, Settings::load).with_log(log).with_history(settings::history()).for_task(std::env::var(worker::TASK).ok()).serve(std::io::stdin().lock(), std::io::stdout());
+        if rest.first().is_some_and(|key| folder::is_far(key)) {
+            // Only the window has a connection to the server. Without it, the agent and the user hear why.
+            if let Err(why) = relay::pass_on(settings::doors(), task.as_deref(), std::io::stdin(), std::io::stdout()) {
+                mcp::Server::new(Err(why), flow, Settings::load).with_log(log).serve(std::io::stdin().lock(), std::io::stdout());
+            }
+            return Ok(());
+        }
+        let project = settings::mailbox().ok_or("Chevron's own folder was not found.".into()).and_then(|m| Ok((mcp::project(rest.first().map(String::as_str))?.into(), m)));
+        mcp::Server::new(project, flow, Settings::load).with_log(log).with_history(settings::history()).for_task(task).serve(std::io::stdin().lock(), std::io::stdout());
         return Ok(());
     }
     #[cfg(target_os = "macos")]
@@ -305,6 +329,7 @@ fn main() -> eframe::Result {
                 app.errands.folder = settings::errands();
                 app.resume_errands(&cc.egui_ctx);
                 app.servers.config = Some(places::home().join(".ssh").join("config"));
+                app.keep_servers(&cc.egui_ctx);
                 app.outside.computer = connect::Computer::this();
                 app.chain.hands = Some(chain::Hands::real());
                 if let Some(copies) = checks::folder() {

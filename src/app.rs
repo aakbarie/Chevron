@@ -18,7 +18,9 @@ use crate::checks::{self, Checks};
 use crate::connect::{Client, Link};
 use crate::git::Outgoing;
 use crate::guide::{self, Guide, Picturing};
-use crate::help::{self, Help, Renaming};
+use crate::help::{self, Help, Renaming, Tongue};
+use crate::foundry;
+use crate::hub::{self, Hubs, Joining};
 use crate::history::{self, Past};
 use crate::lsp::Question;
 use crate::mail::Letter;
@@ -37,16 +39,19 @@ use crate::errand::{self, Errands, Meeting, Packing};
 use crate::explorer::{Done, Explorer, Item, Picker, Preview, Which};
 use crate::network::Network;
 use crate::places::Place;
+use crate::planner::Wish;
 use crate::planning::{Card, Planning};
 use crate::repo::{self, Happened, Repo};
 use crate::project::{Draft, app_folder};
 use crate::recall::{Asked, Memory};
+use crate::reader::Shown;
 use crate::rooms::Rooms;
 use crate::running::{Results, Starting};
 use crate::session::{Language, Session, Step};
 use crate::search::{self, Query, Search};
 use crate::settings::Settings;
 use crate::terminal::Terminal;
+use crate::transfer::{self, Arrived, Transfers, Upload};
 use crate::outside::Outside;
 use crate::overview::{Overview, Project};
 use crate::requests::{self, Requests};
@@ -81,6 +86,8 @@ pub struct App {
     pub audit: Audit,
     pub help: Help,
     pub caches: HashMap<u64, Cache>,
+    /// Markdown files as finished pages.
+    pub shown: HashMap<u64, Shown>,
     pub find: Option<Find>,
     pub palette: Option<Palette>,
     pub dialog: Option<Dialog>,
@@ -100,7 +107,10 @@ pub struct App {
     pub services: Services,
     pub integrations: Integrations,
     pub servers: Servers,
+    pub hubs: Hubs,
+    pub foundry: foundry::Asking,
     pub repo: Repo,
+    pub transfers: Transfers,
     /// The task whose changes are on show in place of a document.
     pub review: Option<u64>,
     pub memory: Memory,
@@ -110,6 +120,10 @@ pub struct App {
     pub projects: Vec<String>,
     /// A file to open, and the line to go to once it is there.
     pub arrive: Option<(String, usize, Range<usize>)>,
+    /// The same for a page that a link leads to: its file, and the part of it.
+    pub part_next: Option<(String, String)>,
+    /// A page that opens to write on it.
+    pub write_next: Option<String>,
     /// R and Python, once they have been used in this folder.
     pub sessions: Vec<Session>,
     pub terminals: Vec<Terminal>,
@@ -232,6 +246,10 @@ pub enum Dialog {
     Deploy,
     /// What left this computer, newest first.
     Left(Vec<dataflow::Entry>),
+    /// Nobody may work here yet, so the user says who should. What they wanted planned waits for that.
+    AskWho { plan: Wish },
+    /// What an agent should plan next.
+    Wish(Wish),
     /// Connects agents that are started elsewhere.
     Agents,
     /// Something on the board.
@@ -250,6 +268,12 @@ pub enum Dialog {
     Picture(Box<Picturing>),
     /// A repository is on its way.
     Copying,
+    /// What would go to a server, and where to.
+    Upload(Box<Upload>),
+    /// Files are on their way from or to a server.
+    Transfer,
+    /// They are there.
+    Arrived(Arrived),
     /// What a push would send, because some of it needs a yes.
     Push(Box<Outgoing>),
     /// The address of an empty repository for this project.
@@ -258,7 +282,7 @@ pub enum Dialog {
     /// Another name for something in the code.
     Rename(Renaming),
     /// Installs a language server.
-    CodeHelp { language: Language, trouble: Option<String> },
+    CodeHelp { language: Tongue, trouble: Option<String> },
     /// Something still runs in a terminal that is about to be closed.
     EndTerminal(u64),
     /// The same, for the whole window.
@@ -269,6 +293,12 @@ pub enum Dialog {
     PasteLines(String),
     /// Opens a folder on a server.
     Server(Door),
+    /// Servers to stay connected to.
+    Servers,
+    /// Servers with repositories, which know the SSH key of this computer.
+    Github(Joining),
+    /// Models from Microsoft Foundry for the agents.
+    Foundry(foundry::Joining),
     /// Where to save on the server that the folder is on.
     SaveThere { id: u64, path: String },
     /// When to pause at a breakpoint.
@@ -308,6 +338,10 @@ pub enum Pick {
     Team,
     /// The questions and rules for requests.
     Rules,
+    /// Files and folders for a server.
+    Upload,
+    /// Where something from a server should go.
+    Download,
 }
 
 pub enum Event {
@@ -315,6 +349,8 @@ pub enum Event {
     Listed { machine: Machine, dir: String, result: Result<Vec<Entry>, String> },
     Indexed { machine: Machine, root: String, files: Vec<String> },
     Read { machine: Machine, path: String, result: Result<(Vec<u8>, Stamp), String>, purpose: Purpose },
+    /// A picture of a page that is open to be read.
+    Hung { doc: u64, file: String, result: Result<(std::sync::Arc<eframe::egui::ColorImage>, Stamp), String> },
     /// `written` is what went to the disk, unless it is `both`: this text together with somebody else's.
     Saved { id: u64, machine: Machine, path: String, text: String, crlf: bool, both: Option<String>, written: Vec<u8>, result: Result<Stamp, Fault> },
     Created { path: String, folder: bool, result: Result<(), Fault> },
@@ -360,10 +396,16 @@ pub enum Event {
     Mail(Vec<Letter>),
     /// A letter turned into a change. `base` is the text it was applied to.
     Opened { letter: Letter, path: String, base: Option<String>, change: Result<Box<Change>, String> },
+    /// The file that a letter is about could not be read at the moment, and why.
+    Unopened(Letter, String),
+    /// What an agent gets before the first question of a task, and which file that is from.
+    Primed { task: u64, primer: Result<(String, String), String> },
     /// What the checks say about proposals.
     Checked(checks::Happened),
     Links(Vec<Link>),
-    Board { root: String, version: u64, board: Board },
+    Board { root: String, version: u64, board: Result<Board, String> },
+    /// The page about an epic is there now, whether it is new or not. `line` is where to begin to write.
+    SpecMade { path: String, line: Option<usize>, trouble: Option<String> },
     /// The boards of these projects have different files now.
     BoardTouched(Vec<String>),
     /// The boards of all projects.
@@ -385,6 +427,9 @@ pub enum Event {
     Keys(integrations::Happened),
     Errand(errand::Happened),
     Server(server::Happened),
+    Hub(hub::Happened),
+    Foundry(foundry::Answered),
+    Transfer(transfer::Happened),
     Git(Happened),
     Search(search::Happened),
     Guide(guide::Happened),
@@ -394,6 +439,8 @@ pub enum Event {
     Again { desk: Desk, files: Vec<Again> },
     /// One of our own changes is saved, and what to say about it.
     BoardSaved(Result<Option<String>, String>),
+    /// An agent that should plan has finished, and these are all letters there are.
+    PlannerDone { task: u64, letters: Vec<Letter> },
     Linked { client: Client, result: Result<(), String>, links: Vec<Link> },
 }
 
@@ -405,7 +452,7 @@ impl Event {
             Self::Places(_) | Self::Browsed { .. } | Self::Previewed { .. } | Self::Worked { .. } | Self::Team { .. } | Self::Past(_) | Self::WrittenDown(_) | Self::Mail(_)
                 | Self::Opened { .. } | Self::Checked(_) | Self::Links(_) | Self::Linked { .. } | Self::BoardTouched(_) | Self::Boards { .. } | Self::BoardsTouched | Self::RulesFound(_)
                 | Self::RulesChosen(_) | Self::RequestsRead(_) | Self::RequestsTouched | Self::Requested { .. } | Self::Delivered { .. } | Self::Moved(_)
-                | Self::Services(_) | Self::Keys(_) | Self::Errand(_) | Self::Server(_) | Self::Learned { .. } | Self::Projects(_) | Self::Searched { .. } | Self::Audit(_)
+                | Self::Services(_) | Self::Keys(_) | Self::Errand(_) | Self::Server(_) | Self::Hub(_) | Self::Foundry(_) | Self::Transfer(_) | Self::Learned { .. } | Self::Projects(_) | Self::Searched { .. } | Self::Audit(_)
         )
     }
 }
@@ -462,9 +509,12 @@ commands! {
     CopyProject "New Project from GitHub…" None;
     Pull "Pull from GitHub" None;
     Push "Push to GitHub" None;
+    ReadOrWrite "Read or Write This Page" key(CTRL_SHIFT, Key::E);
     ShowExplorer "Show or Hide Explorer" key(CTRL, Key::E);
     OpenFolder "Open Folder…" key(CTRL_SHIFT, Key::O);
     OpenServer "Open Folder on a Server…" None;
+    Upload "Upload Files…" None;
+    Download "Download…" None;
     OpenFile "Open File…" key(CTRL, Key::O);
     NewNote "New Note…" key(CTRL_SHIFT, Key::N);
     NewFile "New File" key(CTRL, Key::N);
@@ -504,8 +554,8 @@ commands! {
     StopCode "Stop Running Code" key(CTRL, Key::Period);
     // Before the other one with this key, which is for pages without code.
     DebugFile "Debug File, or Continue" key(Modifiers::NONE, Key::F5);
-    ToggleBreakpoint "Set or Remove Breakpoint" key(Modifiers::NONE, Key::F9);
     PauseWhen "Set When to Pause Here…" key(Modifiers::SHIFT, Key::F9);
+    ToggleBreakpoint "Set or Remove Breakpoint" key(Modifiers::NONE, Key::F9);
     ClearBreakpoints "Remove All Breakpoints" None;
     StepOver "Step Over" key(Modifiers::NONE, Key::F10);
     StepOut "Step Out" key(Modifiers::SHIFT, Key::F11);
@@ -525,6 +575,10 @@ commands! {
     ShowHistory "Show or Hide History" None;
     ShowAuditLog "Show or Hide Audit Log" None;
     ConnectAgents "Connect Agents…" None;
+    ConnectFoundry "Connect Microsoft Foundry…" None;
+    AgentsHere "Let Agents Use This Project: On or Off" None;
+    ConnectServers "Connect Servers…" None;
+    ConnectGithub "Connect GitHub…" None;
     ShowIntegrations "Show or Hide Integrations" key(CTRL_SHIFT, Key::I);
     AskAgent "Ask an Agent…" key(CTRL, Key::L);
     ReviewChanges "Review Changes" key(CTRL, Key::R);
@@ -535,6 +589,7 @@ commands! {
     ShowGuide "Show or Hide Guide" key(CTRL_SHIFT, Key::U);
     ShowApp "Show or Hide App" key(CTRL_SHIFT, Key::A);
     ShowBoard "Show or Hide Board" key(CTRL, Key::K);
+    PlanProject "Plan with an Agent…" None;
     NewTask "New Task…" key(CTRL, Key::T);
     BringProjects "Add Projects from Azure DevOps, TeamDynamix or Wrike…" None;
     ConnectPlan "Connect a Plan to This Board…" None;
@@ -552,6 +607,7 @@ commands! {
     SystemAppearance "Match the System Appearance" None;
     ToggleAnimations "Turn Animations On or Off" None;
     ToggleReopening "Reopen Files with Their Project: On or Off" None;
+    ToggleReading "Open Markdown as a Finished Page: On or Off" None;
 }
 
 impl App {
@@ -573,6 +629,7 @@ impl App {
             audit: Audit::default(),
             help: Help::default(),
             caches: HashMap::new(),
+            shown: HashMap::new(),
             find: None,
             palette: None,
             dialog: None,
@@ -590,12 +647,17 @@ impl App {
             services: Services::default(),
             integrations: Integrations::default(),
             servers: Servers::default(),
+            hubs: Hubs::default(),
+            foundry: foundry::Asking::default(),
             repo: Repo::default(),
+            transfers: Transfers::default(),
             review: None,
             memory: Memory::default(),
             notes_folder: app_folder().join("Notes").to_string_lossy().into_owned(),
             projects: Vec::new(),
             arrive: None,
+            part_next: None,
+            write_next: None,
             sessions: Vec::new(),
             terminals: Vec::new(),
             may_end: false,
@@ -682,8 +744,8 @@ impl App {
                 self.handle(ctx, event);
             } else if let Event::Folder { .. } = event {
                 // What to show first there goes along, as another project may be in front by now.
-                let next = self.within(room, |app| (std::mem::take(&mut app.planning.next), app.planning.next_card.take()));
-                (self.planning.next, self.planning.next_card) = next;
+                let next = self.within(room, |app| (std::mem::take(&mut app.planning.next), app.planning.next_card.take(), app.planning.next_plan.take()));
+                (self.planning.next, self.planning.next_card, self.planning.next_plan) = next;
                 self.handle(ctx, event);
             } else {
                 self.within(room, |app| app.handle(ctx, event));
@@ -703,6 +765,7 @@ impl App {
     /// What goes on in one project, whether it is in front or not.
     pub fn follow_project(&mut self, ctx: &Context) {
         self.follow_deploy(ctx);
+        self.follow_planners(ctx);
         for session in &mut self.sessions {
             if session.poll() {
                 ctx.request_repaint();
@@ -721,7 +784,7 @@ impl App {
         match event {
             Event::Folder { machine, result: Ok(root) } => self.enter(ctx, machine, root),
             Event::Folder { result: Err(e), .. } => {
-                (self.planning.next, self.planning.next_card, self.requests.next) = (false, None, None);
+                (self.planning.next, self.planning.next_card, self.planning.next_plan, self.requests.next) = (false, None, None, None);
                 self.fail(ctx, format!("Could not open the folder: {e}"));
             }
             Event::Listed { machine, dir, result } => {
@@ -764,6 +827,9 @@ impl App {
             Event::Audit(what) => self.log_happened(ctx, what),
             Event::Mail(letters) => self.receive(ctx, letters),
             Event::Opened { letter, path, base, change } => self.finish_letter(ctx, letter, path, base, change),
+            Event::Unopened(letter, why) => self.keep_letter(ctx, letter, &why),
+            Event::Primed { task, primer } => self.finish_priming(task, primer),
+            Event::SpecMade { path, line, trouble } => self.finish_spec(ctx, path, line, trouble),
             Event::Board { root, version, board } => self.finish_board(ctx, root, version, board),
             Event::Git(what) => self.git_happened(ctx, what),
             Event::Search(what) => self.search_happened(ctx, what),
@@ -787,7 +853,11 @@ impl App {
             Event::Guide(what) => self.guide_happened(ctx, what),
             Event::Chain(what) => self.chain_happened(ctx, what),
             Event::Server(what) => self.server_happened(ctx, what),
+            Event::Hub(what) => self.hub_happened(ctx, what),
+            Event::Foundry(answered) => self.foundry_answered(ctx, answered),
+            Event::Transfer(what) => self.on_transfer(ctx, what),
             Event::BoardSaved(result) => self.finish_saving_board(ctx, result),
+            Event::PlannerDone { task, letters } => self.finish_planner(ctx, task, letters),
             Event::Links(links) => {
                 self.outside.links = links;
                 self.choose_agents();
@@ -808,6 +878,7 @@ impl App {
                 Ok(image) => self.enlarge(ctx, image),
                 Err(e) => self.fail(ctx, format!("Could not show {}: {e}", crate::document::file_name(&path))),
             },
+            Event::Hung { doc, file, result } => self.finish_hanging(ctx, doc, file, result),
             Event::Learned { index, map, network } => self.finish_learning(ctx, index, map, network),
             Event::Projects(found) => self.finish_looking_for_projects(ctx, found),
             Event::Started { draft, result } => self.finish_project(ctx, draft, result),
@@ -847,6 +918,8 @@ impl App {
             }
             (Pick::Team, Some(path)) => self.use_team(ctx, path),
             (Pick::Rules, Some(path)) => self.consider_rules(ctx, path),
+            (Pick::Upload, Some(path)) => self.chose_upload(ctx, vec![path]),
+            (Pick::Download, path) => self.start_download(ctx, path),
             (Pick::Program(_), path) => self.finish_looking(path),
             (_, None) => {}
         }
@@ -889,7 +962,7 @@ impl App {
 
     /// Open a folder. The project that is open already goes on in its own tab.
     pub fn enter(&mut self, ctx: &Context, machine: Machine, root: String) {
-        let next = (std::mem::take(&mut self.planning.next), self.planning.next_card.take());
+        let (board, card, plan) = (std::mem::take(&mut self.planning.next), self.planning.next_card.take(), self.planning.next_plan.take());
         match self.room_of(&machine, &root) {
             Some(room) if room != self.rooms.front() => self.go_to(ctx, room),
             known => {
@@ -905,9 +978,12 @@ impl App {
                 self.remember_projects();
             }
         }
-        if next.0 {
-            self.planning.next_card = next.1;
+        if board {
+            self.planning.next_card = card;
             self.show_board(ctx);
+        }
+        if let Some(wish) = plan {
+            self.plan_with_agent(ctx, wish);
         }
         if let Some(id) = self.requests.next.take() {
             self.place_request(ctx, &id);
@@ -938,6 +1014,7 @@ impl App {
         }
         self.refresh(ctx);
         self.look_for_apps(ctx, false);
+        self.open_kept_letters(ctx);
         self.look_at_board(ctx);
         self.look_at_git(ctx);
         self.keep_files_listed(ctx);
@@ -990,6 +1067,7 @@ impl App {
     }
 
     fn add(&mut self, mut doc: Document) {
+        self.begin_page(&mut doc);
         doc.number = self.free_number();
         doc.jump = Some(0..0);
         doc.focus = true;
@@ -998,6 +1076,7 @@ impl App {
         self.front();
         self.docs.push(doc);
         self.land();
+        self.go_to_part();
     }
 
     pub fn new_id(&mut self) -> u64 {
@@ -1017,7 +1096,7 @@ impl App {
     }
 
     /// Tables, maps and pictures are not opened as text, unless somebody wants a certain line of them.
-    fn open_on(&mut self, ctx: &Context, machine: Machine, path: String) {
+    pub fn open_on(&mut self, ctx: &Context, machine: Machine, path: String) {
         // Whoever goes to a certain place in it has gone to its project already.
         if self.arrive.is_none() {
             self.go_where(ctx, &machine, &path);
@@ -1029,10 +1108,10 @@ impl App {
             if table::is_table(&path) {
                 return self.open_table(ctx, path);
             }
-            if path.to_lowercase().ends_with(".png") {
+            if crate::reader::is_picture(&path) {
                 return self.job(ctx, move || {
                     let bytes = std::fs::read(&path).map_err(|e| e.to_string());
-                    let result = bytes.and_then(|b| crate::session::decode(&b).map_err(|_| "it is not a picture that Chevron can read".into()));
+                    let result = bytes.and_then(|b| crate::reader::decode(&b));
                     Event::Picture { path, result }
                 });
             }
@@ -1177,9 +1256,9 @@ impl App {
         let loaded = result.and_then(|(bytes, stamp)| Document::load(id, machine, path.clone(), bytes, stamp));
         match (loaded, self.doc(id)) {
             (Ok(new), Some(old)) => {
-                let (cursor, version) = (old.cursor.clone(), old.version + 1);
+                let (cursor, version, second, reading) = (old.cursor.clone(), old.version + 1, old.second, old.reading);
                 *old = new;
-                old.version = version;
+                (old.version, old.second, old.reading) = (version, second, reading);
                 old.jump = Some(cursor);
                 self.tell(ctx, "Loaded the version on disk");
             }
@@ -1200,6 +1279,7 @@ impl App {
             self.read(ctx, machine, path, Purpose::Refresh(id));
         }
         self.refresh(ctx);
+        self.look_at_pictures();
         self.check_tables();
         self.check_maps();
         if self.exploring && self.explorer.renaming.is_none() {
@@ -1393,6 +1473,7 @@ impl App {
         let doc = self.docs.remove(at);
         self.record(self.note(Sort::Files, if doc.dirty { "Closed a file without saving it" } else { "Closed a file" }).about(doc.path.clone().unwrap_or_else(|| doc.title())));
         self.caches.remove(&id);
+        self.shown.remove(&id);
         // The page beside it takes all the room.
         let beside = self.beside.take_if(|b| *b == id || self.active == Some(id)).filter(|b| *b != id);
         if self.beside.is_none() {
@@ -1592,6 +1673,8 @@ impl App {
                 self.back();
             }
             Command::ToggleReopening => self.toggle_reopening(ctx),
+            Command::ReadOrWrite => self.read_or_write(ctx),
+            Command::ToggleReading => self.toggle_reading_first(ctx),
             Command::OfferNames => self.ask_at_cursor(ctx, Question::Names),
             Command::Explain => self.ask_at_cursor(ctx, Question::Explain),
             Command::Definition => self.ask_at_cursor(ctx, Question::Definition),
@@ -1631,6 +1714,9 @@ impl App {
                 self.job(ctx, move || Event::Left(journal.map(|j| j.recent(300)).unwrap_or_default()));
             }
             Command::ConnectAgents => self.offer_agents(ctx),
+            Command::ConnectServers => self.offer_servers(),
+            Command::ConnectGithub => self.offer_github(),
+            Command::ConnectFoundry => self.offer_foundry(),
             Command::ShowIntegrations if self.integrations.shown => self.back(),
             Command::ShowIntegrations => self.show_integrations(),
             Command::ShowOverview if self.overview.shown => self.back(),
@@ -1643,6 +1729,7 @@ impl App {
             }
             Command::BringProjects => self.offer_projects(ctx, None, None),
             Command::ConnectPlan => self.connect_plan(ctx),
+            Command::AgentsHere => self.toggle_agents_here(ctx),
             Command::UpdatePlans => self.update_plans(ctx, true),
             Command::SendChanges => self.offer_changes(ctx, None),
             Command::ShowGuide if self.guide.shown => self.back(),
@@ -1663,7 +1750,10 @@ impl App {
             }
             Command::Pull => self.pull(ctx),
             Command::Push => self.push(ctx),
+            Command::Upload => self.choose_upload(ctx, None),
+            Command::Download => self.download_shown(ctx),
             Command::NewTask => self.offer_card(ctx, Kind::Task),
+            Command::PlanProject => self.offer_plan(ctx),
             Command::ShowMemory if self.memory.shown => self.back(),
             Command::ShowMemory => self.show_memory(ctx),
             Command::AddProjects if self.memory_is_on() => self.pick = Some(Pick::Projects),

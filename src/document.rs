@@ -35,6 +35,8 @@ pub struct Document {
     pub gentle: bool,
     /// It is on show twice, and the keyboard is in the second one.
     pub second: bool,
+    /// Which of its two views show Markdown as a finished page.
+    pub reading: [bool; 2],
 }
 
 impl Document {
@@ -60,6 +62,7 @@ impl Document {
             focus: false,
             gentle: false,
             second: false,
+            reading: [false; 2],
         }
     }
 
@@ -146,6 +149,11 @@ impl Document {
         !self.text.trim_start().starts_with('{')
     }
 
+    /// Whether the view that commands are about is a finished page.
+    pub fn is_read(&self) -> bool {
+        self.reading[usize::from(self.second)]
+    }
+
     pub fn is_notebook(&self) -> bool {
         self.notebook.is_some()
     }
@@ -177,6 +185,11 @@ impl Document {
         self.saved_crlf = crlf;
         self.stamp = Some(stamp);
         self.dirty = self.text != self.saved || self.crlf != self.saved_crlf;
+    }
+
+    /// The text of the file, as it was opened or saved the last time.
+    pub fn on_disk(&self) -> &str {
+        &self.saved
     }
 
     pub fn title(&self) -> String {

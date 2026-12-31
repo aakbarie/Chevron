@@ -1,12 +1,12 @@
 //! Draws the tabs of the projects that are open side by side, and the list to open one more.
 
-use eframe::egui::{self, Align, Color32, Frame, Id, Layout, Panel, Popup, Rect, RichText, ScrollArea, Sense, Ui, pos2, vec2};
+use eframe::egui::{self, Align, Color32, Frame, Id, Layout, Panel, Rect, RichText, ScrollArea, Sense, Ui, pos2, vec2};
 
 use crate::app::{App, Command};
 use crate::memory::same_path;
 use crate::rooms::{Doing, Tab};
 use crate::theme::{self, Icon, Look, describe, icon_button};
-use crate::view::{Action, folder_name, keys_here, menu_item, row};
+use crate::view::{Action, folder_name, keys_here, menu, menu_item, row};
 
 /// Height of the row above everything else.
 const HIGH: f32 = 36.0;
@@ -24,7 +24,7 @@ pub fn tabs(app: &mut App, ui: &mut Ui) {
         let area = ui.max_rect().shrink2(vec2(10.0, 0.0));
         let mut right = row(ui, area, Layout::right_to_left(Align::Center));
         let add = icon_button(&mut right, Icon::Add, "Open Another Project");
-        Popup::menu(&add).show(|ui| {
+        menu(&add, |ui| {
             ui.set_min_width(210.0);
             known(app, ui, &mut actions);
             ui.separator();

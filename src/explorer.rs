@@ -248,7 +248,7 @@ pub fn moved(path: &str, from: &str, to: &str) -> Option<String> {
 // ---- Work with files
 
 /// A name that is still free in this folder: "Plan.md", then "Plan 2.md".
-fn free(folder: &Path, name: &str, is_folder: bool) -> std::path::PathBuf {
+pub fn free(folder: &Path, name: &str, is_folder: bool) -> std::path::PathBuf {
     let (stem, ending) = match name.rfind('.').filter(|at| *at > 0 && !is_folder) {
         Some(at) => name.split_at(at),
         None => (name, ""),
@@ -399,8 +399,8 @@ fn look_inside(path: &str) -> Preview {
             Err(e) => Preview::Nothing(e),
         };
     }
-    if path.to_lowercase().ends_with(".png") && meta.len() <= PICTURE {
-        return match fs::read(path).ok().and_then(|bytes| crate::session::decode(&bytes).ok()) {
+    if crate::reader::is_picture(path) && meta.len() <= PICTURE {
+        return match fs::read(path).ok().and_then(|bytes| crate::reader::decode(&bytes).ok()) {
             Some(picture) => Preview::Picture(picture.into(), None),
             None => nothing("This picture cannot be shown"),
         };
@@ -649,7 +649,7 @@ impl App {
         let all: Vec<(String, bool)> = e.selected().map(|i| (e.path(&i.name), i.folder)).collect();
         match &all[..] {
             // Pictures are looked at here.
-            [(file, false)] if which == Which::Page && file.to_lowercase().ends_with(".png") => e.previewing = true,
+            [(file, false)] if which == Which::Page && crate::reader::is_picture(file) => e.previewing = true,
             [(folder, true)] => self.browse(ctx, which, folder.clone()),
             [] => {}
             _ if which == Which::Sheet => self.finish_picking(ctx),
@@ -778,7 +778,7 @@ impl App {
 
     /// Close the window if it was only waiting for files.
     pub fn finish_leaving(&mut self, ctx: &Context) {
-        if self.working == 0 && std::mem::take(&mut self.leaving) {
+        if self.working == 0 && self.transfers.running.is_none() && std::mem::take(&mut self.leaving) {
             if self.has_unsaved() {
                 // Where the user sees it, whichever project the files were for.
                 self.within(self.rooms.front(), |app| app.dialog = Some(Dialog::Quit));
@@ -823,6 +823,8 @@ impl App {
             Pick::Notes => parent(&self.notes_folder),
             Pick::Team => self.settings.team.clone(),
             Pick::Program(_) => Some(if cfg!(windows) { "C:\\Program Files" } else { "/usr/bin" }.to_owned()),
+            Pick::Upload => Some(home.clone()),
+            Pick::Download => Some(places::home().join("Downloads").to_string_lossy().into_owned()),
         };
         let name = match pick {
             Pick::SaveAs(id) => {
@@ -849,6 +851,7 @@ impl App {
                 let taken = e.items.iter().any(|i| i.folder && same_path(&i.name, name));
                 (usable(name) && !taken).then(|| e.path(name))
             }
+            Pick::Upload => e.selected().next().map(|i| e.path(&i.name)),
             pick if pick.wants_folder() => Some(e.selected().next().map_or_else(|| e.folder.clone(), |i| e.path(&i.name))).filter(|_| e.error.is_none()),
             _ => e.selected().find(|i| !i.folder).map(|i| e.path(&i.name)),
         }
@@ -864,6 +867,10 @@ impl App {
         let (path, replace) = (self.picked(), self.would_replace());
         if path.is_some() && let Some(picker) = self.picker.take() {
             self.go_to(ctx, picker.room);
+            // The only one for which it can be several.
+            if picker.pick == Pick::Upload {
+                return self.chose_upload(ctx, picker.explorer.paths());
+            }
             self.use_pick(ctx, picker.pick, path, replace);
         }
     }
@@ -887,7 +894,7 @@ impl Pick {
     }
 
     pub fn wants_folder(self) -> bool {
-        matches!(self, Self::Folder | Self::Notes | Self::Projects | Self::Home | Self::Team | Self::Rules)
+        matches!(self, Self::Folder | Self::Notes | Self::Projects | Self::Home | Self::Team | Self::Rules | Self::Download)
     }
 
     pub fn title(self) -> String {
@@ -904,6 +911,8 @@ impl Pick {
             Self::Home => "Choose Where to Keep Your Projects".into(),
             Self::Team => "Choose a Folder That Your Team Can Open".into(),
             Self::Rules => "Choose the Folder with the Rules for Requests".into(),
+            Self::Upload => "Choose Files or Folders to Upload".into(),
+            Self::Download => "Choose Where to Put It".into(),
         }
     }
 }

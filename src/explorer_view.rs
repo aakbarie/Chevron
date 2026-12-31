@@ -2,7 +2,7 @@
 
 use chrono::{DateTime, Datelike, Local};
 use eframe::egui::{
-    self, Align, Align2, Color32, Context, Event, EventFilter, Frame, Id, Key, Layout, Modal, Modifiers, Popup, Rect, RichText,
+    self, Align, Align2, Color32, Context, Event, EventFilter, Frame, Id, Key, Layout, Modal, Modifiers, Rect, RichText,
     ScrollArea, Sense, Stroke, TextEdit, Ui, UiBuilder, pos2, vec2,
 };
 
@@ -11,8 +11,11 @@ use crate::explorer::{Explorer, Order, Preview, Which, Work, name_of, trail};
 use crate::memory::same_path;
 use crate::memory_view::plural;
 use crate::places::{BIN, Place, has_bin};
+use crate::document::ending;
+use crate::markdown::Taste;
+use crate::reader_view::{self, Click, Set};
 use crate::theme::{self, Icon, Kind, Look, button, describe, icon_button};
-use crate::view::{Action, folder_name, quiet, row};
+use crate::view::{Action, context_menu, folder_name, menu, quiet, row};
 
 const ROW: f32 = 30.0;
 const PLACES: f32 = 164.0;
@@ -37,12 +40,12 @@ pub fn page(app: &mut App, ui: &mut Ui) {
     let line = Rect::from_min_size(head.min + vec2(0.0, 24.0), vec2(head.width(), 44.0));
     let mut right = row(ui, line, Layout::right_to_left(Align::Center));
     let more = icon_button(&mut right, Icon::More, "More for This Folder");
-    Popup::menu(&more).show(|ui| {
+    menu(&more, |ui| {
         ui.set_min_width(200.0);
         folder_menu(app, ui, &mut actions);
     });
     let add = icon_button(&mut right, Icon::Add, "Add to This Folder");
-    Popup::menu(&add).show(|ui| new_menu(app, ui, &mut actions));
+    menu(&add, |ui| new_menu(app, ui, &mut actions));
     filter(app, &mut right, look, Which::Page, (area.width() * 0.3).clamp(90.0, 210.0));
     steps(app, &mut right, Which::Page, &mut actions);
     let width = right.min_rect().left() - line.left() - 16.0;
@@ -106,6 +109,7 @@ pub fn sheet(app: &mut App, ctx: &Context) {
             _ if pick.names_a_file() && replace => ("Replace", Kind::Danger),
             _ if pick.names_a_file() => ("Save", Kind::Main),
             Pick::File | Pick::Folder => ("Open", Kind::Main),
+            Pick::Download => ("Download", Kind::Main),
             _ => ("Choose", Kind::Main),
         };
         let ready = app.picked();
@@ -143,6 +147,7 @@ pub fn sheet(app: &mut App, ctx: &Context) {
             let (text, colour) = match &ready {
                 Some(path) => (path.clone(), look.text),
                 None if pick.wants_folder() => (String::new(), look.soft),
+                None if pick == Pick::Upload => ("Hold Shift or Ctrl to choose several".into(), look.soft),
                 None => ("Choose a file".into(), look.soft),
             };
             theme::write(ui.painter(), left.left_center(), &text, theme::body(13.0), colour, left.width());
@@ -284,7 +289,7 @@ fn way(app: &mut App, ui: &mut Ui, look: &Look, which: Which, rect: Rect, action
         let hidden = parts[..first].to_vec();
         let mut left = row(ui, Rect::from_min_size(pos2(start, rect.top()), vec2(24.0, rect.height())), Layout::left_to_right(Align::Center));
         let dots = quiet(&mut left, look, "…");
-        Popup::menu(&dots).show(|ui| {
+        menu(&dots, |ui| {
             for place in hidden.into_iter().rev() {
                 if ui.button(&place.name).clicked() {
                     actions.push(Box::new(move |app, ctx| app.browse(ctx, which, place.path)));
@@ -445,7 +450,7 @@ fn browser(app: &mut App, ui: &mut Ui, look: &Look, which: Which, area: Rect, ac
             ui.memory_mut(|m| m.request_focus(id));
         }
         if which == Which::Page {
-            response.context_menu(|ui| {
+            context_menu(&response, |ui| {
                 new_menu(app, ui, actions);
                 ui.separator();
                 folder_menu(app, ui, actions);
@@ -560,7 +565,7 @@ fn line(app: &mut App, ui: &mut Ui, look: &Look, which: Which, at: usize, (chang
         e.follow = false;
     }
     if which == Which::Page {
-        response.context_menu(|ui| item_menu(app, ui, item.folder, &path, actions));
+        context_menu(&response, |ui| item_menu(app, ui, item.folder, &path, actions));
     }
     if response.dragged() && let Some(files) = egui::DragAndDrop::payload::<Dragged>(ui.ctx()) && let Some(at) = ui.ctx().pointer_latest_pos() {
         let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::unique("dragged files")));
@@ -720,6 +725,9 @@ fn item_menu(app: &App, ui: &mut Ui, folder: bool, path: &str, actions: &mut Vec
             entry(ui, actions, "Share with Team…", "", move |app, ctx| app.share_folder(ctx, shared));
         }
     }
+    if let Some(host) = app.host() {
+        entry(ui, actions, &format!("Upload to {host}…"), "", |app, ctx| app.offer_upload(ctx, app.explorer.paths(), String::new(), false));
+    }
     ui.separator();
     entry(ui, actions, "Cut", "Ctrl+X", |app, ctx| carry(app, ctx, true));
     entry(ui, actions, "Copy", "Ctrl+C", |app, ctx| carry(app, ctx, false));
@@ -802,6 +810,23 @@ fn preview(app: &mut App, ui: &mut Ui, look: &Look, area: Rect) {
                     ui.label(RichText::new("Empty").font(theme::body(12.5)).color(look.soft));
                 }
             });
+        }
+        // The same page that opens, only smaller.
+        Preview::Text(text) if matches!(ending(path).as_str(), "md" | "markdown") => {
+            let place = path.clone();
+            let salt = Id::unique(("page in preview", &*path));
+            let set = Set::small(look, &app.syntaxes, 15.5);
+            let mut clicks = Vec::new();
+            ScrollArea::vertical().id_salt(salt).auto_shrink(false).show(ui, |ui| {
+                ui.set_width((ui.available_width() - 8.0).max(20.0));
+                clicks = reader_view::aside(ui, &set, &place, text, Taste::default());
+                ui.add_space(20.0);
+            });
+            for click in clicks {
+                if let Click::Link { to, note } = click {
+                    app.follow_from(&ctx, &place, &to, note);
+                }
+            }
         }
         Preview::Text(text) => {
             let salt = Id::unique(("preview", &*path));

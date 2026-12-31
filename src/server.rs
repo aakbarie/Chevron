@@ -20,7 +20,8 @@ use serde::{Deserialize, Serialize};
 use crate::app::{App, Dialog, Event};
 use crate::machine::Machine;
 use crate::session::{escape, unescape};
-use crate::ssh::{Askpass, Remote, configured_hosts, random_hex};
+use crate::ssh::{Askpass, FOR_GIT, QUIET, Remote, configured_hosts, random_hex};
+use crate::steady::{Line, State};
 
 /// Tells the copy that asks where the window is: a port, a token and a name for the `ssh` that wants to know.
 pub const ASKPASS: &str = "CHEVRON_ASKPASS";
@@ -40,6 +41,8 @@ pub struct Servers {
     /// Names from the user's own SSH settings, and where those are.
     pub names: Vec<String>,
     pub config: Option<PathBuf>,
+    /// Those that Chevron stays connected to.
+    pub lines: Vec<Line>,
     /// What `ssh` wants to know, the oldest first.
     pub questions: Vec<Question>,
     ask: Option<Askpass>,
@@ -47,8 +50,8 @@ pub struct Servers {
     asked: HashSet<(String, String)>,
     /// Those that do not get any more answers.
     given_up: HashSet<String>,
-    /// Passwords that the user lets Chevron remember for as long as the folder is open.
-    kept: HashMap<String, String>,
+    /// Passwords that the user lets Chevron remember for a while, by the question.
+    kept: HashMap<String, Kept>,
     ticket: u64,
     stop: Arc<AtomicBool>,
     /// Takes the place of a real connection.
@@ -56,11 +59,19 @@ pub struct Servers {
     pub pretend: Option<fn(&str) -> Result<Remote, String>>,
 }
 
+struct Kept {
+    answer: String,
+    /// The `ssh` that wanted to know it.
+    process: String,
+}
+
 /// What the sheet asks for.
 #[derive(Clone, Default)]
 pub struct Door {
     pub host: String,
     pub folder: String,
+    /// Whether to stay connected, if the user said so here.
+    pub stay: Option<bool>,
     pub trouble: Option<String>,
     pub going: bool,
 }
@@ -76,7 +87,7 @@ pub enum Kind {
 }
 
 pub struct Question {
-    process: String,
+    pub process: String,
     pub text: String,
     pub kind: Kind,
     /// The last answer was not right.
@@ -94,6 +105,8 @@ pub enum Happened {
     Withdrawn { process: String, text: String },
     News(String),
     Connected { ticket: u64, spot: Spot, result: Result<(Machine, String), String> },
+    /// How it is with a server that Chevron stays connected to.
+    Held { number: u64, state: State },
 }
 
 impl Question {
@@ -106,16 +119,30 @@ impl Question {
     pub fn lasts(&self) -> bool {
         self.kind == Kind::Secret && lasts(&self.text)
     }
+
+    /// It is about a key that does not exist yet, which may do without a passphrase.
+    pub fn is_for_new_key(&self) -> bool {
+        is_for_new_key(&self.text)
+    }
+}
+
+fn is_for_new_key(text: &str) -> bool {
+    text.contains("empty for no passphrase") || text.contains("same passphrase again")
 }
 
 /// Codes from a phone only work once.
 fn lasts(text: &str) -> bool {
+    let known = is_for_new_key(text);
     let text = text.to_lowercase();
-    (text.contains("password") || text.contains("passphrase")) && !["one-time", "verification", "code", "otp", "token"].iter().any(|w| text.contains(w))
+    !known && (text.contains("password") || text.contains("passphrase")) && !["one-time", "verification", "code", "otp", "token"].iter().any(|w| text.contains(w))
 }
 
 /// `ssh` started this copy to ask something. Prints the answer. Returns the exit code.
 pub fn pass_on(setting: &str, hint: &str, text: &str) -> i32 {
+    // Git has its own way to sign in to web addresses, and that is not in this window.
+    if text.contains(" for 'http") {
+        return 1;
+    }
     match ask(setting, hint, text) {
         Some(answer) => {
             println!("{answer}");
@@ -193,7 +220,7 @@ fn tidy(text: &str) -> String {
 }
 
 /// Say what `ssh` means, with its own words after that.
-fn explain(host: &str, said: &str) -> String {
+pub fn explain(host: &str, said: &str) -> String {
     let has = |words: &str| said.to_lowercase().contains(words);
     let what = if has("remote host identification has changed") || has("host key verification failed") && has("changed") {
         format!("Something is different about {host}. It does not have the key that this computer knows, so Chevron did not connect. Ask the people who run the server whether they changed it, before you do anything else.")
@@ -227,9 +254,13 @@ impl App {
         false
     }
 
-    pub fn offer_server(&mut self) {
+    pub fn read_server_names(&mut self) {
         let config = self.servers.config.as_ref().and_then(|c| std::fs::read_to_string(c).ok());
         self.servers.names = configured_hosts(&config.unwrap_or_default());
+    }
+
+    pub fn offer_server(&mut self) {
+        self.read_server_names();
         let last = self.settings.servers.first();
         let host = last.map(|s| s.host.clone()).unwrap_or_default();
         self.dialog = Some(Dialog::Server(Door { folder: self.folder_on(&host), host, ..Default::default() }));
@@ -251,13 +282,15 @@ impl App {
         let spot = Spot { host: door.host.trim().into(), folder: if door.folder.trim().is_empty() { "~".into() } else { door.folder.trim().into() } };
         (door.going, door.trouble) = (true, None);
         self.dialog = Some(Dialog::Server(door));
-        let remote = self.reach(ctx, &spot.host);
-        let (ticket, stop) = (self.servers.ticket, self.servers.stop.clone());
+        let stop = self.servers.stop.clone();
+        // One connection is enough for every folder on a server.
+        let held = self.line(&spot.host).map(|l| l.remote.clone());
+        let remote = held.map_or_else(|| self.reach(ctx, &spot.host).map(Arc::new), Ok);
+        let ticket = self.servers.ticket;
         self.job(ctx, move || {
             let result = remote.and_then(|remote| {
-                let remote = remote.until(stop);
-                remote.connect()?;
-                let machine = Machine::Ssh(Arc::new(remote));
+                remote.connect(&stop)?;
+                let machine = Machine::Ssh(remote);
                 let root = machine.folder(&spot.folder).map_err(|e| format!("There is no folder {} that you can open.\n\n{e}", spot.folder))?;
                 Ok((machine, root))
             });
@@ -265,7 +298,7 @@ impl App {
         });
     }
 
-    fn reach(&mut self, ctx: &Context, host: &str) -> Result<Remote, String> {
+    pub fn reach(&mut self, ctx: &Context, host: &str) -> Result<Remote, String> {
         #[cfg(any(test, feature = "shot"))]
         if let Some(pretend) = self.servers.pretend {
             return pretend(host);
@@ -274,10 +307,16 @@ impl App {
         if cfg!(test) {
             return Err("Tests do not connect to servers.".into());
         }
+        self.may_ask(ctx)?;
+        Remote::new(host, self.servers.ask.clone())
+    }
+
+    /// Get ready for questions of any `ssh` that Chevron starts.
+    pub fn may_ask(&mut self, ctx: &Context) -> Result<Askpass, String> {
         if self.servers.ask.is_none() {
             self.servers.ask = Some(self.listen(ctx)?);
         }
-        Remote::new(host, self.servers.ask.clone())
+        self.servers.ask.clone().ok_or_else(String::new)
     }
 
     fn listen(&self, ctx: &Context) -> Result<Askpass, String> {
@@ -291,16 +330,25 @@ impl App {
         std::mem::take(&mut self.servers.stop).store(true, Ordering::Relaxed);
     }
 
-    /// Without anything open on a server, no password is needed either.
+    /// Whether an answer is of use for as long as Chevron runs: for Git, and for servers that it stays connected to.
+    pub fn is_needed_again(&self, process: &str) -> bool {
+        process.starts_with(FOR_GIT) || process.split_once('@').is_some_and(|(_, host)| self.stays_connected(host))
+    }
+
+    /// Without anything open on a server, its password is not needed either.
     pub fn forget_passwords(&mut self) {
         if !self.is_on_a_server() {
-            self.servers.kept.clear();
+            let mut kept = std::mem::take(&mut self.servers.kept);
+            kept.retain(|_, k| self.is_needed_again(&k.process));
+            self.servers.kept = kept;
         }
     }
 
     pub fn server_happened(&mut self, ctx: &Context, what: Happened) {
         match what {
             Happened::Asked(mut question) => {
+                // One key may be there for both Git and a server. Whoever needs its passphrase longer counts.
+                let long = self.servers.kept.get(&question.text).is_some_and(|k| self.is_needed_again(&k.process));
                 let servers = &mut self.servers;
                 if servers.given_up.contains(&question.process) {
                     _ = question.reply.send(None);
@@ -309,26 +357,45 @@ impl App {
                 question.again = !servers.asked.insert((question.process.clone(), question.text.clone()));
                 if question.again {
                     servers.kept.remove(&question.text);
-                } else if let Some(known) = servers.kept.get(&question.text) {
-                    _ = question.reply.send(Some(known.clone()));
+                } else if let Some(known) = servers.kept.get_mut(&question.text) {
+                    _ = question.reply.send(Some(known.answer.clone()));
+                    if !long {
+                        known.process = question.process;
+                    }
+                    return;
+                }
+                if question.process.starts_with(QUIET) {
+                    // Nobody expects a question now. The list of servers says that this one needs the user.
+                    servers.given_up.insert(question.process);
+                    _ = question.reply.send(None);
                     return;
                 }
                 servers.questions.push(question);
             }
             Happened::Withdrawn { process, text } => self.servers.questions.retain(|q| q.process != process || q.text != text),
             Happened::News(text) => self.tell(ctx, text),
+            Happened::Held { number, state } => self.server_held(ctx, number, state),
             Happened::Connected { ticket, result, .. } if ticket != self.servers.ticket => drop(result),
             Happened::Connected { spot, result, .. } => match result {
                 Ok((machine, root)) => {
-                    if matches!(self.dialog, Some(Dialog::Server(_))) {
+                    let mut stay = None;
+                    if let Some(Dialog::Server(door)) = &self.dialog {
+                        stay = door.stay;
                         self.dialog = None;
                     }
+                    let host = spot.host.clone();
                     let spot = Spot { folder: root.clone(), ..spot };
                     self.settings.servers.retain(|s| *s != spot);
                     self.settings.servers.insert(0, spot);
                     self.settings.servers.truncate(MANY);
                     self.save_settings(ctx);
                     self.enter(ctx, machine, root);
+                    match stay {
+                        Some(stay) if stay != self.stays_connected(&host) => self.stay_connected(ctx, &host, stay),
+                        // The list may still say that it could not be reached.
+                        _ if self.is_cut_off(&host) => self.try_server(&host),
+                        _ => {}
+                    }
                 }
                 Err(said) => {
                     if let Some(Dialog::Server(door)) = &mut self.dialog {
@@ -347,13 +414,21 @@ impl App {
         }
         let question = self.servers.questions.remove(0);
         match &answer {
-            Some(answer) if question.keep && question.lasts() => _ = self.servers.kept.insert(question.text, answer.clone()),
+            Some(answer) if question.keep && question.lasts() => _ = self.servers.kept.insert(question.text, Kept { answer: answer.clone(), process: question.process }),
             Some(_) => {}
             None => {
+                let is_for_git = question.process.starts_with(FOR_GIT);
                 self.servers.given_up.insert(question.process);
-                if let Some(Dialog::Server(door)) = &mut self.dialog {
-                    door.going = false;
-                    self.stop_connecting();
+                match &mut self.dialog {
+                    Some(Dialog::Server(door)) => {
+                        door.going = false;
+                        self.stop_connecting();
+                    }
+                    Some(Dialog::Github(joining)) if is_for_git => {
+                        joining.busy = false;
+                        self.leave_github();
+                    }
+                    _ => {}
                 }
             }
         }
@@ -391,6 +466,13 @@ mod tests {
         assert_eq!(ask(&format!("{} {} abc", to.port, "0".repeat(32)), "", "Password?"), None);
         assert_eq!(ask("x", "", "Password?"), None);
         assert_eq!(seen.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn git_does_not_ask_for_web_passwords_here() {
+        assert_eq!(pass_on("1 t x", "", "Username for 'https://github.com': "), 1);
+        assert_eq!(pass_on("1 t x", "", "Password for 'https://sam@github.com': "), 1);
+        assert!(lasts("Enter passphrase for key 'C:\\Users\\ana/.ssh/id_ed25519': ") && !lasts("Enter passphrase for \"id_ed25519\" (empty for no passphrase): ") && !lasts("Enter same passphrase again: "));
     }
 
     #[test]

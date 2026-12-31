@@ -465,7 +465,7 @@ impl Session {
                     self.stopping = false;
                     self.paused = None;
                     if self.busy() {
-                        self.end(Output::Error(format!("{name} ended before the code was done.")));
+                        self.end(Output::Error(gone(name)));
                     } else if let Some(run) = self.runs.last_mut() {
                         run.add(Output::Note(format!("{name} has ended. {}", self.language.fresh_start())));
                     }
@@ -768,6 +768,14 @@ impl Parser {
         }
     }
 }
+
+/// What a run says if its program went away.
+pub fn gone(language: &str) -> String {
+    format!("{language} ended before the code was done.")
+}
+
+/// What a run says if the user stopped it. The programs in `assets/run` send this word.
+pub const STOPPED: &str = "Stopped";
 
 fn message(line: &str, machine: &Machine) -> Option<Event> {
     let (kind, text) = line.split_once(' ').unwrap_or((line, ""));

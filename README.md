@@ -6,7 +6,7 @@ A code editor written in Rust, designed for working with AI agents. Files are on
 
 The [user guide](docs/user-guide.md) explains every page, step by step and with pictures, for people who don't write software for a living. Agents in Chevron can look things up in it. This page has the details.
 
-Type does most of the work: Garamond for titles and prose, Inter for the interface, Geist Mono for code. Keywords are set in a heavier weight instead of a colour, and Markdown is set like a page. Light and dark follow the system.
+Type does most of the work: Garamond for titles and prose, Inter for the interface, Geist Mono for code. Keywords are set in a heavier weight instead of a colour, and [Markdown](#markdown) is set like a page. Light and dark follow the system.
 
 Four details come from television. A ring dials when you open a folder, a [cloud](#the-cloud) drifts in that ring while an agent talks, a red light glides along the top edge while something is working, and an amber dot means that something is waiting for you.
 
@@ -68,6 +68,7 @@ The keys on Windows and Linux:
 | Ctrl+H | Replace in the file |
 | Ctrl+Shift+F, Ctrl+Shift+H | Search in the project or in all projects, replace in the project |
 | Ctrl+\, Ctrl+Shift+\ | Show one or two pages, go to the other page |
+| Ctrl+Shift+E | Read a Markdown file as a finished page, or write in its text. [More](#markdown) |
 | Ctrl+Space, F1 | Offer names, explain the name at the cursor |
 | F12, Shift+F12, Alt+Left | Go to the definition, find all uses, go back |
 | F2 | Rename everywhere |
@@ -160,11 +161,26 @@ Ctrl+Shift+J, or the button with three panes at the top right of the page, gives
 - **Work that you haven't saved survives a crash.** Chevron keeps a copy of it in its own folder (`%APPDATA%\Chevron\Unsaved` on Windows, `~/.config/chevron/Unsaved` on a Mac and on Linux) until you save the file or close it without saving. The next start brings it back.
 - **Screen readers** get the names of all buttons, lists and fields.
 
+## Markdown
+
+A file that ends in `.md` opens as a finished page. **Read** and **Write** above it, or Ctrl+Shift+E, change between the page and its text. The user guide, the answers of agents and the preview in the Explorer look the same.
+
+- **Everything GitHub shows** is there: tables, lists of things to do, footnotes, notes such as `> [!NOTE]`, code in its colours, and the few HTML tags that READMEs use. Links between notes (`[[Name]]`) and formulas work too.
+- **Side by side.** Ctrl+\ shows the text on the left and the page on the right, which follows the cursor.
+- **It is more than a picture of the text.** Links lead to files, headings and lines. A click ticks off a point, and is saved and taken back like any other change. Words can be selected and searched, and the keyboard reaches every link.
+- **It opens where you were.** After reading, **Write** starts at the place that was on the screen.
+- **Notebooks and reports** open as text with their chunks, and **Read** shows them without the signs.
+- To open Markdown as text every time, use “Open Markdown as a Finished Page: On or Off” in the list of commands.
+
+**Nothing is loaded from the network to show a page.** A picture from the web is a link. A page in a project shows only pictures from that project, and links can't reach other computers or start programs.
+
+**What is missing:** drawings (`.svg`), diagrams that are written as code, and large formulas, such as a matrix. They stay as they were written. Other HTML loses its tags and keeps its words. Results of chunks are not shown.
+
 ## Code help
 
-For R and Python files, Chevron offers names while you type, marks mistakes, explains functions, and shows the parameters of a call. It also goes to definitions, finds every use, renames, and tidies up.
+For R, Python and Rust files, Chevron offers names while you type, marks mistakes, explains functions, and shows the parameters of a call. It also goes to definitions, finds every use, renames, and tidies up.
 
-- The answers come from the language servers that other editors use too: `python-lsp-server` with `pyflakes` and `black`, and `languageserver` with `lintr` and `styler`. They run on your computer, and your code stays there.
+- The answers come from the language servers that other editors use too: `python-lsp-server` with `pyflakes` and `black`, `languageserver` with `lintr` and `styler`, and `rust-analyzer`. They run on your computer, and your code stays there.
 - If they are among your packages already, Chevron uses those. Otherwise, choose **Set Up Code Help…** below the page. You see the exact command first. The packages go to a folder of Chevron's own (`Helpers`), so yours stay as they are.
 - A server runs in the R or Python that you agreed to for the folder. Without that, Chevron starts nothing.
 - Waves mark errors and warnings. Dots mark matters of style, which don't count as problems.
@@ -174,7 +190,15 @@ For R and Python files, Chevron offers names while you type, marks mistakes, exp
 
 R's server renames only within the file. Files over 1 MB get no code help.
 
-**How far this is tested:** the window is tested with a pretend server. Two more tests go the whole way with the real ones, from the installation to renaming, and passed with R 4.6.2 and Python 3.14.11 on Windows. They only run when asked for: `cargo test real_ -- --ignored`.
+**Rust is different in three ways:**
+
+- **It asks first.** To get to know a project, rust-analyzer builds it, and that runs the build scripts and macros of the project and its libraries. Chevron starts it only for projects where you have chosen **Start**. From then on, a change to a build script such as `build.rs` or to a macro runs as soon as it is saved, also one from an agent that you accept. That happens outside of the [sandbox for tests](#checks-before-you-review), so read such changes closely. What it builds goes to `target/rust-analyzer`, so it never gets in the way of Cargo.
+- **The compiler looks when you save.** Mistakes in how the code is written show while you type. Wrong types and most others show after you save.
+- **It reads first.** The line below the page says "Reading the project…". That took 6 to 9 seconds for a small project, and takes longer for one with many libraries.
+
+If a project can't be read, for example because of a mistake in `Cargo.toml`, the same line says so. Code help doesn't add `use` lines for you, and a file without a `Cargo.toml` gets little help. If you close Chevron while the compiler looks, that one look still goes to its end.
+
+**How far this is tested:** the window is tested with a pretend server. Three more tests go the whole way with the real ones, up to renaming, and passed with R 4.6.2, Python 3.14.11 and Rust 1.100.1 on Windows. The installation of rust-analyzer through Chevron has not been tried. They only run when asked for: `cargo test real_ -- --ignored`.
 
 ## R and Python
 
@@ -285,16 +309,34 @@ A terminal does not get your keys from [Integrations](#integrations), because an
 
 **Open Folder on a Server…** works with folders on a Linux server, over SSH. Enter the server and the folder. Names from your `~/.ssh/config` are offered.
 
-- Chevron uses the SSH program of your computer, so your keys, your settings and the servers you know already apply. If a server asks for a password or is new to you, Chevron asks you in the window. A password is never saved. If you like, Chevron remembers it until no folder on a server is open any more.
+- Chevron uses the SSH program of your computer, so your keys, your settings and the servers you know already apply. If a server asks for a password or is new to you, Chevron asks you in the window. A password is never saved. If you like, Chevron remembers it until no folder on a server is open any more. For a server that stays connected, it remembers it until you close Chevron.
 - Files, search and saving work like they do here. If somebody else changed a file in the meantime, Chevron tells you before it saves.
 - R and Python run on the server, next to the data, and you see results, plots, variables and tables here. Chevron asks before it starts a program there. Your keys from Integrations stay on this computer.
 - A new terminal is one on the server.
+- The board, planning by agents and [agents in the window](#in-the-window) work there. An agent has its program on this computer and reaches the project only through Chevron, so it proposes and you decide, as always. **Let Agents Use This Project: On or Off** keeps them out of one project.
+- Git is the one that is installed on the server, version 2.31 or newer. See [below](#github) for pulling and pushing.
 
 Nothing is installed on the server. To run code, Chevron puts three small scripts for Python, or four for R, into `~/.cache/chevron/run` there.
 
-**What only works for folders on this computer:** the board, Git, agents, Memory Alpha, code help, Deploy, and sharing with the team. A file with a table opens as text, up to 5 MB. To look at a larger one, read it with R or Python on the server.
+**Upload and download.** Right-click a folder in the list of files for **Upload Files…**, and a file or folder for **Download…**. You can also drop files into the window, or use **Upload to …** in the explorer. Before an upload, Chevron shows what would go where, and which files may hold data.
 
-**How far this is tested:** a shell on the same computer plays the server. The real R and Python passed that way too, and the real OpenSSH programs ask for a password through Chevron. It has not been tried with a real server yet.
+- Each file goes into a temporary one first, so nobody finds half of it. An upload asks before it replaces something, and a download never replaces anything.
+- The files have a connection of their own, so you can go on with your work.
+- Files with passwords or keys stay where they are, in both directions. So do links to folders, and folders such as `.git`, `.venv` and `node_modules`.
+- One folder can have up to 20,000 files. For more, pack them into one file first.
+
+**Stay connected.** **Connect Servers…** in the menu with the three dots has a switch for each server. While it is on:
+
+- Chevron connects when it starts, and the projects that were open on the server come back in their places.
+- All folders on that server share one connection, so you enter a password once and not for every folder.
+- After a break, Chevron connects again by itself: first after a few seconds, then less and less often, up to every five minutes. **Try Now** doesn't wait.
+- If the server refuses your password or key, or its own key is not the one you know, Chevron stops and says **Needs you**. It doesn't try again by itself, because some servers lock an account after a few wrong tries.
+
+With an SSH key, nobody has to type anything when Chevron starts. With a password, Chevron asks once each time.
+
+**What only works for folders on this computer:** the page with the guide, Memory Alpha, the page for apps in Rust, code help, tests of proposed changes, agents that are started elsewhere, Deploy, and sharing with the team. A new project can't start on a server either: make the folder there, and open it. A file with a table opens as text, up to 5 MB. To look at a larger one, read it with R or Python on the server, or download it.
+
+**How far this is tested:** a shell on the same computer plays the server, also for breaks and for servers that stay connected. The real R and Python passed that way too, and the real OpenSSH programs ask for a password through Chevron. An earlier version has opened a folder on a real server. Agents, the board, Git, uploads and downloads have not been tried with one yet.
 
 ## Agents
 
@@ -302,7 +344,7 @@ Agents can work in the window, you can start them elsewhere on this computer, or
 
 ### In the window
 
-GitHub Copilot and Claude Code can work here. They have to be installed, and they use your own account.
+GitHub Copilot and Claude Code can work here. They have to be installed, and they use your own account, or [models from Microsoft Foundry](#models-from-microsoft-foundry).
 
 1. Choose **Connect Agents…** and switch one on under **In this window**. The sheet shows the program that Chevron will start. **Ask an Agent…** (Ctrl+L) opens the same sheet if none is switched on yet.
 2. Write what you want in the agents' column and press Enter. The agent also learns which file is open and which lines you selected. The column shows what it is told, what it does and what it says.
@@ -324,6 +366,26 @@ The ring above the box where you write shows how the agent in this conversation 
 | The mark on the ring is amber | It waits for you: a question, or a change to review |
 
 The lights are soft, and the brightness of the whole cloud stays nearly the same, because quick flashes hurt some people. **Turn Animations On or Off** in the list of commands stops all movement. The words beside the ring say the same either way. Agents outside the window have no cloud, as Chevron doesn't hear them talk. The cloud has no voice: nothing is read aloud.
+
+#### Models from Microsoft Foundry
+
+**Connect Microsoft Foundry…** gives the two agents models from your organisation's own resource instead of those of your account. The programs stay the same, and so does everything around them: Chevron's tools, the data rules and your decision about each change.
+
+| You enter | What Chevron does with it |
+|---|---|
+| Resource | A name, or an address that ends with `services.ai.azure.com`, `openai.azure.com` or `cognitiveservices.azure.com` |
+| Key | Keeps it where the other keys are, see [Integrations](#integrations) |
+| Deployments for Claude Code | Uses one as its model, and the smaller one for quick steps |
+| Deployment for GitHub Copilot, and which model it is | Asks models from OpenAI over the Responses API from GPT-5 on, others over chat completions, and Claude models the way Anthropic does |
+
+- An agent without a deployment goes on with your own account.
+- Chevron tells the agent through the environment of its process, and never on its command line, where others could read the key. It writes nothing into the settings of Claude Code or Copilot. What those say about another provider doesn't count here.
+- Without a key, Claude Code signs in with Microsoft Entra ID, for example as the account of the Azure CLI (`az login`). It needs the role Foundry User for the resource. Copilot needs a key.
+- Before it connects, Chevron asks the resource for its list of models, with your key. That costs nothing. Whether a deployment exists shows with the first question.
+- **What Left This Computer…** names the agent, not the resource. The conversation says which deployment the agent uses.
+- Codex and other agents that you start elsewhere have settings of their own for this.
+
+**How far this is tested:** the real Claude Code and the real Copilot CLI ask a pretend resource on the same computer. They go there with the right key and deployment, and say what is wrong if it refuses them: `cargo test foundry -- --ignored`. It has not been tried with a real resource, and signing in without a key has not been tried at all.
 
 **With a Copilot licence from your organisation**, two of its policies have to be on: “Copilot CLI” and “MCP servers in Copilot”. If an agent works without Chevron's tools, Chevron tells you.
 
@@ -484,17 +546,28 @@ If your rules have no checks, the page only shows what was drafted.
 Each project has a board with milestones, epics and tasks. It is made for work that you share with agents.
 
 - A **milestone** is a result that people can use, with a date if you like. An **epic** is a part of the work. A **task** is what one person or agent does in one go, and it says how to tell that it is finished.
-- The plan starts with the project. "What should be ready first?" in the New Project window becomes the first milestone, and the board opens.
+- The plan starts with the project. "What should be ready first?" in the New Project window becomes the first milestone, and the board opens. An agent that you have switched on proposes the epics and tasks for it right away, unless you switch that off in the same window.
 - Add a task in the first column, or press Ctrl+T. Drag tasks from column to column.
 
-**One page for each epic.** Choose an epic and press **Write Specification**. The page asks what the epic is for, what it does, what it leaves out and what is still open. An agent gets the page with every task of the epic, and is told to ask you about questions without an answer. **Ask Claude Code to Plan It** puts the request in the agents' column, and you send it. An agent can propose the page as well. It is a Markdown file such as `board/FS-3-spec.md`.
+**Let an agent plan.** You say what you want in one sentence, or nothing at all, and accept what comes back.
 
-**With an agent.** Tell a connected agent to plan the project, or copy the words for it from an empty board or a task.
+| What you want planned | Where |
+| --- | --- |
+| A project with an empty board, or with milestones but no tasks | **Plan with Claude Code** on the board |
+| One milestone or epic | Choose it, then **Ask Claude Code to Plan It** |
+| What comes next | **Plan…** at the top of the board, or the command **Plan with an Agent…** |
 
-1. It reads the project and proposes a plan. You tick what you want, and only that goes on the board.
-2. It takes a task. Nobody else can take the same one, and a task that waits for another one can't start.
-3. Its changes arrive together under the name of the task. The task's page shows what it says about its progress.
-4. It hands the task over in the **Review** column. Only you can move it to **Done**.
+This starts a conversation of its own, and the board shows how far the agent is. It reads the README, the code, the board and what Memory Alpha knows, and sends one plan. Untick what you don't want, then press **Add … to Board**. Nothing is on the board before that. **Ask for Changes…** leads to the conversation, and the new plan takes the place of the old one. If the agent has a question instead of a plan, the question is on the board. The first time, Chevron asks which agent should do it.
+
+**One page for each epic.** Choose an epic and press **Write Specification**. The page asks what the epic is for, what it does, what it leaves out and what is still open. An agent gets the page with every task of the epic, and is told to ask you about questions without an answer. **Ask Claude Code to Write It** puts a request for the page in the agents' column, and you send it. It is a Markdown file such as `board/FS-3-spec.md`.
+
+**Work on a task with an agent.** Tell a connected agent which one. The page of a task has the words for it.
+
+1. It takes the task. Nobody else can take the same one, and a task that waits for another one can't start.
+2. Its changes arrive together under the name of the task. The task's page shows what it says about its progress.
+3. It hands the task over in the **Review** column. Only you can move it to **Done**.
+
+Agents that you start elsewhere can propose plans, too. The tests for all of this use a pretend agent with Chevron's real tools. No real agent has planned a project in them.
 
 **The files.** Every item is a small Markdown file in the project's `board` folder, such as `board/FS-4.md`. The board therefore goes along when you share the project or push it to GitHub, and people without Chevron can read it. It stays behind when you deploy an app.
 
@@ -580,6 +653,7 @@ Everything that Chevron sends to an agent, to the team's folder, to Posit Connec
 - Agents never get [requests](#requests), only the tasks and requirements that come from them.
 - Agents never get data files or results. They get code and text without passwords and without numbers that point at a person.
 - Data goes to the team, to a server or to GitHub only if you chose it. Files with passwords or keys never go.
+- Files that come from a server with **Download…** follow rules of their own, and are in the same list.
 - Every key from [Integrations](#integrations) is looked for by its exact value.
 - Azure DevOps, TeamDynamix and Wrike get only the changes you ticked, never a file.
 - **What Left This Computer…** in the list of commands shows what went where, and what was refused.
@@ -595,21 +669,24 @@ If somebody may ask later who did what and when, turn on the audit log: select *
 
 | Written down | Examples |
 |---|---|
-| Files | Opened, saved, created, moved, copied, binned, shared, searched, replaced in many files. What was opened or saved has its size and SHA-256, and saving also the number of changed lines. |
+| Files | Opened, saved, created, moved, copied, binned, shared, searched, replaced in many files. Uploads and downloads, with what didn't come along and why. What was opened or saved has its size and SHA-256, and saving also the number of changed lines. |
 | Code | What ran, with its text, the program and the file, and whether it worked, failed or was stopped. Which terminals and programs in them were started. Tests of what an agent proposed. |
-| Agents | What they were asked, answered, did and proposed, each use of a tool of Chevron, and what you decided |
+| Agents | What they were asked, answered, did and proposed, each use of a tool of Chevron, and what you decided. Which model they used, if it is one from Microsoft Foundry. Why one was not asked. |
 | What left this computer | The same as under [What may leave this computer](#what-may-leave-this-computer), also what was refused |
 | Git | Commits with their number, message and files, pulls, pushes and switches |
-| Boards and requests | What changed on a board, requests, decisions, approvals and plans |
-| Settings and sign-ins | Each setting with its old and its new value, and where you signed in |
-| Commands and projects | Every command, projects that were opened or closed, the start and the end of Chevron |
+| Boards and requests | What changed on a board, specifications that you started, requests, decisions, approvals and plans |
+| Settings and sign-ins | Each setting with its old and its new value, and where you signed in: also GitHub with a key, and Microsoft Foundry |
+| Commands and projects | Every command, projects that were opened or closed, connections to servers that were made or lost, the start and the end of Chevron |
 
 Each entry also has the time to the millisecond, the user or the agent, the account, the computer and the version of Chevron. Click an entry to see all of it. You can search, choose one kind of entry or a time, and **Export…** saves everything that fits as a table for Excel.
 
+A project on a server is in the log under the name of the server and its folder, such as `ssh://lab/home/ana/flu`. An agent that works there uses Chevron's tools through the window, so all of it is in the same log.
+
 **What isn't in it:**
 
+- What other people or programs do on a server.
 - What you type in a terminal, and what a program there does.
-- What code prints, and which files it reads or writes by itself.
+- What code prints, and which files it reads or writes by itself. If code fails, the log says so, but not what the error said, because an error can quote data. The same goes for tests that can't run.
 - Passwords, keys and labelled personal numbers. They are taken out first, as for agents. Names of people in code, questions or answers are not recognised, and stay.
 - What other programs do with your files. Chevron only notices if a file is open.
 - The own tools of an agent that you start elsewhere.
@@ -637,7 +714,7 @@ print(f"All entries fit. The last one is {number} with the seal {seal}.")
 
 If the log can't be written, for example because the disk is full, Chevron says so, keeps up to 10,000 entries in memory and tries again every five seconds. Your work goes on in the meantime. What is still waiting when Chevron closes is lost.
 
-Chevron uses the SQLite that Windows 10 and later, macOS and nearly every Linux bring along, so there is nothing to install. **How far this is tested:** in Chevron's window with made-up work, and with the real program for an agent, on a Mac with macOS 27. On Windows and Linux, only the tests have run.
+Chevron uses the SQLite that Windows 10 and later, macOS and nearly every Linux bring along, so there is nothing to install. **How far this is tested:** in Chevron's window with made-up work, and with the real program for an agent, on a Mac with macOS 27. On Windows and Linux, only the tests have run. For servers, GitHub with a key and Microsoft Foundry, only with pretend ones.
 
 ## Projects
 
@@ -677,7 +754,9 @@ The page **App** (Ctrl+Shift+A) is there for every project with a `Cargo.toml` i
 
 **What you need:** [Rust](https://rustup.rs), which needs no administrator. A new project uses no packages of others, so nothing is downloaded.
 
-**What it can't do yet:** there is no code help for Rust, no debugger, and no session that runs single lines. Projects on a server have no such page.
+[Code help](#code-help) works in its files as well, once you have allowed it for the project.
+
+**What it can't do yet:** there is no debugger for Rust, and no session that runs single lines. Projects on a server have no such page.
 
 **How far this is tested:** with the installed Rust 1.100 on Windows, from a new project to the program for others. On Linux and on a Mac with Apple silicon, automatic tests make a new project, check it and run it.
 
@@ -758,7 +837,29 @@ Chevron works with github.com and with GitHub Enterprise. It uses the Git that i
 - If a pull changes the same lines as you did, the page lists those files. Decide in the editor and commit, or go back to how it was.
 - Chevron never overwrites what is on the server.
 
-**Signing in.** Git opens a window of its own when it needs you to sign in, and remembers you. Chevron never sees your password. If Git doesn't know your name and email address yet, the first commit asks for them, and they apply to all your projects.
+**Connect with an SSH key.** **Connect GitHub…** in the menu with the three dots connects github.com or your GitHub Enterprise once, and from then on Git copies, pushes and pulls there without a sign-in.
+
+1. Enter the server the way it stands in the browser, such as `github.example.org`.
+2. The sheet lists the keys of this computer. If GitHub doesn't know one of them yet, press **Copy** and then **Open the Page for Keys**. There, choose **New SSH key** and paste it. Without a key, **Make a Key…** makes one.
+3. Press **Connect**. Chevron greets the server and shows the account that answers.
+
+Only the public half of a key is ever copied. The private half stays where it is, and Chevron doesn't read it.
+
+- Projects that have a web address (`https://…`) from a connected server go over SSH as well. Chevron tells Git so for each command, and changes neither the project's settings nor yours. **Disconnect** brings the old way back.
+- If your organisation uses single sign-on, choose **Configure SSO** beside the key on GitHub's page, and authorise it.
+- If your key has a passphrase, Chevron asks for it, and remembers it until you close Chevron if you like.
+- Git uses the SSH program of your system, unless you have told it to use another one.
+
+**Without a key**, Git opens a window of its own when it needs you to sign in, and remembers you. Chevron never sees that password.
+
+If Git doesn't know your name and email address yet, the first commit asks for them, and they apply to all your projects.
+
+**Projects on a server.** The Git on that server does the work, and what you commit stays there until you push. For a pull or a push there are two ways:
+
+- If the place is connected here with a key, Chevron uses that. Git on the server says what it needs, and the `ssh` of this computer carries it. The key and its passphrase never get to the server, and the server can only ask for the repository that you see on the page.
+- Otherwise the account on the server signs in by itself, with a key or a password that it has there. It can't ask you anything.
+
+If the account on the server has told Git which SSH program to use, Chevron leaves it at that. Large files with Git LFS need the second way. A project on a server that contains other repositories gets only its own files with a pull.
 
 **Before anything leaves.** A push sends every version of every file in your commits, and people keep what they already have. So Chevron looks at all of them first:
 
@@ -769,7 +870,7 @@ Commits made in a terminal are checked too when you push them here. A push from 
 
 **Projects that start programs.** A project's own Git settings and hooks can start programs on your computer. Chevron lists them and waits for your yes before it uses Git in that project.
 
-**How far this is tested:** with the real Git, against a pretend server in a folder on the same computer: copying, committing, pushing, pulling, publishing, and changes to the same lines. It has not been tried with github.com or GitHub Enterprise, so signing in is untested. A list of your repositories, issues and pull requests are not included.
+**How far this is tested:** with the real Git, against a pretend server in a folder on the same computer: copying, committing, pushing, pulling, publishing, and changes to the same lines. A pretend SSH program carried some of them. The installed Git, `ssh` and `ssh-keygen` accept what Chevron tells them, but no test connects anywhere. So neither signing in nor an SSH key has been tried with github.com or GitHub Enterprise. A list of your repositories, issues and pull requests are not included.
 
 ## Explorer
 
@@ -893,7 +994,7 @@ The Git tests need Git. They use settings and folders of their own, and no netwo
 
 `cargo test a_new_rust_program_works -- --ignored` and `cargo test tests_with_cargo -- --ignored` build a small project in `target/rust-check` with the installed Rust, and `cargo test a_new_app_works -- --ignored` a whole scientific app in `target/app-check`. That one needs the network, and takes some minutes the first time. On Linux, `scripts/linux.sh projects` runs all of them, and so does GitHub for every push.
 
-Tests that start real programs, such as R, Python or a shell, are left out of a plain `cargo test`, because security software may report them. `cargo test -- --ignored with_the_installed` runs them. `with_the_installed_ssh` needs a `cargo build` before it.
+Tests that start real programs, such as R, Python or a shell, are left out of a plain `cargo test`, because security software may report them. `cargo test -- --ignored with_the_installed` runs them. The two with `with_the_installed_ssh` in their names need a `cargo build` before them. They make a key in an empty folder and look for a server that can't exist.
 
 `cargo test checks::tests -- --ignored` runs tests with the installed R, Python and Rust, on a Mac also in the sandbox. One of them needs pytest and Ruff in `target/checks/python`. A sandbox can't start inside another one, so the tests in `src/locked.rs` fail if you run them there.
 
@@ -905,7 +1006,7 @@ Tests that start real programs, such as R, Python or a shell, are left out of a 
 
 ## When Chevron uses the network
 
-Only for Posit Connect, GitHub, Azure DevOps, TeamDynamix, Wrike, your servers and the OAuth providers you enter, and only once you connect them. Cargo fetches the libraries of a Rust project from crates.io when you build or test it. Installing code help uses it too, after you choose Install. Agents use it by themselves. Drafting requirements uses a model on this computer and no network.
+Only for Posit Connect, GitHub, Microsoft Foundry, Azure DevOps, TeamDynamix, Wrike, your servers and the OAuth providers you enter, and only once you connect them. Servers that stay connected are the only ones that Chevron goes to by itself when it starts. Cargo fetches the libraries of a Rust project from crates.io when you build or test it, and when code help reads it. Installing code help uses the network too, after you choose Install. Agents use it by themselves. Drafting requirements uses a model on this computer and no network.
 
 ## Licence
 

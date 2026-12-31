@@ -25,5 +25,8 @@ fn main() -> ExitCode {
 fn report(file: &str) -> Result<String, String> {
     let table = fs::read_to_string(file).map_err(|e| e.to_string())?;
     let sums = totals(&read(&table)?);
-    Ok(sums.iter().map(|sum| format!("{:>6}  {}\n", sum.number, sum.clinic)).collect())
+    Ok(sums
+        .iter()
+        .map(|sum| format!("{:>6}  {}\n", sum.number, sum.clinic))
+        .collect())
 }

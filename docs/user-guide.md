@@ -26,6 +26,7 @@ Agents can read this guide too, so you can ask an agent in Chevron how something
 ### Write and run code
 
 - [How to edit and save a file](#how-to-edit-and-save-a-file)
+- [How to read and write Markdown](#how-to-read-and-write-markdown)
 - [How to search and replace](#how-to-search-and-replace)
 - [How to run code](#how-to-run-code)
 - [How to look at a table](#how-to-look-at-a-table)
@@ -40,6 +41,7 @@ Agents can read this guide too, so you can ask an agent in Chevron how something
 ### Work with agents
 
 - [How to ask an agent and let it change your code](#how-to-ask-an-agent-and-let-it-change-your-code)
+- [How to use models from Microsoft Foundry](#how-to-use-models-from-microsoft-foundry)
 - [How to use an agent that you start somewhere else](#how-to-use-an-agent-that-you-start-somewhere-else)
 - [How to see code, a terminal and agents side by side](#how-to-see-code-a-terminal-and-agents-side-by-side)
 - [How to check what agents did and what left this computer](#how-to-check-what-agents-did-and-what-left-this-computer)
@@ -50,6 +52,7 @@ Agents can read this guide too, so you can ask an agent in Chevron how something
 - [How to work on several projects at once](#how-to-work-on-several-projects-at-once)
 - [How to turn a problem into a plan](#how-to-turn-a-problem-into-a-plan)
 - [How to plan the work on a board](#how-to-plan-the-work-on-a-board)
+- [How to let an agent plan the work](#how-to-let-an-agent-plan-the-work)
 - [How to see the plans of all projects](#how-to-see-the-plans-of-all-projects)
 - [How to find something in all projects](#how-to-find-something-in-all-projects)
 
@@ -57,8 +60,11 @@ Agents can read this guide too, so you can ask an agent in Chevron how something
 
 - [How to keep keys and passwords out of your code](#how-to-keep-keys-and-passwords-out-of-your-code)
 - [How to keep a history and use GitHub](#how-to-keep-a-history-and-use-github)
+- [How to connect GitHub with a key](#how-to-connect-github-with-a-key)
 - [How to share a project with your team](#how-to-share-a-project-with-your-team)
 - [How to work in a folder on a server](#how-to-work-in-a-folder-on-a-server)
+- [How to upload and download files](#how-to-upload-and-download-files)
+- [How to stay connected to a server](#how-to-stay-connected-to-a-server)
 - [How to publish an app or a report](#how-to-publish-an-app-or-a-report)
 - [How to write a guide like this one](#how-to-write-a-guide-like-this-one)
 
@@ -195,6 +201,52 @@ To see two files beside each other, press Ctrl+\ (Cmd+\\). Press it again to go 
 To rename, copy or delete files, select **Explorer** on the left. It works like the file window of your computer. What you delete goes into the Recycle Bin or the Trash, and Chevron never deletes anything for good.
 
 If Chevron or the computer stops before you saved, your text isn't lost. Chevron brings it back at the next start.
+
+## How to read and write Markdown
+
+Markdown is text with a few signs in it, such as `#` in front of a heading. READMEs, notes and guides are written in it, and agents answer in it. The names of these files end with `.md`. Chevron shows them as finished pages, without the signs.
+
+### Read a page
+
+1. In the list of files, select a file that ends with `.md`. It opens as a finished page.
+
+   ![A page with a heading, a note, a numbered list and a plot. Above it, Read is selected and Write is beside it](images/reader.png)
+
+2. To move through it, use the mouse, the arrow keys or the space bar. In a wide window, the headings of a long page stand on its right. Select one to go there.
+3. Select a link to follow it. Files open in Chevron, and pages from the web open in your browser. To come back, press Alt+Left (Ctrl+Minus on a Mac).
+4. To tick off something in a list of things to do, select the box in front of it. Then press Ctrl+S (Cmd+S) to save that.
+5. To copy a piece of code, move the pointer onto it and select **Copy**.
+
+To make the text larger, press Ctrl+= (Cmd+=).
+
+### Change a page
+
+1. Select **Write** at the top of the page, or press Ctrl+Shift+E (Shift+Cmd+E on a Mac). You see the text with all its signs.
+2. Type. This table has the signs that you need most:
+
+   | To get this | Write this |
+   |---|---|
+   | A large heading, a smaller one | `# Results`, `## First week` |
+   | A bold word, a slanted word | `**important**`, `*maybe*` |
+   | A point in a list, a numbered one | `- apples`, `1. Open the file` |
+   | Something to do | `- [ ] Ask the clinic` |
+   | A link to a file or a page | `[the plan](plan.md)` |
+   | A picture | `![Visits for each week](plot.png)` |
+
+3. Select **Read**, or press the same keys again, to see the finished page.
+4. Press Ctrl+S (Cmd+S) to save.
+
+To see both at once, press Ctrl+\ (Cmd+\\). You write on the left, and the finished page on the right goes along.
+
+![The text of a page on the left, and the same page finished on the right](images/write-and-read.png)
+
+If you would rather see the text first every time, use the command **Open Markdown as a Finished Page: On or Off**.
+
+### What a finished page can't show
+
+- Pictures from the web. You see a link instead, because opening a page should not tell a stranger that you read it. Put the picture into the project to see it.
+- Drawings. Files that end with `.svg` have to be opened in a browser. Diagrams that are written as code, such as Mermaid, stay code.
+- Large formulas. Simple ones look as they should. A matrix, for example, stays as somebody wrote it.
 
 ## How to search and replace
 
@@ -356,6 +408,8 @@ Reports are files that end with `.qmd` or `.Rmd`, and notebooks end with `.ipynb
 3. Look at the result below the page.
 4. To run all chunks, select **Run File** at the top.
 
+To read the report without its signs, select **Read** at the top of the page. Select **Write** to go on with it.
+
 Results appear below the page, and not under each chunk. Chevron doesn't make the finished document out of a report. To let others read it, [publish it](#how-to-publish-an-app-or-a-report).
 
 ## How to use a terminal
@@ -388,7 +442,16 @@ Only run commands that you understand or that come from somebody you trust. What
 
 If you have a project in Rust already, open its folder. The page **App** is there as well. Save your files before you run them, because Rust builds what is on the disk.
 
-There is no code help for Rust yet, and you can't run single lines or go through the code step by step.
+To see names while you type, and mistakes in the code:
+
+1. Open a file that ends in `.rs`, and select **Set Up Code Help…** below the page.
+2. Read what the window says. If you trust the project, select **Start**.
+3. Wait until **Reading the project…** below the page is gone. For a small project, that takes less than ten seconds.
+4. Save the file to have the compiler look at it. A wavy line shows each mistake. Point at it to read what is wrong.
+
+From then on, Chevron builds the project in the background, and that runs its build scripts and macros. If an agent changes one of them, such as the file `build.rs`, the new version runs as soon as you accept it. Read such a change closely first, or ask somebody who knows Rust.
+
+You can't run single lines of Rust, or go through the code step by step.
 
 ## How to turn research into an app
 
@@ -487,6 +550,29 @@ The ring above the field shows how the agent is doing.
 
 To stop it, select **Stop** beside the ring.
 
+## How to use models from Microsoft Foundry
+
+Use this if your organization has models in Microsoft Foundry, and the agents in the window should work with those instead of with your own account. What you tell the agent then goes to that resource.
+
+You need three things from the people who look after Foundry: the name of the resource, a key, and the name of a deployment. A deployment is a model that somebody has set up in the resource.
+
+1. Open the list of commands and select **Connect Microsoft Foundry…**.
+2. Under **Resource**, type the name, or paste the address from the portal.
+3. Paste the key under **Key**.
+4. For Claude Code, type the name of a deployment with a Claude model. A second one, for quick steps, is optional.
+5. For GitHub Copilot, type the name of a deployment, such as one with a GPT model. If the name doesn't say which model it is, add that in the field below.
+
+   ![The window Connect Microsoft Foundry, with a resource, a hidden key, and two deployments for Claude Code](images/foundry.png)
+
+6. Select **Connect**. Chevron asks the resource whether the key is right. It doesn't use a model for that.
+7. If the window **Connect Agents** opens, turn on the switch beside the agent.
+
+Leave the fields of an agent empty if it should keep your own account. In a conversation, a grey line says which deployment the agent uses.
+
+Claude Code can also work without a key. It then uses the Microsoft account that is signed in to the Azure CLI, a program from Microsoft. Sign in there with `az login` first. GitHub Copilot always needs a key.
+
+To stop using Foundry, open **Connect Microsoft Foundry…** again and select **Disconnect**. Agents that you start somewhere else don't use this. They have settings of their own.
+
 ## How to use an agent that you start somewhere else
 
 Use this if you work with an agent in a terminal or in another editor, such as Claude Code, Codex, GitHub Copilot or Copilot in VS Code. You go on talking to it there. Its changes arrive in Chevron, where you review them.
@@ -539,7 +625,7 @@ To go back to a single page, select **Split Screen** again. Your terminals and a
 
 3. To look at the files with these lists, select **Show the Files**.
 
-The list covers what goes through Chevron. It can't see what a program in a terminal sends.
+Files that you download from a server are in the list, too. It covers what goes through Chevron. It can't see what a program in a terminal sends.
 
 ### Keep a record of everything
 
@@ -561,7 +647,7 @@ To prove that nobody has changed the log:
 
    ![The result of the check: nothing was changed, with the number and the seal of the last entry](images/audit-checked.png)
 
-The log doesn't have what you type in a terminal, what your code prints, or passwords and keys. The code that you run and the questions that you ask are in it, so don't put names of real people into them. The log stays on this computer.
+The log also has your uploads and downloads, and what agents do in a project on a server. It doesn't have what you type in a terminal, what your code prints (also in errors), what other people do on a server, or passwords and keys. The code that you run and the questions that you ask are in it, so don't put names of real people into them. The log stays on this computer.
 
 To stop, select **Turn Off**. The entries stay, and the log says when you turned it off. If you see **Your organisation keeps it on** instead, you can't turn it off.
 
@@ -696,18 +782,29 @@ Every project has a board. It shows what has to be done, who does it and how far
 
 Larger pieces of work have names of their own. A *milestone* is a result that people can use, often with a date. An *epic* is a part of the work that takes several tasks. The buttons for both are at the top right of the board.
 
-### Let an agent write the plan
-
-1. In the agents' column, write what should be ready, and ask for a plan.
-2. The plan appears on top of the board. Remove the tick from everything that you don't want.
-
-   ![A plan from an agent on top of the board: five points with ticks, and buttons to add or reject them](images/plan.png)
-
-3. Select the blue button to put the rest on the board, or **Reject Plan**.
-
 ### Let an agent do a task
 
 Ask for it by its key: “Take the task FR-9.” The key is on the card. Agents put finished work into the column for review, and only you can move it to the last one.
+
+## How to let an agent plan the work
+
+You say what you want, and an agent proposes the milestones, epics and tasks. You only accept.
+
+1. On the left, select **Board**.
+2. If the board is empty, type what should be ready first. Then select the blue button that begins with “Plan with”.
+3. If Chevron asks who should plan this, select Claude Code or GitHub Copilot.
+4. Wait for the plan. The board shows what the agent is doing.
+5. Remove the tick from everything that you don't want.
+
+   ![A plan from an agent on top of the board, with a tick beside each milestone, epic and task](images/plan.png)
+
+6. Select the blue button to put the rest on the board, or **Reject Plan**.
+
+Nothing is added before the last step. To get a different plan, select **Ask for Changes…** and say what should be different.
+
+If the board has tasks already, select **Plan…** at the top. To plan only one milestone or epic, select it first.
+
+A new project is planned as soon as you create it, if an agent works in Chevron already. To plan it yourself, turn the switch off in the window **New Project**.
 
 ## How to see the plans of all projects
 
@@ -819,6 +916,22 @@ A push to it is refused then. Your changes need a pull request first, in which s
 2. Paste the address of its page.
 3. Select **Create Project**. You get all files with their history.
 
+## How to connect GitHub with a key
+
+Do this once for each server, such as github.com or the GitHub Enterprise of your organization. Then you can copy, push and pull without signing in. Your computer shows an SSH key instead. A key has two halves: the private one stays on this computer, and GitHub gets the public one.
+
+1. At the top right, select **More**, and then **Connect GitHub…**.
+2. Type the server the way it stands in your browser, such as `github.example.org`.
+
+   ![The window Connect GitHub, with the name of a server and two keys of this computer](images/github.png)
+
+3. If the window says that there is no key yet, select **Make a Key…** and choose a passphrase. It may stay empty.
+4. Select **Copy** beside a key, and then **Open the Page for Keys**. Your browser opens.
+5. On that page, select “New SSH key”, type a title such as the name of your computer, paste the key and save it. If you see “Configure SSO” beside the new key, select it and authorize your organization.
+6. Go back to Chevron and select **Connect**. The window shows the account that answers.
+
+Now **Push** and **Pull** on the page **Git** use the key, also for projects that you have already. To go back to the usual sign-in, open **Connect GitHub…** again and select **Disconnect**.
+
 ## How to share a project with your team
 
 Use this if your team has a shared drive. Everybody opens the same project, and Chevron shows who else is there. It doesn't need GitHub.
@@ -850,7 +963,7 @@ Everybody who can open the shared folder can read the projects in it.
 Use this if your data is on a Linux server that you reach over SSH. Your code runs there, and you see the results here. If you don't know whether you have such a server, you don't need this.
 
 1. Select the project's name above the files, and then **Open Folder on a Server…**.
-2. Type the name of the server and the folder.
+2. Type the name of the server and the folder. If your user name is a different one there, put it in front, such as `ana@server01`.
 
    ![The window Open a Folder on a Server, with the server server01 and a folder](images/server.png)
 
@@ -858,7 +971,64 @@ Use this if your data is on a Linux server that you reach over SSH. Your code ru
 4. The first time, Chevron asks whether you trust this server. Compare the fingerprint with the one that you got from the people who run it, and select **Trust and Connect**.
 5. If the server asks for a password, type it and select **Continue**. Chevron never saves it.
 
-Files, scripts, results and terminals work as they do for a folder on this computer. The board, Git, agents, Memory Alpha, code help and publishing don't.
+From here on, almost everything works as it does for a folder on this computer:
+
+- Files, search, scripts and terminals. Your code runs on the server.
+- The board and plans by agents. The tasks are files in the project, so everybody who opens it there sees them.
+- Agents in this window. They read the project through Chevron and propose changes. You decide about each one, and only then is it saved on the server. If they should stay out of this project, open the list of commands and select **Let Agents Use This Project: On or Off**.
+- The page **Git**. The Git on the server does the work. It has to be version 2.31 or newer. If you have [connected GitHub with a key](#how-to-connect-github-with-a-key), **Pull** and **Push** use the key of this computer, and the key doesn't go to the server.
+
+What works only for folders on this computer: **Guide**, **Memory Alpha**, **Deploy**, sharing with your team, help while you write code, and tests of a change before you accept it.
+
+## How to upload and download files
+
+Use this to copy files between this computer and a project on a server. [Open the folder on the server](#how-to-work-in-a-folder-on-a-server) first.
+
+### Upload: from this computer to the server
+
+1. In the list of files, right-click the folder that should get the files, and select **Upload Files…**. For the project's top folder, open the list of commands and select **Upload Files…** there.
+2. Select one or more files or folders, and then **Choose**. Hold Shift or Ctrl (Cmd on a Mac) to select several.
+3. Read what would go. Files that may hold data are at the top. Change the folder if you want to. A folder that doesn't exist yet is made for you.
+
+   ![The window Upload to server01, with the folder data/raw, two files that may hold data, and one file that stays here](images/upload.png)
+
+4. Select **Upload**.
+5. If a file with the same name is there already, select **Keep Both** or **Replace**.
+
+You can also drag files from another window onto Chevron. Then select **Upload**, or **Open Instead** if you only want to look at them.
+
+### Download: from the server to this computer
+
+1. In the list of files, right-click a file or a folder, and select **Download…**.
+2. Choose where to put it, and select **Download**.
+3. To see it, select **Show in Explorer**.
+
+A download never replaces a file. If the name is taken, the new one gets a number, such as `visits 2.csv`.
+
+### Good to know
+
+- You can go on with your work. Select **Hide**, and look at the bottom of the window to see how far it is. **Stop** ends it.
+- Files with passwords or keys, such as `.env`, stay where they are, in both directions. Chevron tells you which ones.
+- Folders that programs make for themselves, such as `.git` or `node_modules`, are left out.
+- Both directions are listed under **What Left This Computer**. Your organization can forbid one or both.
+
+## How to stay connected to a server
+
+Chevron can connect to a server by itself, when it starts and again after a break. The projects that you had open there come back in their places.
+
+1. At the top right, select **More**, and then **Connect Servers…**.
+2. Turn on the switch beside the server. If it isn't in the list, select **Add a Server…** first.
+
+   ![Four servers with a switch each: one is connected, one can't be reached, and one needs you](images/servers.png)
+
+3. Select **Done**.
+
+What the words below the name of a server mean:
+
+- “Can't be reached”: Chevron goes on trying by itself. Often a VPN is switched off.
+- **Needs you**: the server didn't let you in. Select **Try Now** to enter your password again. Chevron doesn't try by itself, because some servers lock an account after a few wrong passwords.
+
+With an SSH key, you don't have to type anything. With a password, Chevron asks once each time it starts.
 
 ## How to publish an app or a report
 
@@ -907,6 +1077,7 @@ All of these are in the list of commands. Press Ctrl+Shift+P (Shift+Cmd+P on a M
 | Follow the setting of your computer | **Match the System Appearance** |
 | Stop everything from moving | **Turn Animations On or Off** |
 | Not open the files of last time with a project | **Reopen Files with Their Project: On or Off** |
+| See the text of a Markdown file first, and not the finished page | **Open Markdown as a Finished Page: On or Off** |
 | Stop the names and marks while you type | **Code Help: On or Off** |
 | Run your code with another version of R or Python | **Choose R or Python Version…** |
 | Choose which agents may work | **Connect Agents…** |
@@ -927,6 +1098,7 @@ Some keys have names here: Period is the full stop, Equals is `=`, Minus is `-`,
 | Show Next Tab | Ctrl+Tab | Ctrl+Tab |
 | Show Previous Tab | Ctrl+Shift+Tab | Ctrl+Shift+Tab |
 | Close Tab | Ctrl+W | Cmd+W |
+| Read or Write This Page | Ctrl+Shift+E | Shift+Cmd+E |
 | Show One or Two Pages | Ctrl+Backslash | Cmd+Backslash |
 | Go to the Other Page | Ctrl+Shift+Backslash | Shift+Cmd+Backslash |
 | Go Back to Where I Was | Alt+Left | Ctrl+Minus |
@@ -940,6 +1112,8 @@ Some keys have names here: Period is the full stop, Equals is `=`, Minus is `-`,
 | New Project from GitHub… | – | – |
 | Open Folder… | Ctrl+Shift+O | Shift+Cmd+O |
 | Open Folder on a Server… | – | – |
+| Upload Files… | – | – |
+| Download… | – | – |
 | Close Folder | Ctrl+Shift+W | Shift+Cmd+W |
 | Show Next Project | Ctrl+Shift+PageDown | Shift+Cmd+PageDown |
 | Show Previous Project | Ctrl+Shift+PageUp | Shift+Cmd+PageUp |
@@ -1024,7 +1198,16 @@ Some keys have names here: Period is the full stop, Equals is `=`, Minus is `-`,
 | Ask an Agent… | Ctrl+L | Cmd+L |
 | Review Changes | Ctrl+R | Cmd+R |
 | Connect Agents… | – | – |
+| Connect Microsoft Foundry… | – | – |
+| Let Agents Use This Project: On or Off | – | – |
 | What Left This Computer… | – | – |
+
+### Servers and GitHub
+
+| Command | Windows and Linux | Mac |
+|---|---|---|
+| Connect Servers… | – | – |
+| Connect GitHub… | – | – |
 
 ### Panes and terminals
 
@@ -1047,6 +1230,7 @@ Some keys have names here: Period is the full stop, Equals is `=`, Minus is `-`,
 |---|---|---|
 | New Request… | – | – |
 | New Task… | Ctrl+T | Cmd+T |
+| Plan with an Agent… | – | – |
 | New Note… | Ctrl+Shift+N | Shift+Cmd+N |
 | Add Projects to Memory Alpha… | – | – |
 | Add Projects from Azure DevOps, TeamDynamix or Wrike… | – | – |
@@ -1076,6 +1260,7 @@ Some keys have names here: Period is the full stop, Equals is `=`, Minus is `-`,
 | Match the System Appearance | – | – |
 | Turn Animations On or Off | – | – |
 | Reopen Files with Their Project: On or Off | – | – |
+| Open Markdown as a Finished Page: On or Off | – | – |
 
 Keys that work in some places only:
 
@@ -1083,6 +1268,8 @@ Keys that work in some places only:
 |---|---|---|---|
 | Everywhere | Ctrl+1 to Ctrl+9 | Cmd+1 to Cmd+9 | Go to an open project, by the place of its tab |
 | On a page | Ctrl+Z | Cmd+Z | Take back the last change |
+| On a finished page | Arrows, Space, Home and End | Arrows, Space, Home and End | Move through it |
+| On a finished page | Tab, then Enter | Tab, then Enter | Go to the next link, and follow it |
 | In code | Ctrl+/ | Cmd+/ | Turn lines into a comment, and back |
 | In code | Ctrl+click | Cmd+click | Go to where a name is written |
 | On **Board**, **Git** and other pages | Esc | Esc | Close the page |
@@ -1120,10 +1307,11 @@ Chevron is new. These parts pass their tests, but only with pretend programs and
 | Part | What is missing |
 |---|---|
 | Agents in the window | A whole task with a real account of Claude Code or GitHub Copilot |
+| Microsoft Foundry | A real resource, and Claude Code without a key |
 | Publishing | A real server with Posit Connect |
-| GitHub | Signing in, and sending to the real github.com |
+| GitHub | Signing in, connecting with a key, and sending to the real github.com or a GitHub Enterprise |
 | Azure DevOps, TeamDynamix and Wrike | A real account of any of the three |
-| Folders on a server | A real server |
+| Folders on a server | Agents, the board, Git, uploads and downloads on a real server |
 | Maps | Windows, and folders on a server |
 | The audit log | Windows and Linux |
 | Tests that are kept in | Macs before macOS 27. Windows and Linux can't do this yet. |
@@ -1153,7 +1341,11 @@ Look for the message, or for what you see. If it isn't here, ask an agent in Che
 | A window says that a file “changed on disk” | Another program saved the file after you opened it. Select **Keep My Version** or **Use the One on Disk**. |
 | Chevron or the computer stopped before you saved | Start Chevron again. It brings your text back. |
 | The files or the agents are gone from the window | Press Ctrl+B (Cmd+B on a Mac) for the files, and Ctrl+J (Cmd+J) for the agents. |
+| You type in a README or a note, and nothing happens | It is open for reading. Select **Write** at the top of the page. |
+| “Picture: … (it is not there)” on a page | The picture was moved or renamed. Select **Write** and correct its name, or put the picture back. |
 | “The audit log cannot be written now” | Read the reason in the same line. Often the disk is full. Leave Chevron open until you have solved it, because it adds what happened in the meantime. |
+| “Your account may not write there” during an upload | Choose another folder, or ask the people who look after the server. |
+| An upload or a download stopped in the middle | Start it again. Files that arrived are complete, and nothing half-finished stays. |
 
 ### Agents
 
@@ -1162,6 +1354,8 @@ Look for the message, or for what you see. If it isn't here, ask an agent in Che
 | There is no field to write to an agent | Press Ctrl+L (Cmd+L on a Mac). If no agent is switched on, the window **Connect Agents** opens. Turn on the switch under **In this window**. The button **Connect** further down is only for agents that you start in a terminal or in another editor. |
 | “Claude Code is not signed in, or its sign-in has ended” | Copy the command below that sentence into a terminal and press Enter. Sign in on the page that opens. Then ask again. |
 | “Claude Code ended without saying why” | Ask again. Chevron starts it anew and tells it what was said before. |
+| “… did not let Claude Code in”, with Microsoft Foundry | The key has changed or ended. Open **Connect Microsoft Foundry…** and paste the new one. |
+| “… has no deployment that Claude Code can use” | Compare the name in **Connect Microsoft Foundry…** with the list of deployments in the portal. |
 | Copilot answers, but it doesn't see your project | Ask the administrators of your organization to turn on the policies “Copilot CLI” and “MCP servers in Copilot”. |
 | Tests fail on a Mac with “Operation not permitted” or “cannot be opened” | The tests want something outside of the copy. Read what the agent wrote. If you trust it, select **Give Them Access**. |
 | An agent in a terminal needs you, but the dot on its tab isn't amber | Chevron only notices if the agent rings the bell of the terminal. Look for “bell” or “notifications” in the agent's own settings. |
@@ -1170,6 +1364,7 @@ Look for the message, or for what you see. If it isn't here, ask an agent in Che
 
 | What you see | What to do |
 |---|---|
+| “Code Help Can't Read This Project” below a page | Select **App** on the left, then **Check**. It shows the reason, often a mistake in `Cargo.toml`. Then select the words below the page to try again. |
 | “Something has changed since these tests ran” on the page **App** | The code or the numbers of R are newer than the tests. Select **Check** again. |
 | A table under **Shared Data** has a red sentence | The file is missing, or it has other columns than its description. Ask whoever keeps the file, or correct the description. |
 
@@ -1179,7 +1374,11 @@ Look for the message, or for what you see. If it isn't here, ask an agent in Che
 |---|---|
 | “The rules do not work” on the page with requests | Read the sentence below it. Often a package for R is missing, or the folder was moved. Then select **Try Again**. |
 | A script no longer finds its key on a Mac or on Linux | Chevron forgets keys when you close it. Select **Integrations** and type the key again. |
+| “The key for Microsoft Foundry is not here any more” | On a Mac and on Linux, Chevron forgets keys when you close it. Open **Connect Microsoft Foundry…** and paste the key again. |
+| The server “could not sign in” during a pull or a push | Follow the steps under [How to connect GitHub with a key](#how-to-connect-github-with-a-key). Then Chevron uses the key of this computer for projects on a server, too. |
 | “This project starts programs of its own” on the page **Git** | Read the list. If you know where the project comes from, select **Use Git Here**. |
+| “… does not know the key of this computer yet” | Follow the steps under [How to connect GitHub with a key](#how-to-connect-github-with-a-key) from **Copy** on. The page for keys must be the one of the same server. |
+| “… did not answer the way GitHub does, or your network does not let SSH through” | Ask your administrators whether SSH is open on that server. Until then, Git signs you in through its own window. |
 | A push is refused | Select **Pull** first. If the main version is protected, use [a branch and a pull request](#when-the-main-version-is-protected). |
 
 ## What the words mean
@@ -1195,6 +1394,7 @@ Look for the message, or for what you see. If it isn't here, ask an agent in Che
 - **Core**: the part of a scientific app that calculates, and nothing else
 - **Epic**: a part of a project that takes several tasks
 - **Layer**: one file or table on a map, such as the districts. Several lie on top of each other.
+- **Markdown**: a way to write text with headings, lists and links that every program can open
 - **Memory Alpha**: the search across all your projects and notes
 - **Milestone**: a result that people can use, often with a date
 - **Project**: a folder with everything that belongs together: code, data, results and texts

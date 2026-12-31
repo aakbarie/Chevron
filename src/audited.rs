@@ -13,19 +13,22 @@ use dataflow::Flow;
 use eframe::egui::Context;
 use serde_json::{Value, json};
 
-use crate::agent::{Entry as Said, Kind, Message, compare};
+use crate::agent::{Entry as Said, Kind, Message, Who, compare};
 use crate::app::{App, Command, Event, Purpose};
 use crate::audit::{Book, Checked, Found, Log, Note, Outcome, Question, Sort, how_many};
 use crate::board::Item;
 use crate::connect::State as LinkState;
 use crate::explorer::{Done, Preview, name_of};
+use crate::folder::Folder;
+use crate::foundry::{self, Foundry};
 use crate::history::{self, Decision};
 use crate::mail::{Letter, What};
 use crate::machine::{Fault, Machine};
 use crate::repo::Act;
 use crate::requests::Work;
-use crate::session::{Output, Scope, State as RunState};
-use crate::{a2a, chain, checks, errand, guide, help, integrations, maps, repo, search, server, services, source};
+use crate::session::{Output, STOPPED, Scope, State as RunState, gone};
+use crate::steady::State as LineState;
+use crate::{a2a, chain, checks, errand, guide, help, hub, integrations, maps, repo, search, server, services, source, transfer};
 
 /// How many entries the page shows at first, and how many more each time.
 pub const PIECE: usize = 300;
@@ -198,7 +201,7 @@ impl App {
     pub fn note(&self, sort: Sort, what: impl Into<String>) -> Note {
         let note = Note::new(sort, what);
         match &self.workspace {
-            Some(w) => note.of(&w.root).on(&w.machine),
+            Some(w) => note.of(Folder::from(w).key()).on(&w.machine),
             None => note,
         }
     }
@@ -219,7 +222,7 @@ impl App {
         match event {
             Event::Folder { machine, result } => {
                 let root = result.as_deref().unwrap_or_default();
-                vec![Note::new(Sort::Program, "Opened a project").about(name_of(root)).of(root).on(machine).ended(Outcome::of(result))]
+                vec![Note::new(Sort::Program, "Opened a project").about(name_of(root)).of(Folder::new(machine.clone(), root.to_owned()).key()).on(machine).ended(Outcome::of(result))]
             }
             Event::Started { draft, result } => {
                 let root = result.as_deref().unwrap_or_default();
@@ -245,6 +248,11 @@ impl App {
                 Preview::Folder(..) | Preview::Nothing(_) => nothing(),
             },
             Event::Picture { path, result } => vec![self.note(Sort::Files, "Opened a picture").about(path).file(path).ended(Outcome::of(result))],
+            // One that is missing is looked for again and again, and nobody has seen it.
+            Event::Hung { doc, file, result } => match self.docs.iter().find(|d| d.id == *doc) {
+                Some(page) if result.is_ok() => vec![self.note(Sort::Files, "Showed a picture on a page").about(page.path.clone().unwrap_or_else(|| page.title())).on(&page.machine).with("picture", file.as_str())],
+                _ => nothing(),
+            },
             Event::Worked { undo, done, error, .. } => self.worked(*undo, done.as_ref(), error.as_deref()),
             Event::Noted { name, body, result } => vec![Note::new(Sort::Files, "Wrote a note").about(result.as_deref().unwrap_or(name)).text("text", body).ended(ended(result))],
             Event::Shared(result) => vec![self.note(Sort::Files, "Shared the project with the team").about(result.as_deref().unwrap_or_default()).ended(Outcome::of(result))],
@@ -274,6 +282,8 @@ impl App {
                 guide::Happened::Exported(result) => vec![self.note(Sort::Files, "Saved the guide as a web page").about(result.as_deref().unwrap_or_default()).ended(Outcome::of(result))],
                 guide::Happened::Seen(_) | guide::Happened::Listed(false) | guide::Happened::Chosen { .. } => nothing(),
             },
+
+            Event::Transfer(what) => self.transferred(what),
 
             // ---- Code
             Event::Help(what) => match what {
@@ -313,6 +323,11 @@ impl App {
                 vec![Note::new(Sort::Agents, if on == result.is_ok() { "Connected an agent" } else { "Disconnected an agent" }).about(client.name()).ended(Outcome::of(result))]
             }
             Event::Errand(what) => self.told_by_errands(what),
+            Event::Unopened(letter, why) => vec![Note::new(Sort::Agents, "Kept a proposal for later").about(letter.what.name()).of(&letter.root).with("agent", letter.agent.as_str()).ended(Outcome::Failed(why.clone()))],
+            // If this does not work, the agent is not asked, and that is written down there.
+            Event::Primed { .. } => nothing(),
+            // What it proposes is written down by the agent's side of this.
+            Event::PlannerDone { .. } => nothing(),
 
             // ---- Git
             Event::Git(what) => match what {
@@ -328,6 +343,10 @@ impl App {
                 Ok(None) => nothing(),
                 Ok(Some(text)) => vec![Note::new(Sort::Plans, "Changed the board").about(text).of(&self.planning.root)],
                 Err(_) => vec![Note::new(Sort::Plans, "Changed the board").of(&self.planning.root).ended(Outcome::of(result))],
+            },
+            Event::SpecMade { path, line, trouble } => match trouble {
+                None if line.is_none() => nothing(),
+                trouble => vec![Note::new(Sort::Plans, "Started a specification").about(path).of(&self.planning.root).ended(trouble.clone().map_or(Outcome::Done, Outcome::Failed))],
             },
             Event::Moved(result) => match result {
                 Ok(()) => nothing(),
@@ -369,8 +388,17 @@ impl App {
             },
             Event::Server(what) => match what {
                 server::Happened::Connected { spot, result, .. } => vec![Note::new(Sort::Program, "Connected to another computer").about(&spot.host).with("folder", spot.folder.as_str()).ended(Outcome::of(&result.as_ref().map(drop)))],
+                server::Happened::Held { number, state } => self.held(*number, state),
                 server::Happened::Asked(_) | server::Happened::Withdrawn { .. } | server::Happened::News(_) => nothing(),
             },
+            Event::Hub(what) => match what {
+                // The user has given up in the meantime, so nothing comes of it.
+                hub::Happened::Greeted { ticket, .. } if !self.hubs.waits_for(*ticket) => nothing(),
+                hub::Happened::Greeted { hub, result, .. } => vec![Note::new(Sort::Settings, "Connected GitHub with a key").about(&hub.host).with("as", result.as_deref().ok()).ended(Outcome::of(result))],
+                hub::Happened::KeyMade(result) => vec![Note::new(Sort::Settings, "Made a key for SSH").ended(Outcome::of(result))],
+            },
+            // It only counts once the key is in its place. `witness_foundry` writes that down.
+            Event::Foundry(_) => nothing(),
             Event::Deployed => {
                 let Some(deploy) = &self.deploy else { return nothing() };
                 let end = deploy.running.as_ref().and_then(|p| p.lock().ok()?.end.clone());
@@ -440,6 +468,41 @@ impl App {
         }
         let note = self.note(Sort::Files, what).about(about.unwrap_or_default()).list("files", files).with("took back what was done before", undo.then_some(true));
         vec![note.ended(error.map_or(Outcome::Done, |e| Outcome::Failed(e.into())))]
+    }
+
+    fn transferred(&self, what: &transfer::Happened) -> Vec<Note> {
+        let ended = |result: &Result<transfer::Arrived, String>| match result {
+            Err(why) if why == transfer::STOPPED => Outcome::Refused("It was stopped. Files that were there by then stay there.".into()),
+            result => Outcome::of(result),
+        };
+        let note = |what: &str, place: &Folder, path: &str| Note::new(Sort::Files, what).about(if path.is_empty() { place.root.clone() } else { place.path(path) }).of(place.key()).on(&place.machine);
+        let left = |arrived: Option<&transfer::Arrived>| arrived.into_iter().flat_map(|a| &a.left).map(|(name, why)| format!("{name}: {why}")).collect::<Vec<_>>();
+        match what {
+            transfer::Happened::Uploaded { place, folder, result } => {
+                let arrived = result.as_ref().ok();
+                vec![note("Uploaded files", place, folder).with("result", arrived.map(|a| a.text.clone())).list("not uploaded", left(arrived)).ended(ended(result))]
+            }
+            transfer::Happened::Downloaded { place, path, result } => {
+                let arrived = result.as_ref().ok();
+                vec![note("Downloaded files", place, path).with("to", arrived.and_then(|a| a.show.clone())).list("not downloaded", left(arrived)).ended(ended(result))]
+            }
+            // Without a reason, the user only has to decide about files that are there already.
+            transfer::Happened::Back(upload) => upload.trouble.iter().map(|why| note("Uploaded files", &upload.place, &upload.folder).ended(Outcome::Failed(why.clone()))).collect(),
+            // The user is still looking at what would go.
+            transfer::Happened::Packed { .. } => Vec::new(),
+        }
+    }
+
+    /// Chevron looks after some connections all the time. Only what is different from before is worth an entry.
+    fn held(&self, number: u64, state: &LineState) -> Vec<Note> {
+        let Some(line) = self.line_with(number).filter(|l| l.state != *state) else { return Vec::new() };
+        let note = |what: &str| Note::new(Sort::Program, what).about(&line.host).with("stays connected", true);
+        match state {
+            LineState::On => vec![note("Connected to another computer")],
+            LineState::Needs(why) => vec![note("Connected to another computer").ended(Outcome::Failed(why.clone()))],
+            LineState::Away(why) if line.state == LineState::On => vec![note("Lost the connection to another computer").ended(Outcome::Failed(why.clone()))],
+            LineState::Away(_) | LineState::Connecting => Vec::new(),
+        }
     }
 
     fn did(&self, root: &str, act: Act, commit: Option<&str>, result: &Result<String, String>) -> Note {
@@ -517,7 +580,8 @@ impl App {
             checks::State::Copying | checks::State::Running | checks::State::Comparing => return Vec::new(),
             checks::State::Done => Outcome::Done,
             checks::State::Stopped => Outcome::Refused("Stopped".into()),
-            checks::State::Failed(why) => Outcome::Failed(why.clone()),
+            // The reason is what the tests or a compiler printed, and that may hold data.
+            checks::State::Failed(_) => Outcome::Failed("The tests could not run.".into()),
         };
         let Some(task) = self.agents.tasks.iter().find(|t| t.id == id) else { return Vec::new() };
         let tests = task.checks.tests.as_ref().map(|t| t.all.as_slice()).unwrap_or_default();
@@ -548,7 +612,8 @@ impl App {
     pub fn follow_runs(&mut self) {
         let mut notes = Vec::new();
         for session in &mut self.sessions {
-            let (language, program, folder) = (session.language.name(), session.program.clone(), session.folder.clone());
+            let machine = session.remote.clone().map_or(Machine::Local, Machine::Ssh);
+            let (language, program, folder) = (session.language.name(), session.program.clone(), Folder::new(machine, session.folder.clone()).key());
             let host = session.host().map(str::to_owned);
             let last: Vec<u64> = session.runs.iter().map(crate::session::Run::id).collect();
             for (at, run) in session.runs.iter_mut().enumerate() {
@@ -569,14 +634,18 @@ impl App {
                     notes.push(about("Ran code").with("scope", scope).with("line", run.code.line + 1).text("code", &run.code.text).ended(Outcome::Started));
                 }
                 if run.state == RunState::Done && !run.begun {
-                    // Chevron says why, in place of what the code would have printed.
-                    let why = run.output.iter().rev().find_map(|o| if let Output::Note(t) | Output::Error(t) = o { Some(t.trim().to_owned()) } else { None });
+                    // Chevron says why, in place of what the code would have printed. Something that an earlier run
+                    // printed too late may follow.
+                    let why = run.output.iter().find_map(|o| if let Output::Note(t) | Output::Error(t) = o { Some(t.trim().to_owned()) } else { None });
                     notes.push(about("Did not run code").with("line", run.code.line + 1).text("code", &run.code.text).ended(Outcome::Refused(why.unwrap_or_default())));
                 } else if run.state == RunState::Done && !last[at + 1..].contains(&run.id()) {
                     let error = run.output.iter().rev().find_map(|o| if let Output::Error(e) = o { Some(e.trim().to_owned()) } else { None });
                     let pictures = run.output.iter().filter(|o| matches!(o, Output::Picture(_))).count();
                     notes.push(about("Finished code").with("plots", Some(pictures).filter(|n| *n > 0)).ended(match error {
-                        Some(error) => Outcome::Failed(error),
+                        // An error is what code prints, too: it may quote a row of a table. Only what Chevron says is kept.
+                        Some(error) if error == STOPPED => Outcome::Refused("It was stopped.".into()),
+                        Some(error) if error == gone(language) => Outcome::Failed(error),
+                        Some(_) => Outcome::Failed("The code ended with an error.".into()),
                         None if run.cut => Outcome::Refused("It was stopped.".into()),
                         None => Outcome::Done,
                     }));
@@ -611,7 +680,24 @@ impl App {
     /// The user has asked an agent something, and this is what it gets.
     pub fn witness_question(&self, id: u64, text: &str, context: Vec<String>) {
         let Some(task) = self.agents.tasks.iter().find(|t| t.id == id) else { return };
-        self.record(Note::new(Sort::Agents, "Asked an agent").about(&task.title).of(&task.root).with("agent", task.who.name()).with("task", task.card.as_deref()).with("conversation", id).text("question", text).list("from Memory Alpha", context));
+        let models = if let Who::Inside(agent) = &task.who { self.foundry_for(*agent).map(|f| format!("{} in {} ({})", f.for_agent(*agent).unwrap_or_default(), foundry::NAME, f.resource)) } else { None };
+        self.record(Note::new(Sort::Agents, "Asked an agent").about(&task.title).of(&task.root).with("agent", task.who.name()).with("task", task.card.as_deref()).with("conversation", id).with("models from", models).text("question", text).list("from Memory Alpha", context));
+    }
+
+    /// The question stays here, for example because the user does not let agents use the project.
+    pub fn witness_no_question(&self, id: u64, why: &str) {
+        let Some(task) = self.agents.tasks.iter().find(|t| t.id == id) else { return };
+        self.record(Note::new(Sort::Agents, "Did not ask an agent").about(&task.title).of(&task.root).with("agent", task.who.name()).with("conversation", id).ended(Outcome::Refused(why.to_owned())));
+    }
+
+    /// An agent has made a newer plan, so nobody has to decide about this one.
+    pub fn witness_replaced(&self, letter: &Letter) {
+        self.record(Note::new(Sort::Agents, "Did not take what an agent proposed").about(letter.what.name()).of(&letter.root).with("agent", letter.agent.as_str()).with("kind", "a plan").ended(Outcome::Refused("A newer plan took its place.".into())));
+    }
+
+    /// What came of the wish to use models from there. The key is nobody's business.
+    pub fn witness_foundry(&self, foundry: &Foundry, result: &Result<(), String>) {
+        self.record(Note::new(Sort::Settings, format!("Connected {}", foundry::NAME)).about(&foundry.resource).list("for", foundry.agents().into_iter().map(str::to_owned)).ended(Outcome::of(result)));
     }
 
     /// Write down what an agent in the window says. It arrives in many small pieces, so its answer waits until it is done.
@@ -664,7 +750,7 @@ impl App {
 
     /// What the page is about at the moment.
     pub fn log_question(&self) -> Question {
-        let project = self.workspace.as_ref().filter(|_| self.audit.only_here).map(|w| w.root.clone());
+        let project = self.workspace.as_ref().filter(|_| self.audit.only_here).map(|w| Folder::from(w).key());
         let since = self.audit.days.before().and_then(|n| Local::now().date_naive().checked_sub_days(Days::new(n)));
         Question { words: self.audit.query.trim().to_owned(), sort: self.audit.sort, project, since }
     }
@@ -770,7 +856,7 @@ pub fn used_tool(agent: &str, root: &str, tool: &str, given: &Value, answer: Opt
         Some(answer) => Outcome::of(answer),
     };
     let texts: Vec<(&str, &str)> = given.as_object().into_iter().flatten().filter_map(|(k, v)| Some((k.as_str(), v.as_str()?))).collect();
-    let file = texts.iter().find(|(k, _)| ["path", "query", "key", "title", "question"].contains(k)).map_or("", |t| t.1);
+    let file = ["path", "query", "key", "title", "question", "task"].iter().find_map(|k| Some(texts.iter().find(|t| t.0 == *k)?.1)).unwrap_or_default();
     let note = Note::new(Sort::Agents, format!("Used the tool {}", tool.chars().take(60).collect::<String>())).by(agent).about(file).of(root).with("bytes in the answer", bytes);
     // A long text is cut like all others.
     let whole = given.to_string();

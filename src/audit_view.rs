@@ -76,7 +76,7 @@ fn welcome(ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) {
         ui.add_space(24.0);
         for (name, text) in [
             ("Written down", "Files that you open, save, move or share, and a checksum of what you opened and saved. Code that you run, and whether it worked. What agents are asked, answer, do and propose, and what you decide. What leaves this computer. Commits, boards, settings and commands."),
-            ("Not written down", "What you type in a terminal. What code prints, and which files it reads by itself. Passwords and keys."),
+            ("Not written down", "What you type in a terminal. What code prints, also in errors, and which files it reads by itself. Passwords and keys."),
             ("Where it is", "In a database on this computer. Nothing is sent anywhere. The code and the questions themselves are in it, so whoever can open your files here can read them."),
             ("Changes", "Chevron only adds entries, and never changes or deletes one. If somebody else does, Check for Changes finds it."),
         ] {

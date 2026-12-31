@@ -36,6 +36,8 @@ pub fn sheet(app: &mut App, ui: &mut Ui, look: &Look, door: &mut Door) -> Reacti
                     if quiet(ui, look, &name).clicked() {
                         door.folder = app.folder_on(&name);
                         door.host = name;
+                        // This one has its own answer.
+                        door.stay = None;
                     }
                 }
             });
@@ -43,6 +45,14 @@ pub fn sheet(app: &mut App, ui: &mut Ui, look: &Look, door: &mut Door) -> Reacti
         ui.add_space(6.0);
         small(ui, "Folder", look.soft);
         let folder = field(ui, look, "server folder", &mut door.folder, "~");
+        ui.add_space(8.0);
+        let stays = door.stay.unwrap_or_else(|| app.stays_connected(door.host.trim()));
+        let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+        theme::write(ui.painter(), line.left_center(), "Stay connected", theme::body(13.5), look.text, line.width() - 50.0);
+        if theme::switch(ui, pos2(line.right() - 19.0, line.center().y), stays, "Stay connected").clicked() {
+            door.stay = Some(!stays);
+        }
+        small(ui, "Chevron connects by itself when it starts, and again after a break. Projects that were open there come back.", look.soft);
         enter = (host.lost_focus() || folder.lost_focus()) && ui.input(|i| i.key_pressed(Key::Enter));
         if !enter && ui.memory(|m| m.focused().is_none()) {
             if door.host.is_empty() { host.request_focus() } else { folder.request_focus() }
@@ -91,6 +101,7 @@ pub fn save_there(app: &mut App, ui: &mut Ui, look: &Look, id: u64, path: &mut S
 
 /// What `ssh` wants to know. It comes before everything else.
 pub fn question(app: &mut App, ctx: &Context) {
+    let long = app.servers.questions.first().is_some_and(|q| app.is_needed_again(&q.process));
     let Some(asked) = app.servers.questions.first_mut() else { return };
     let look = theme::look(ctx);
     let mut out: Option<Option<String>> = None;
@@ -103,6 +114,8 @@ pub fn question(app: &mut App, ctx: &Context) {
         let (title, about, yes) = match asked.kind {
             Asks::Stranger => ("Do You Trust This Server?", "This computer has not connected to it before. Compare the fingerprint with the one that the people who run the server give you.", "Trust and Connect"),
             Asks::Agree => ("Allow This?", "", "Allow"),
+            Asks::Secret if said.contains("again") && asked.is_for_new_key() => ("Repeat the Passphrase", "", "Continue"),
+            Asks::Secret if asked.is_for_new_key() => ("Choose a Passphrase", "It protects the new key if somebody gets hold of this computer. You can leave it empty.", "Continue"),
             Asks::Secret if said.contains("passphrase") => ("Passphrase for Your Key", "", "Continue"),
             Asks::Secret if said.contains("password") => ("Your Password on the Server", "", "Continue"),
             Asks::Secret => ("The Server Asks", "", "Continue"),
@@ -134,7 +147,7 @@ pub fn question(app: &mut App, ctx: &Context) {
             if asked.lasts() {
                 ui.add_space(8.0);
                 let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
-                let label = "Remember it until the folder is closed";
+                let label = if long { "Remember it until Chevron is closed" } else { "Remember it until the folder is closed" };
                 theme::write(ui.painter(), line.left_center(), label, theme::body(13.5), look.text, line.width() - 50.0);
                 if theme::switch(ui, pos2(line.right() - 19.0, line.center().y), asked.keep, label).clicked() {
                     asked.keep ^= true;
@@ -143,7 +156,7 @@ pub fn question(app: &mut App, ctx: &Context) {
             }
             answer.clone_from(&asked.typed);
         }
-        let ready = asked.kind != Asks::Secret || !asked.typed.is_empty();
+        let ready = asked.kind != Asks::Secret || !asked.typed.is_empty() || asked.is_for_new_key();
         ui.add_space(18.0);
         ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
             if ui.add_enabled_ui(ready, |ui| button(ui, yes, Kind::Main)).inner.clicked() || enter && ready {

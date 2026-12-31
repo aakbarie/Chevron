@@ -18,7 +18,7 @@ use eframe::egui::{
 use crate::app::App;
 use crate::terminal::{Size, Terminal, key_code, mouse_code};
 use crate::theme::{self, Look};
-use crate::view::{Action, quiet, row};
+use crate::view::{Action, context_menu, quiet, row};
 
 /// Text that is harder to read than this gets another shade.
 const LEAST_CONTRAST: f32 = 3.2;
@@ -218,7 +218,7 @@ fn menu(response: &egui::Response, terminal: &mut Terminal, actions: &mut Vec<Ac
         return;
     }
     let number = terminal.id;
-    response.context_menu(|ui| {
+    context_menu(&response, |ui| {
         let selected = terminal.selected();
         if ui.add_enabled(selected.is_some(), egui::Button::new("Copy")).clicked()
             && let Some(text) = selected

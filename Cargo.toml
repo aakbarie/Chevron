@@ -13,6 +13,8 @@ eframe = { version = "0.38.1", default-features = false, features = ["accesskit"
 # Ticks and warning signs in the colour of the text. eframe has no switch for them.
 egui = { version = "0.38.1", default-features = false, features = ["monochrome_emoji_fonts"] }
 getrandom = "0.4.4"
+# Pictures on pages. The window brings this library along anyway.
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "gif", "webp"] }
 png = "0.18"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["raw_value"] }

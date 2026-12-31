@@ -30,26 +30,28 @@ pub enum Kind {
     Repository,
     /// A service with plans, such as Azure DevOps.
     Planner,
+    /// This computer, for files that come from another one over SSH.
+    Here,
 }
 
 impl Kind {
-    pub const ALL: [Self; 6] = [Self::Agent, Self::Team, Self::Server, Self::Remote, Self::Repository, Self::Planner];
+    pub const ALL: [Self; 7] = [Self::Agent, Self::Team, Self::Server, Self::Remote, Self::Repository, Self::Planner, Self::Here];
 
     /// What a file with rules calls it.
     fn key(self) -> &'static str {
-        ["agents", "team", "connect", "ssh", "github", "plans"][self as usize]
+        ["agents", "team", "connect", "ssh", "github", "plans", "downloads"][self as usize]
     }
 
     /// Everything of this kind, as in “sent to agents”.
     pub fn plural(self) -> &'static str {
-        ["agents", "the team's folder", "app servers", "other computers", "GitHub", "services with plans"][self as usize]
+        ["agents", "the team's folder", "app servers", "other computers", "GitHub", "services with plans", "this computer"][self as usize]
     }
 }
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Rules {
-    code: [Answer; 6],
-    data: [Answer; 6],
+    code: [Answer; Kind::ALL.len()],
+    data: [Answer; Kind::ALL.len()],
     /// Why the rules from outside could not be understood. Nothing leaves until they can be.
     pub broken: Option<String>,
 }
@@ -57,14 +59,14 @@ pub struct Rules {
 impl Default for Rules {
     fn default() -> Self {
         // In the order of `Kind`.
-        Self { code: [Answer::Yes; 6], data: [Answer::Never, Answer::Ask, Answer::Ask, Answer::Ask, Answer::Ask, Answer::Never], broken: None }
+        Self { code: [Answer::Yes; _], data: [Answer::Never, Answer::Ask, Answer::Ask, Answer::Ask, Answer::Ask, Answer::Never, Answer::Ask], broken: None }
     }
 }
 
 impl Rules {
     /// Rules that could not even be read. Nothing leaves.
     pub fn unreadable(why: impl Into<String>) -> Self {
-        Self { code: [Answer::Never; 6], data: [Answer::Never; 6], broken: Some(why.into()) }
+        Self { code: [Answer::Never; _], data: [Answer::Never; _], broken: Some(why.into()) }
     }
 
     /// Add rules from outside, such as `{"agents": "never", "connect": {"data": "never"}}`.
@@ -124,7 +126,7 @@ mod tests {
     #[test]
     fn data_never_goes_to_agents_and_secrets_never_go_anywhere() {
         // Whatever anybody writes into a file with rules.
-        for given in [json!({}), json!({"agents": "yes", "team": "yes", "connect": "yes", "ssh": "yes", "github": "yes"}), json!({"agents": {"data": "yes"}})] {
+        for given in [json!({}), json!({"agents": "yes", "team": "yes", "connect": "yes", "ssh": "yes", "github": "yes", "downloads": "yes"}), json!({"agents": {"data": "yes"}})] {
             let rules = Rules::default().stricter(&given);
             assert_eq!(rules.broken, None);
             assert_eq!(rules.answer(Kind::Agent, Sort::Data), Answer::Never);
@@ -146,6 +148,8 @@ mod tests {
         assert_eq!(rules.answer(Kind::Server, Sort::Code), Answer::Yes);
         assert_eq!(rules.answer(Kind::Remote, Sort::Code), Answer::Ask);
         assert_eq!(rules.answer(Kind::Team, Sort::Data), Answer::Ask);
+        assert_eq!(rules.answer(Kind::Here, Sort::Data), Answer::Ask);
+        assert_eq!(Rules::default().stricter(&json!({"downloads": {"data": "never"}})).answer(Kind::Here, Sort::Data), Answer::Never);
     }
 
     #[test]

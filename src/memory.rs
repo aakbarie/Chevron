@@ -109,6 +109,10 @@ fn stem(name: &str) -> &str {
 }
 
 pub fn same_path(a: &str, b: &str) -> bool {
+    // On a server, capital letters make a difference.
+    if crate::folder::is_far(a) || crate::folder::is_far(b) {
+        return a.trim_end_matches('/') == b.trim_end_matches('/');
+    }
     let (a, b) = (a.trim_end_matches(['/', '\\']), b.trim_end_matches(['/', '\\']));
     if cfg!(windows) { a.replace('/', "\\").eq_ignore_ascii_case(&b.replace('/', "\\")) } else { a == b }
 }

@@ -20,7 +20,9 @@ use serde_json::{Value, json};
 
 use crate::agent::{Agent, Message};
 use crate::explorer::name_of;
+use crate::foundry::Foundry;
 use crate::machine::hidden;
+use crate::relay::Door;
 
 /// Tells Chevron's server for agents which task it works for.
 pub const TASK: &str = "CHEVRON_TASK";
@@ -138,10 +140,16 @@ pub struct Worker {
     said: bool,
     /// Its line of its own is broken, and it already said so.
     slow: bool,
+    /// Why its models are out of reach. It says so before the question ends.
+    refused: Option<String>,
     next: u64,
     ended: bool,
     /// Since when it has nothing to do.
     pub idle: Instant,
+    /// How it reaches a project on a server.
+    pub door: Option<Door>,
+    /// Where its models are, if that is not the user's own account.
+    pub foundry: Option<Foundry>,
 }
 
 fn hold<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -257,9 +265,12 @@ impl Worker {
             stopping: None,
             said: false,
             slow: false,
+            refused: None,
             next: 2,
             ended: false,
             idle: Instant::now(),
+            door: None,
+            foundry: None,
         };
         if hello {
             let client = json!({ "name": "chevron", "title": "Chevron", "version": env!("CARGO_PKG_VERSION") });
@@ -278,6 +289,10 @@ impl Worker {
 
     fn request(&self, id: u64, method: &str, params: Value) {
         self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+    }
+
+    pub fn agent(&self) -> Agent {
+        self.agent
     }
 
     pub fn has_ended(&self) -> bool {
@@ -381,6 +396,9 @@ impl Worker {
     /// An error in words that help.
     fn reason(&self, said: &str) -> String {
         let said: String = said.trim().chars().take(600).collect();
+        if let Some(foundry) = &self.foundry {
+            return foundry.explain(self.agent, &said).unwrap_or_else(|| format!("{} says: {said}", self.agent.name()));
+        }
         let low = said.to_lowercase();
         let signed_out = ["not logged in", "/login", "authentication required", "not authenticated", "not signed in", "invalid api key", "oauth token", "oauth session", "failed to authenticate"];
         if signed_out.iter().any(|w| low.contains(w)) {
@@ -427,6 +445,12 @@ impl Worker {
         }
     }
 
+    fn wait_for_service(&mut self, out: &mut Vec<Message>) {
+        if !std::mem::replace(&mut self.slow, true) {
+            self.step("The service does not answer. Trying again.".into(), out);
+        }
+    }
+
     // ---- Claude Code
 
     fn hear_claude(&mut self, m: &Value, out: &mut Vec<Message>) {
@@ -441,10 +465,14 @@ impl Worker {
                     self.step("Chevron's tools did not start, so it cannot see the project".into(), out);
                 }
             }
-            ("system", "api_retry") if !self.slow => {
-                self.slow = true;
-                self.step("The service does not answer. Trying again.".into(), out);
+            // Nobody lets it in the next time either, and it would go on trying for minutes.
+            ("system", "api_retry") if self.asking && self.foundry.is_some() && (matches!(m["error_status"].as_u64(), Some(401 | 403)) || m["error"] == "authentication_failed") => {
+                let why = self.reason(&format!("Not let in ({})", m["error_status"].as_u64().unwrap_or(401)));
+                self.finish(Some(why), out);
+                self.ended = true;
+                self.close(Duration::ZERO);
             }
+            ("system", "api_retry") => self.wait_for_service(out),
             ("stream_event", _) => {
                 let event = &m["event"];
                 match event["type"].as_str().unwrap_or("") {
@@ -489,7 +517,16 @@ impl Worker {
         let Some(method) = m["method"].as_str() else { return self.hear_answer(m, out) };
         let update = &m["params"]["update"];
         match (method, update["sessionUpdate"].as_str().unwrap_or("")) {
-            ("session/update", "agent_message_chunk") => self.say(update["content"]["text"].as_str().unwrap_or(""), out),
+            ("session/update", "agent_message_chunk") => {
+                let text = update["content"]["text"].as_str().unwrap_or("");
+                // It talks about its connection as if that were a part of the answer.
+                let refused = text.strip_prefix("Error: ").filter(|_| !self.said).and_then(|said| self.foundry.as_ref()?.explain(self.agent, said));
+                match refused {
+                    Some(why) => self.refused = Some(why),
+                    None if text.starts_with("Info: Request failed") => self.wait_for_service(out),
+                    None => self.say(text, out),
+                }
+            }
             ("session/update", "tool_call") => {
                 let title = update["title"].as_str().unwrap_or("");
                 self.step(deed(title, &update["rawInput"]), out);
@@ -542,7 +579,7 @@ impl Worker {
             }
             id if id.is_some() && id == *prompt => {
                 *prompt = None;
-                let why = error.or_else(|| match m["result"]["stopReason"].as_str().unwrap_or("") {
+                let why = error.or(self.refused.take()).or_else(|| match m["result"]["stopReason"].as_str().unwrap_or("") {
                     "max_tokens" => Some("It stopped, because the answer got too long.".into()),
                     "max_turn_requests" => Some("It stopped, because this took too many steps.".into()),
                     "refusal" => Some(format!("{} refused to go on with this.", self.agent.name())),
@@ -748,6 +785,47 @@ mod tests {
         worker.ask("Two".into());
         let one = |t: &str| ["say I'll ", "say look.", "step Read R/load.R", "step That did not work: No such file.", t, "say \n\n", "say Bye"].map(str::to_owned).to_vec();
         assert_eq!(hear(&mut worker), [one("say One"), one("say Two"), vec!["done".into()]].concat(), "the second question waits for the first answer");
+    }
+
+    /// The words are those of the real programs, see `real`.
+    #[test]
+    fn an_agent_that_foundry_refuses_says_so_at_once() {
+        let foundry = Foundry { resource: "flu-models".into(), claude: "flu-claude".into(), copilot: "flu-gpt".into(), ..Default::default() };
+        let retry = |status: u64| json!({ "type": "system", "subtype": "api_retry", "attempt": 1, "max_retries": 10, "error_status": status });
+        let mut claude = pretend::agent(Agent::Claude, || {}, move |_, say| {
+            say(retry(529));
+            say(retry(529));
+            say(retry(401));
+            say(retry(401));
+            true
+        });
+        claude.foundry = Some(foundry.clone());
+        claude.ask("Hello".into());
+        let heard = hear(&mut claude);
+        assert_eq!(heard[0], "step The service does not answer. Trying again.");
+        assert!(heard.len() == 2 && heard[1].starts_with("failed flu-models did not let Claude Code in. Look at the key"), "{heard:?}");
+        assert!(claude.has_ended(), "the next question starts it again, maybe with another key");
+
+        let mut copilot = pretend::agent(Agent::Copilot, || {}, |m, say| {
+            let update = |text: &str| json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": text } } } });
+            let answer = |result: Value| json!({ "jsonrpc": "2.0", "id": m["id"], "result": result });
+            match m["method"].as_str() {
+                Some("initialize") => say(answer(json!({ "protocolVersion": 1 }))),
+                Some("session/new") => say(answer(json!({ "sessionId": "s" }))),
+                _ => {
+                    say(update("Info: Request failed due to a transient API error. Retrying..."));
+                    say(update("Info: Request failed due to a transient API error. Retrying..."));
+                    say(update("Error: Authentication failed with provider at https://flu-models.openai.azure.com (HTTP 401).\n  Check your COPILOT_PROVIDER_API_KEY."));
+                    say(answer(json!({ "stopReason": "end_turn" })));
+                }
+            }
+            true
+        });
+        copilot.foundry = Some(foundry);
+        copilot.ask("Hello".into());
+        let heard = hear(&mut copilot);
+        assert_eq!(heard[0], "step The service does not answer. Trying again.");
+        assert!(heard.len() == 2 && heard[1].starts_with("failed flu-models did not let GitHub Copilot in. Look at the key"), "{heard:?}");
     }
 
     #[test]
@@ -1002,6 +1080,86 @@ mod real {
         assert!(tools.iter().all(|t| t.starts_with("mcp__chevron__")), "{tools:?}");
         let end = heard.last().unwrap();
         assert!(end["type"] == "result" && end["is_error"] == true, "it has no account here");
+    }
+
+    /// A pretend resource, which refuses every question the way Azure does. What it was asked shows whether the
+    /// program goes there, with which key, and for which deployment.
+    fn asks_foundry(agent: Agent, foundry: &Foundry, refusal: (u16, &'static str), prepare: impl Fn(&Place)) -> Option<(Vec<crate::web::tests::Asked>, Vec<Value>)> {
+        let (url, asked) = crate::web::tests::pretend(move |_| (refusal.0, refusal.1.into()));
+        let place = place(&format!("foundry-{}", foundry.resource));
+        prepare(&place);
+        let mut command = alone(agent, &place)?;
+        command.env_remove("ANTHROPIC_BASE_URL").env("NO_PROXY", "127.0.0.1");
+        foundry.prepare(&mut command, agent, Some("not a real key"), &crate::foundry::Places { anthropic: url.clone(), openai: url });
+        let program = command.get_program().to_owned();
+        println!("{program:?} {:?}", command.get_envs().filter(|e| e.1.is_some()).map(|e| e.0).collect::<Vec<_>>());
+        let tongue = match agent {
+            Agent::Claude => Tongue::Claude,
+            Agent::Copilot => Tongue::Protocol { opening: json!({ "cwd": place.desk, "mcpServers": [] }), manners: None, session: None, prompt: None },
+        };
+        let mut worker = Worker::start(command, agent, tongue, || {});
+        worker.foundry = Some(foundry.clone());
+        worker.ask("Hello".into());
+        let (start, mut heard) = (Instant::now(), Vec::new());
+        while start.elapsed() < Duration::from_secs(90) {
+            let news = worker.poll();
+            let end = news.iter().any(|m| matches!(m, Message::Done | Message::Failed(_)));
+            heard.extend(news.iter().map(|m| json!(format!("{m:?}"))));
+            if end {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        println!("{:?} {heard:#?}", start.elapsed());
+        let asked = asked.lock().unwrap().clone();
+        for a in &asked {
+            let body: Value = serde_json::from_slice(&a.body).unwrap_or_default();
+            println!("{} | {:?} | model {}", a.line, a.headers.iter().filter(|h| ["authorization", "api-key", "x-api-key"].iter().any(|k| h.to_lowercase().starts_with(k))).collect::<Vec<_>>(), body["model"]);
+        }
+        Some((asked, heard))
+    }
+
+    const WRONG_KEY: (u16, &str) = (401, r#"{"error":{"code":"401","type":"authentication_error","message":"Access denied due to invalid subscription key or wrong API endpoint."}}"#);
+    const NO_DEPLOYMENT: (u16, &str) = (404, r#"{"error":{"code":"DeploymentNotFound","message":"The API deployment for this resource does not exist."}}"#);
+
+    #[test]
+    #[ignore = "starts the installed Claude Code and GitHub Copilot"]
+    fn agents_say_when_foundry_has_no_such_deployment() {
+        let foundry = Foundry { resource: "nothing".into(), claude: "flu-claude".into(), copilot: "flu-gpt".into(), ..Default::default() };
+        for agent in Agent::ALL {
+            let Some((_, heard)) = asks_foundry(agent, &foundry, NO_DEPLOYMENT, |_| {}) else { continue };
+            assert!(heard.last().unwrap().as_str().unwrap().contains(&format!("no deployment that {} can use", agent.name())), "{heard:?}");
+        }
+    }
+
+    fn has_key(asked: &crate::web::tests::Asked) -> bool {
+        asked.headers.iter().any(|h| h.to_lowercase().contains("api-key: not a real key"))
+    }
+
+    #[test]
+    #[ignore = "starts the installed Claude Code"]
+    fn claude_asks_foundry_and_nobody_else() {
+        let foundry = Foundry { resource: "claude".into(), claude: "flu-claude".into(), small: "flu-quick".into(), ..Default::default() };
+        // What the user has set for Claude Code elsewhere must not send it to another place.
+        let elsewhere = json!({ "model": "opus", "env": { "ANTHROPIC_BASE_URL": "http://127.0.0.1:9", "ANTHROPIC_FOUNDRY_BASE_URL": "http://127.0.0.1:9", "CLAUDE_CODE_USE_BEDROCK": "1", "ANTHROPIC_FOUNDRY_API_KEY": "another key" } });
+        let settings = |place: &Place| std::fs::write(place.own.join("settings.json"), elsewhere.to_string()).unwrap();
+        let Some((asked, heard)) = asks_foundry(Agent::Claude, &foundry, WRONG_KEY, settings) else { return println!("not installed") };
+        let questions: Vec<_> = asked.iter().filter(|a| a.line.starts_with("POST /anthropic/v1/messages")).collect();
+        assert!(!questions.is_empty() && questions.iter().all(|a| has_key(a)));
+        let models: Vec<Value> = questions.iter().map(|a| serde_json::from_slice::<Value>(&a.body).unwrap()["model"].clone()).collect();
+        assert!(models.contains(&json!("flu-claude")) && models.iter().all(|m| m == "flu-claude" || m == "flu-quick"), "{models:?}");
+        assert!(heard.last().unwrap().as_str().unwrap().contains("did not let Claude Code in"), "{heard:?}");
+    }
+
+    #[test]
+    #[ignore = "starts the installed GitHub Copilot"]
+    fn copilot_asks_foundry_without_an_account() {
+        let foundry = Foundry { resource: "copilot".into(), copilot: "flu-gpt".into(), behind: "gpt-5.4".into(), ..Default::default() };
+        let Some((asked, heard)) = asks_foundry(Agent::Copilot, &foundry, WRONG_KEY, |_| {}) else { return println!("not installed") };
+        let questions: Vec<_> = asked.iter().filter(|a| a.line.starts_with("POST ")).collect();
+        assert!(!questions.is_empty() && questions.iter().all(|a| has_key(a) && a.line.contains("/responses")));
+        assert!(questions.iter().all(|a| serde_json::from_slice::<Value>(&a.body).unwrap()["model"] == "flu-gpt"));
+        assert!(heard.last().unwrap().as_str().unwrap().contains("did not let GitHub Copilot in"), "{heard:?}");
     }
 
     #[test]

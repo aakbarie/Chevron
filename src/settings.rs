@@ -11,6 +11,8 @@ use crate::a2a::Contact;
 use crate::agent::Agent;
 use crate::audit::Book;
 use crate::explorer::moved;
+use crate::foundry::Foundry;
+use crate::hub::Hub;
 use crate::integrations::{self, Integration};
 use crate::history::History;
 use crate::mail::Mailbox;
@@ -58,10 +60,18 @@ pub struct Settings {
     pub recent: Vec<String>,
     /// Folders on servers, the latest first. Passwords are never kept.
     pub servers: Vec<Spot>,
+    /// Servers that Chevron stays connected to.
+    pub steady: Vec<String>,
+    /// Servers with repositories that know the SSH key of this computer.
+    pub hubs: Vec<Hub>,
+    /// Where agents in the window get their models, if that is not the user's own account.
+    pub foundry: Option<Foundry>,
     pub font_size: f32,
     pub animations: bool,
     /// Open projects with the files that were open the last time.
     pub reopen: bool,
+    /// Markdown files open as finished pages.
+    pub read_first: bool,
     /// Names, mistakes and explanations from a language server.
     pub code_help: bool,
     pub show_files: bool,
@@ -92,6 +102,8 @@ pub struct Settings {
     pub github: Option<String>,
     /// Projects that may make Git start programs of their own, each with what these were.
     pub trusted: Vec<String>,
+    /// Rust projects whose build scripts and macros may run, so that rust-analyzer gets to know the code.
+    pub analyzed: Vec<String>,
     /// The services with plans that the user has signed in to, no more than one of each. The keys are never in this file.
     pub accounts: Vec<Account>,
     /// What scripts find in their environment. The keys are never in this file.
@@ -106,6 +118,8 @@ pub struct Settings {
     pub closed: Vec<String>,
     /// Whether tasks for agents start with what Memory Alpha knows.
     pub use_memory: bool,
+    /// Whether an agent plans a new project as soon as it is there.
+    pub plan_projects: bool,
     /// The agents that the user wants to work in the window.
     pub inside: Vec<Agent>,
     /// Agents that run somewhere else. The keys are never in this file.
@@ -126,9 +140,13 @@ impl Default for Settings {
         Self {
             recent: Vec::new(),
             servers: Vec::new(),
+            steady: Vec::new(),
+            hubs: Vec::new(),
+            foundry: None,
             font_size: 14.0,
             animations: true,
             reopen: true,
+            read_first: true,
             code_help: true,
             show_files: true,
             show_agents: true,
@@ -144,6 +162,7 @@ impl Default for Settings {
             name: None,
             connect: None,
             automated: Vec::new(),
+            analyzed: Vec::new(),
             github: None,
             trusted: Vec::new(),
             accounts: Vec::new(),
@@ -153,6 +172,7 @@ impl Default for Settings {
             projects: Vec::new(),
             closed: Vec::new(),
             use_memory: true,
+            plan_projects: true,
             inside: Vec::new(),
             elsewhere: Vec::new(),
             tested: Vec::new(),
@@ -202,7 +222,7 @@ impl Settings {
 
     /// Something was moved or renamed. Returns whether that changes anything here.
     pub fn follow_move(&mut self, from: &str, to: &str) -> bool {
-        let lists = [&mut self.recent, &mut self.projects, &mut self.closed, &mut self.automated, &mut self.tested, &mut self.copied, &mut self.unlocked].into_iter().flatten();
+        let lists = [&mut self.recent, &mut self.projects, &mut self.closed, &mut self.automated, &mut self.tested, &mut self.copied, &mut self.analyzed, &mut self.unlocked].into_iter().flatten();
         let single = [&mut self.home, &mut self.team, &mut self.notes, &mut self.requests].into_iter().flatten();
         let keys = self.integrations.iter_mut().flat_map(|i| &mut i.projects);
         let programs = self.programs.iter_mut().map(|p| &mut p.folder).chain(keys).chain(self.deployments.iter_mut().flat_map(|d| [&mut d.folder, &mut d.project]));
@@ -246,6 +266,12 @@ impl Settings {
         self.program(language, folder).or_else(|| self.programs.iter().filter(|p| p.language == language).find(here).map(|p| p.path.clone()))
     }
 
+    /// The one that was used last on this computer, for any folder.
+    pub fn program_here(&self, language: Language) -> Option<String> {
+        let here = |p: &&Program| p.language == language && std::path::Path::new(&p.folder).is_absolute();
+        self.programs.iter().find(here).map(|p| p.path.clone())
+    }
+
     pub fn use_program(&mut self, language: Language, folder: &str, path: &str) {
         self.programs.retain(|p| p.language != language || p.folder != folder);
         self.programs.insert(0, Program { language, folder: folder.into(), path: path.into() });
@@ -285,6 +311,11 @@ pub fn flow() -> Flow {
 /// Where proposals of agents outside the window arrive.
 pub fn mailbox() -> Option<Mailbox> {
     folder().map(|f| Mailbox { folder: f.join("Agents") })
+}
+
+/// Where the window says how agents reach it, for projects on servers.
+pub fn doors() -> Option<PathBuf> {
+    folder().map(|f| f.join("Window"))
 }
 
 /// Where it is written down what agents proposed and what the user decided.

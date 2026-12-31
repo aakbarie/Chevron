@@ -15,7 +15,9 @@ Services with plans are Azure DevOps, TeamDynamix and Wrike. They get no files a
 
 What a file is depends on its name. Any kind of file that the library doesn't know counts as data. Pictures count as results, except those in `docs/images`. They belong to the user guide, and somebody looked at each one before it went there.
 
-Folders on a server open in the window, but Chevron copies no files to one. The last column is what will apply when it does.
+The last column is for uploads to a folder on a server. Downloads from there have a rule of their own, `downloads`: code and text may come, data only if you chose it, and files with passwords or keys stay on the server.
+
+What you save, commit or decide in a project on a server stays in that project, so it isn't a transfer. What an agent gets from there is, and follows the first column.
 
 ## What cleaning takes out
 
@@ -39,10 +41,10 @@ Put them under `flow` in `defaults.json`, next to the program:
 { "flow": { "agents": "never", "connect": { "data": "never" } } }
 ```
 
-- Places: `agents`, `team`, `connect`, `github`, `plans`, `ssh`.
+- Places: `agents`, `team`, `connect`, `github`, `plans`, `ssh`, and `downloads` for files that come from a server to this computer.
 - Rules: `never`, `ask` (not for agents) and `yes`, for everything or for `code` and `data` separately. For `plans`, `ask` and `yes` are the same, because nothing goes there without your click.
 - Rules can only make the table above stricter. `"agents": "yes"` doesn't give data to agents.
-- If the file has a mistake, nothing leaves until it is corrected.
+- If the file has a mistake, nothing leaves or comes until it is corrected.
 
 ## The record
 

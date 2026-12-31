@@ -23,7 +23,7 @@ pub use find::{Cleaned, Finder, Found, LEFT_OUT, What, clean, find, warning};
 pub use journal::{Entry, Journal};
 pub use known::Known;
 pub use rules::{Answer, Kind, Rules};
-pub use sort::{Sort, has_results, sort, written};
+pub use sort::{Sort, has_results, sort, written, written_in};
 
 /// Larger files are data, and nobody writes a key into those.
 const MAX_LOOK: u64 = 5 * 1024 * 1024;
@@ -259,9 +259,12 @@ impl Flow {
         let strict = self.rules.answer(to.kind, sort) == Answer::Never;
         let usual = Rules::default().answer(to.kind, sort) == Answer::Never;
         match (self.broken(), sort) {
+            (Some(why), _) if to.kind == Kind::Here => format!("Nothing may be downloaded, because the rules for it cannot be read: {why}."),
+            (_, Sort::Secret) if to.kind == Kind::Here => format!("{name} holds passwords or keys. Those stay where they are."),
             (Some(why), _) => format!("Nothing may leave this computer, because the rules for it cannot be read: {why}."),
             (_, Sort::Secret) => format!("{name} holds passwords or keys. Those never leave this computer."),
             _ if strict && usual => format!("{name} may hold data. That never goes to {}.", to.kind.plural()),
+            _ if strict && to.kind == Kind::Here => format!("{name} stays where it is. Your organisation's rules keep it from this computer."),
             _ if strict => format!("{name} stays here. Your organisation's rules keep it from {}.", to.kind.plural()),
             _ => format!("{name} may hold data, and was not chosen."),
         }
@@ -348,6 +351,13 @@ impl Cleared<String> {
         self.inside = take(&self.inside);
         self.entry.size = self.inside.len() as u64;
         self
+    }
+}
+
+impl Files {
+    /// The folder they are in, and their names there.
+    pub fn parts(&self) -> (&Path, &[String]) {
+        (&self.from, &self.names)
     }
 }
 
@@ -525,6 +535,13 @@ mod tests {
         let broken = Flow::new(Rules::default().stricter(&json!({"agnets": "never"})), None);
         let why = broken.text(&agent(), "", vec![], "hello").unwrap_err().to_string();
         assert!(why.starts_with("Nothing may leave this computer"), "{why}");
+        let here = To::new(Kind::Here, "This computer");
+        let download = |flow: &Flow, name: &str| flow.others(&here, "Flu", &[(name.to_owned(), 3)], true, |_| true).map(drop).map_err(|r| r.why);
+        assert!(download(&broken, "a.R").unwrap_err().starts_with("Nothing may be downloaded"));
+        assert_eq!(download(&Flow::default(), "a.csv"), Ok(()));
+        assert_eq!(download(&Flow::default(), ".env").unwrap_err(), ".env holds passwords or keys. Those stay where they are.");
+        let strict = Flow::new(Rules::default().stricter(&json!({"downloads": {"data": "never"}})), None);
+        assert_eq!(download(&strict, "a.csv").unwrap_err(), "a.csv stays where it is. Your organisation's rules keep it from this computer.");
     }
 
     #[test]

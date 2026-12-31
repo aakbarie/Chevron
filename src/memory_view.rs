@@ -10,7 +10,7 @@ use crate::app::{App, Command};
 use crate::memory::{Kind as Is, Map, Page, Place, Source, Star, same_path};
 use crate::network_view;
 use crate::theme::{self, Icon, Kind, Look, button, describe};
-use crate::view::{Action, keys, quiet, row};
+use crate::view::{Action, context_menu, keys, quiet, row};
 
 const SIDE: f32 = 40.0;
 const WIDEST: f32 = 860.0;
@@ -254,7 +254,7 @@ fn project(app: &App, ui: &mut Ui, look: &Look, place: &Place, actions: &mut Vec
         actions.push(Box::new(move |app, ctx| app.let_agents_use(ctx, &path, !allowed)));
     }
     let forget = path.clone();
-    response.context_menu(|ui| {
+    context_menu(&response, |ui| {
         if ui.button("Remove from Memory Alpha").on_hover_text("Its files stay where they are").clicked() {
             actions.push(Box::new(move |app, ctx| app.forget_project(ctx, &forget)));
         }

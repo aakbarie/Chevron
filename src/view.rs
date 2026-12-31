@@ -2,7 +2,7 @@
 
 use eframe::egui::{Label, 
     self, Align, Align2, Area, CentralPanel, Color32, Context, Frame, Id, Key, Layout, Margin, Modal, Modifiers, ModifierNames,
-    Order, Panel, Popup, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, UiBuilder, ViewportCommand, pos2, vec2,
+    Order, Panel, Popup, Rect, Response, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, UiBuilder, ViewportCommand, pos2, vec2,
 };
 
 use crate::agent_view;
@@ -17,15 +17,20 @@ use crate::integrations_view;
 use crate::overview_view;
 use crate::requests_view;
 use crate::server_view;
+use crate::steady_view;
 use crate::services_view;
 use crate::connect_view;
+use crate::planner_view;
 use crate::flow_view;
+use crate::foundry_view;
 use crate::git::Repository;
 use crate::git_view;
 use crate::chain_view;
 use crate::guide_view;
+use crate::help::{Step, Tongue};
 use crate::help_view;
 use crate::audit_view;
+use crate::hub_view;
 use crate::history_view;
 use crate::document::{Document, file_name};
 use crate::editing;
@@ -43,7 +48,9 @@ use crate::search_view;
 use crate::table_view;
 use crate::session::Language;
 use crate::team::{Sharing, together};
+use crate::reader_view;
 use crate::theme::{self, Icon, Kind, Look, button, describe, icon_button};
+use crate::transfer_view;
 
 /// Height of the row along the top, shared by all three columns.
 pub const TOP: f32 = 48.0;
@@ -57,7 +64,7 @@ fn stay(app: &mut App, ctx: &Context) -> bool {
     if app.may_quit || !ctx.input(|i| i.viewport().close_requested()) {
         return false;
     }
-    if app.working > 0 {
+    if app.working > 0 || app.transfers.running.is_some() {
         app.leaving = true;
         app.tell(ctx, "Files are still being copied. The window closes as soon as that is done.");
     } else if !app.may_end && app.all_terminals().any(|t| t.is_working()) {
@@ -108,13 +115,8 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     }
     let dropped = ctx.input(|i| i.raw.dropped_files.clone());
     // Whoever is choosing a file finishes that first.
-    for file in if app.picker.is_none() { dropped } else { Vec::new() } {
-        let path = file.path().to_string_lossy().into_owned();
-        if file.path().is_dir() {
-            app.open_folder(&ctx, path);
-        } else {
-            app.open_here(&ctx, path);
-        }
+    if app.picker.is_none() && !dropped.is_empty() {
+        app.take_dropped(&ctx, dropped.iter().map(|f| f.path().to_string_lossy().into_owned()).collect());
     }
 
     let look = theme::look(&ctx);
@@ -208,6 +210,81 @@ pub fn menu_item(ui: &mut Ui, command: Command) -> bool {
     ui.add(button).clicked()
 }
 
+/// The menu of a button. In a low window it scrolls, so that everything in it can be reached.
+pub fn menu<R>(button: &Response, content: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    low_menu(Popup::menu(button), f32::INFINITY, content)
+}
+
+/// A menu with a list that can get long, so it is never higher than `most`.
+pub fn list_menu<R>(button: &Response, most: f32, content: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    low_menu(Popup::menu(button), most, content)
+}
+
+/// The menu for the other mouse button.
+pub fn context_menu<R>(place: &Response, content: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    low_menu(Popup::context_menu(place), f32::INFINITY, content)
+}
+
+/// Any menu, in the space that there is.
+pub fn low_menu<R>(popup: Popup, most: f32, content: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    let ctx = popup.ctx().clone();
+    let screen = ctx.content_rect();
+    // It goes to the side of its button that has more room, and leaves the button in sight. The pointer needs no such
+    // care, so a menu there may cover its place.
+    let room = match popup.get_anchor() {
+        egui::PopupAnchor::ParentRect(button) => (screen.bottom() - button.bottom()).max(button.top() - screen.top()),
+        _ => screen.height(),
+    };
+    let around = ctx.global_style().spacing.menu_margin.sum().y + 16.0;
+    let shown = popup.show(|ui| {
+        let moved = ui.scope_id().with("moved");
+        let mut area = ScrollArea::vertical().max_height((room - around).clamp(60.0, most));
+        if let Some(at) = ui.data_mut(|d| d.remove_temp(moved)) {
+            area = area.vertical_scroll_offset(at);
+        }
+        let out = area.show(ui, |ui| {
+            let out = content(ui);
+            // The arrow keys also reach what is out of sight.
+            if let Some(chosen) = ui.memory(|m| m.focused()).and_then(|id| ui.ctx().read_response(id)).filter(|r| r.layer_id == ui.layer_id() && r.gained_focus()) {
+                ui.scroll_to_rect(chosen.rect.expand2(vec2(0.0, MORE)), None);
+            }
+            out
+        });
+        // Where something is cut off, an arrow says so. The menu moves for as long as the pointer is on it.
+        let look = theme::look(ui.ctx());
+        let (view, at) = (out.inner_rect, out.state.clamped_offset().y);
+        let below = out.content_size.y - view.height() - at;
+        for (hidden, strip, turn, way) in [(at, view.with_max_y(view.top() + MORE), -0.5, -1.0), (below, view.with_min_y(view.bottom() - MORE), 0.5, 1.0)] {
+            if hidden < 1.0 || ui.is_sizing_pass() {
+                continue;
+            }
+            let strip = strip.expand2(vec2(2.0, 0.0));
+            ui.painter().rect_filled(strip, 0.0, ui.visuals().window_fill);
+            arrow(ui.painter(), strip.center(), turn, look.soft);
+            // It takes clicks away from what is below it, but not the arrow keys.
+            let response = ui.interact(strip, moved.with(way > 0.0), Sense::CLICK);
+            describe(&response, false, if way > 0.0 { "More Below" } else { "More Above" });
+            if response.contains_pointer() {
+                let step = ui.input(|i| i.stable_dt.min(0.05)) * 420.0;
+                ui.data_mut(|d| d.insert_temp(moved, at + way * step.min(hidden)));
+                ui.ctx().request_repaint();
+            }
+        }
+        out.inner
+    });
+    shown.map(|s| s.inner)
+}
+
+/// How high the arrows are that say that a menu goes on.
+const MORE: f32 = 20.0;
+
+/// Up or down, in the same strokes as the other icons.
+fn arrow(p: &egui::Painter, at: egui::Pos2, turn: f32, colour: Color32) {
+    let down = turn.signum() * 2.5;
+    let points = [vec2(-5.0, -down), vec2(0.0, down), vec2(5.0, -down)].map(|v| at + v).to_vec();
+    p.add(egui::Shape::line(points, Stroke::new(1.5, colour)));
+}
+
 pub fn tip(command: Command) -> String {
     match keys(command) {
         keys if keys.is_empty() => command.label().into(),
@@ -245,7 +322,7 @@ fn top(app: &mut App, ui: &mut Ui, files_shown: bool, agents_shown: bool) {
             run = Some(Command::SplitScreen);
         }
         let more = icon_button(&mut right, Icon::More, "More");
-        Popup::menu(&more).show(|ui| {
+        low_menu(Popup::menu(&more).id(Id::unique("more menu")), f32::INFINITY, |ui| {
             ui.set_min_width(210.0);
             if runnable {
                 for command in [Command::RunStatement, Command::RunChunk, Command::RunFile, Command::DebugFile, Command::ToggleBreakpoint] {
@@ -266,11 +343,14 @@ fn top(app: &mut App, ui: &mut Ui, files_shown: bool, agents_shown: bool) {
                 Some(Command::SaveAs),
                 Some(Command::Find),
                 Some(Command::SearchProject),
+                Some(Command::ReadOrWrite),
                 Some(Command::Beside),
                 Some(Command::SplitScreen),
                 None,
                 Some(Command::AskAgent),
                 Some(Command::ConnectAgents),
+                Some(Command::ConnectServers),
+                Some(Command::ConnectGithub),
                 Some(Command::ShowHistory),
                 Some(Command::ShowIntegrations),
                 Some(Command::NewNote),
@@ -290,6 +370,7 @@ fn top(app: &mut App, ui: &mut Ui, files_shown: bool, agents_shown: bool) {
                 match command {
                     None => _ = ui.separator(),
                     Some(Command::ShowApp) if app.chain.seen.is_none() => {}
+                    Some(Command::ReadOrWrite) if !app.page_shown() || !app.active_doc().is_some_and(|d| editor::is_prose(d)) => {}
                     Some(c) => {
                         if menu_item(ui, c) {
                             run = Some(c);
@@ -543,7 +624,8 @@ fn status(app: &mut App, ui: &mut Ui) {
         let mut right = row(ui, area, Layout::right_to_left(Align::Center));
         let shown = app.page_shown();
         let mut go_to_line = false;
-        if let Some(doc) = app.active_doc().filter(|_| shown) {
+        // A finished page has no lines and no endings of lines.
+        if let Some(doc) = app.active_doc().filter(|d| shown && !d.is_read()) {
             let (line, col) = editing::line_col(&doc.text, doc.cursor.end);
             let endings = if doc.crlf { "CRLF" } else { "LF" };
             if quiet(&mut right, look, endings).on_hover_text("Line endings used when saving. Click to switch.").clicked() {
@@ -560,6 +642,12 @@ fn status(app: &mut App, ui: &mut Ui) {
             help_view::status(app, &mut right, look);
         }
         audit_view::status(app, &mut right, look, &ctx);
+        if let Some(text) = transfer_view::in_short(app) {
+            ctx.request_repaint_after_secs(0.2);
+            if quiet(&mut right, look, &text).clicked() && app.dialog.is_none() {
+                app.dialog = Some(Dialog::Transfer);
+            }
+        }
         let rest = Rect::from_min_max(area.min, pos2(right.min_rect().left() - 12.0, area.bottom()));
         if let Some(n) = &app.notice {
             let colour = if n.error { look.danger } else { look.soft };
@@ -638,12 +726,17 @@ fn files(app: &mut App, ui: &mut Ui) {
     let panel = Panel::left("files").default_size(248.0).size_range(180.0..=480.0).show_separator_line(false);
     panel.frame(Frame::NONE.fill(look.side)).show(ui, |ui| {
         let Some(root) = app.workspace.as_ref().map(|w| w.root.clone()) else { return };
+        let is_far = app.host().is_some();
         let mut create = |ui: &mut Ui, parent: &str| {
             for (folder, label) in [(false, "New File…"), (true, "New Folder…")] {
                 if ui.button(label).clicked() {
                     let parent = parent.to_owned();
                     actions.push(Box::new(move |app, _| app.dialog = Some(Dialog::Create { parent, folder, name: String::new() })));
                 }
+            }
+            if is_far && ui.button("Upload Files…").clicked() {
+                let parent = parent.to_owned();
+                actions.push(Box::new(move |app, ctx| app.choose_upload(ctx, Some(parent))));
             }
         };
 
@@ -652,7 +745,7 @@ fn files(app: &mut App, ui: &mut Ui) {
         icons.spacing_mut().item_spacing.x = 0.0;
         let hide = icon_button(&mut icons, Icon::Sidebar, "Hide Files").on_hover_text(tip(Command::ToggleFiles)).clicked();
         let add = icon_button(&mut icons, Icon::Add, "Add");
-        Popup::menu(&add).show(|ui| create(ui, &root));
+        menu(&add, |ui| create(ui, &root));
         let width = icons.min_rect().left() - header.left() - 24.0;
         // The project's name opens a list of all of them.
         let place = Rect::from_min_size(header.min + vec2(8.0, 7.0), vec2(width.max(20.0) + 14.0, TOP - 14.0));
@@ -664,7 +757,7 @@ fn files(app: &mut App, ui: &mut Ui) {
         let end = theme::write(ui.painter(), header.left_center() + vec2(18.0, 0.0), folder_name(&root), theme::title(22.0), look.text, width - 16.0);
         theme::disclosure(ui.painter(), pos2(end + 10.0, header.center().y + 2.0), 1.0, look.soft);
         let mut switch: Vec<Action> = Vec::new();
-        Popup::menu(&name).show(|ui| {
+        menu(&name, |ui| {
             ui.set_min_width(210.0);
             rooms_view::known(app, ui, &mut switch);
             ui.separator();
@@ -680,9 +773,10 @@ fn files(app: &mut App, ui: &mut Ui) {
 
         if let Some(host) = app.host() {
             let (line, response) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
-            let text = format!("On {host}");
+            let away = app.is_cut_off(host);
+            let text = if away { format!("On {host}  ·  not connected") } else { format!("On {host}") };
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &text));
-            ui.painter().circle_filled(pos2(line.left() + 22.0, line.top() + 6.0), 3.0, look.accent);
+            ui.painter().circle_filled(pos2(line.left() + 22.0, line.top() + 6.0), 3.0, if away { look.faint } else { look.accent });
             theme::write(ui.painter(), pos2(line.left() + 32.0, line.top() + 6.0), &text, theme::body(12.0), look.soft, line.width() - 44.0);
             response.on_hover_text(format!("This folder is on a server: {root}"));
         } else if app.is_shared(&root) {
@@ -766,9 +860,13 @@ fn files(app: &mut App, ui: &mut Ui) {
                     clicked = Some((row.path.clone(), row.dir));
                 }
                 if !row.note {
-                    response.context_menu(|ui| {
+                    context_menu(&response, |ui| {
                         if row.dir {
                             create(ui, &row.path);
+                        }
+                        if is_far && ui.button("Download…").clicked() {
+                            let (path, dir) = (row.path.clone(), row.dir);
+                            show.push(Box::new(move |app, ctx| app.choose_download(ctx, &path, dir)));
                         }
                         if ui.button("Copy Path").clicked() {
                             ui.ctx().copy_text(row.path.clone());
@@ -946,7 +1044,7 @@ fn detail(app: &App, doc: &Document) -> String {
     let company = doc.path.as_ref().filter(|_| doc.machine.is_local()).and_then(|p| app.company(p));
     let company = company.map_or(String::new(), |c| format!("  ·  {c}"));
     let kind = if doc.is_notebook() { "Notebook".into() } else { app.syntaxes.language(&ext) };
-    if let Some(epic) = doc.path.as_ref().filter(|_| doc.machine.is_local()).and_then(|p| app.epic_of(p)) {
+    if let Some(epic) = doc.path.as_ref().filter(|_| doc.machine.same(&app.planning.folder.machine)).and_then(|p| app.epic_of(p)) {
         let long = crate::spec::written(&doc.text).is_some_and(|t| t.len() > crate::spec::LONGEST);
         let who = if long { "Too long for one page: agents get the beginning with every task" } else { "Agents get it with every task" };
         return format!("Specification of {} {}  ·  {size}{edited}  ·  {who}", epic.key, epic.title);
@@ -988,6 +1086,22 @@ fn page(app: &mut App, ui: &mut Ui, active: bool) {
     let pane = if active { Pane::Active } else if app.beside == app.active { Pane::Mirror } else { Pane::Other };
     let detail = app.docs.iter().find(|d| Some(d.id) == shown).map(|d| detail(app, d)).unwrap_or_default();
     let size = app.settings.font_size;
+    if let Some(doc) = app.docs.iter().find(|d| Some(d.id) == shown).filter(|d| editor::is_prose(d)) {
+        let look = theme::look(ui.ctx());
+        let view = doc.second != (pane == Pane::Mirror);
+        let (id, title, reading) = (doc.id, doc.title(), doc.reading[usize::from(view)]);
+        let text = size * editor::PROSE;
+        if let Some(reading) = reader_view::bar(ui, look, &title, &detail, reading, reader_view::measure(text, ui.available_width())) {
+            if !active {
+                app.swap();
+            }
+            app.set_reading(id, reading);
+            return ui.ctx().request_repaint();
+        }
+        if reading {
+            return reader_view::page(app, ui, id, pane, text);
+        }
+    }
     let path = app.docs.iter().find(|d| Some(d.id) == shown).filter(|d| d.machine.is_local()).and_then(|d| d.path.clone());
     let from = path.map_or(Vec::new(), |path| app.linked_from(&path).to_vec());
     if active {
@@ -1038,14 +1152,14 @@ fn palette(app: &mut App, ctx: &Context) {
     let choices = app.choices();
     let has_folder = app.workspace.is_some();
     let Some(palette) = &mut app.palette else { return };
-    // The click that opened the palette must not close it again.
+    // The click that opened the palette must not close it again, and the Enter key must not choose something right away.
     let fresh = std::mem::take(&mut palette.fresh);
     let last = choices.len().saturating_sub(1);
     let (mut close, mut accept) = (false, false);
     let before = palette.selected;
     ctx.input_mut(|i| {
         close = i.consume_key(Modifiers::NONE, Key::Escape);
-        accept = i.consume_key(Modifiers::NONE, Key::Enter);
+        accept = i.consume_key(Modifiers::NONE, Key::Enter) && !fresh;
         if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
             palette.selected += 1;
         }
@@ -1157,7 +1271,7 @@ fn dialog(app: &mut App, ctx: &Context) {
     let frame = Frame::NONE.fill(look.card).stroke(Stroke::new(1.0, look.line)).corner_radius(16.0).inner_margin(24.0).shadow(shadow);
     let dimmed = Color32::from_black_alpha(if ctx.theme() == egui::Theme::Dark { 130 } else { 60 });
     let response = Modal::new(Id::unique("dialog")).frame(frame).backdrop_color(dimmed).show(ctx, |ui| {
-        let width = if matches!(dialog, Dialog::Project(_) | Dialog::Share(_) | Dialog::Deploy | Dialog::Left(_) | Dialog::Agents | Dialog::Card(_) | Dialog::Push(_) | Dialog::Adding(_) | Dialog::Sending(_) | Dialog::Integration(_) | Dialog::Packing(_) | Dialog::Picture(_) | Dialog::CodeHelp { .. }) { 560.0f32 } else { 440.0 };
+        let width = if matches!(dialog, Dialog::Project(_) | Dialog::Share(_) | Dialog::Deploy | Dialog::Left(_) | Dialog::Agents | Dialog::Servers | Dialog::Github(_) | Dialog::Foundry(_) | Dialog::AskWho { .. } | Dialog::Wish(_) | Dialog::Card(_) | Dialog::Push(_) | Dialog::Upload(_) | Dialog::Adding(_) | Dialog::Sending(_) | Dialog::Integration(_) | Dialog::Packing(_) | Dialog::Picture(_) | Dialog::CodeHelp { .. }) { 560.0f32 } else { 440.0 };
         ui.set_width(width.min(ctx.content_rect().width() - 80.0).max(0.0));
         let heading = |ui: &mut Ui, title: &str, text: &str| {
             ui.label(RichText::new(title).font(theme::strong(17.0)));
@@ -1367,6 +1481,21 @@ fn dialog(app: &mut App, ctx: &Context) {
                 Reaction::Close => cancel = true,
                 Reaction::Do(act) => action = Some(act),
             },
+            Dialog::Upload(upload) => match transfer_view::upload(ui, look, upload) {
+                Reaction::Nothing => {}
+                Reaction::Close => cancel = true,
+                Reaction::Do(act) => action = Some(act),
+            },
+            Dialog::Transfer => match transfer_view::moving(app, ui, look) {
+                Reaction::Nothing => {}
+                Reaction::Close => cancel = true,
+                Reaction::Do(act) => action = Some(act),
+            },
+            Dialog::Arrived(arrived) => match transfer_view::arrived(ui, look, arrived) {
+                Reaction::Nothing => {}
+                Reaction::Close => cancel = true,
+                Reaction::Do(act) => action = Some(act),
+            },
             Dialog::Push(outgoing) => match git_view::sending(app, ui, look, outgoing) {
                 Reaction::Nothing => {}
                 Reaction::Close => cancel = true,
@@ -1432,12 +1561,37 @@ fn dialog(app: &mut App, ctx: &Context) {
                 Reaction::Close => cancel = true,
                 Reaction::Do(act) => action = Some(act),
             },
+            Dialog::Servers => match steady_view::sheet(app, ui, look) {
+                Reaction::Nothing => {}
+                Reaction::Close => cancel = true,
+                Reaction::Do(act) => action = Some(act),
+            },
+            Dialog::Github(joining) => match hub_view::sheet(app, ui, look, joining) {
+                Reaction::Nothing => {}
+                Reaction::Close => cancel = true,
+                Reaction::Do(act) => action = Some(act),
+            },
+            Dialog::Foundry(joining) => match foundry_view::sheet(app, ui, look, joining) {
+                Reaction::Nothing => {}
+                Reaction::Close => cancel = true,
+                Reaction::Do(act) => action = Some(act),
+            },
             Dialog::SaveThere { id, path } => match server_view::save_there(app, ui, look, *id, path) {
                 Reaction::Nothing => {}
                 Reaction::Close => cancel = true,
                 Reaction::Do(act) => action = Some(act),
             },
             Dialog::Condition(to) => match debug_view::condition(ui, look, to) {
+                Reaction::Nothing => {}
+                Reaction::Close => cancel = true,
+                Reaction::Do(act) => action = Some(act),
+            },
+            Dialog::Wish(wish) => match planner_view::sheet(app, ui, look, wish) {
+                Reaction::Nothing => {}
+                Reaction::Close => cancel = true,
+                Reaction::Do(act) => action = Some(act),
+            },
+            Dialog::AskWho { plan } => match connect_view::who(app, ui, look, plan) {
                 Reaction::Nothing => {}
                 Reaction::Close => cancel = true,
                 Reaction::Do(act) => action = Some(act),
@@ -1456,13 +1610,32 @@ fn dialog(app: &mut App, ctx: &Context) {
             }
             Dialog::CodeHelp { language, trouble } => {
                 let language = *language;
-                let what = if language == Language::R { "languageserver, lintr and styler" } else { "python-lsp-server, pyflakes and black" };
-                heading(ui, &format!("Set up code help for {}?", language.name()), &format!("It offers names while you type, marks mistakes, explains functions, finds where they are used, and tidies up. This installs {what}."));
+                const ABOUT: &str = "It offers names while you type, marks mistakes, explains functions, finds where they are used, and tidies up.";
+                let what = match (language, &app.help.step) {
+                    (Tongue::Rust, Step::GetRust) => {
+                        heading(ui, "Rust is not on this computer", "Code help for Rust is a part of Rust itself, which needs no administrator. Install it from its own page, and try again.");
+                        let get: Action = Box::new(|app, ctx| {
+                            app.dialog = None;
+                            ctx.open_url(egui::OpenUrl::new_tab("https://rustup.rs"));
+                        });
+                        return buttons(ui, ("Get Rust", get), true, false, vec![]);
+                    }
+                    (Tongue::Rust, Step::Agree) => {
+                        heading(ui, "Start code help for Rust?", ABOUT);
+                        help_view::agree_fields(ui, look);
+                        return buttons(ui, ("Start", Box::new(|app, ctx| app.agree_to_analyzer(ctx))), true, false, vec![]);
+                    }
+                    (Tongue::Rust, Step::Add(_)) => "This adds rust-analyzer and the source code of Rust's own library.",
+                    (Tongue::R, _) => "This installs languageserver, lintr and styler.",
+                    (Tongue::Python, _) => "This installs python-lsp-server, pyflakes and black.",
+                };
+                heading(ui, &format!("Set up code help for {}?", language.name()), &format!("{ABOUT} {what}"));
                 help_view::install_fields(app, ui, look, language, trouble.as_deref());
+                let ready = app.help.installing.is_none() && !(language == Tongue::Rust && app.help.step == Step::Add(None));
                 buttons(ui, ("Install", Box::new(move |app, ctx| {
                     app.dialog = Some(Dialog::CodeHelp { language, trouble: None });
                     app.install_help(ctx, language);
-                })), app.help.installing.is_none(), false, vec![]);
+                })), ready, false, vec![]);
             }
             Dialog::Start(starting) => {
                 let name = starting.language.name();
@@ -1528,6 +1701,10 @@ fn dialog(app: &mut App, ctx: &Context) {
         terminal.focus = true;
     } else if matches!(dialog, Dialog::Server(_)) {
         app.stop_connecting();
+    } else if matches!(dialog, Dialog::Github(_)) {
+        app.leave_github();
+    } else if matches!(dialog, Dialog::Foundry(_)) {
+        app.leave_foundry();
     } else if let Dialog::SaveThere { id, .. } = dialog {
         app.save_no_more(id);
         app.activate(id);
@@ -1621,7 +1798,19 @@ fn project_fields(app: &mut App, ui: &mut Ui, look: &Look, draft: &mut Draft) ->
     }
     ui.add_space(4.0);
     field(ui, &mut draft.goal, "What should be ready first? This becomes the first milestone.", false);
-    ui.add_space(12.0);
+    if let Some(agent) = app.agent_at_hand().filter(|_| draft.request.is_none()) {
+        ui.add_space(6.0);
+        let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+        let (text, on) = (format!("{agent} proposes epics and tasks for it"), app.settings.plan_projects);
+        theme::write(ui.painter(), line.left_center() + vec2(2.0, 0.0), &text, theme::body(13.5), look.text, line.width() - 60.0);
+        if theme::switch(ui, pos2(line.right() - 19.0, line.center().y), on, &text).on_hover_text("You see the plan on the board, and choose what is added").clicked() {
+            app.settings.plan_projects = !on;
+            app.save_settings(ui.ctx());
+        }
+        ui.add_space(6.0);
+    } else {
+        ui.add_space(12.0);
+    }
 
     // What kind on the left, and exactly what that creates on the right.
     let tall = if ui.ctx().content_rect().height() < 700.0 { 38.0 } else { 48.0 };

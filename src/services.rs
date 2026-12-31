@@ -267,7 +267,8 @@ impl App {
     pub fn connect_plan(&mut self, ctx: &Context) {
         match self.local_root() {
             Some(root) => self.offer_projects(ctx, Some(root), None),
-            None => self.tell(ctx, "Open a project first. Its board comes with it."),
+            None if self.is_here(ctx, "Plans from other services work") => self.tell(ctx, "Open a project first. Its board comes with it."),
+            None => {}
         }
     }
 
@@ -518,7 +519,7 @@ impl App {
     /// Ask every service that the user is signed in to. `asked` means that they wait for the answer.
     pub fn update_plans(&mut self, ctx: &Context, asked: bool) {
         let mut roots = self.known_projects();
-        if !self.planning.root.is_empty() && !roots.iter().any(|r| same_path(r, &self.planning.root)) {
+        if !self.planning.root.is_empty() && self.planning.folder.is_local() && !roots.iter().any(|r| same_path(r, &self.planning.root)) {
             roots.push(self.planning.root.clone());
         }
         self.update_these(ctx, roots, asked);

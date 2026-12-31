@@ -17,6 +17,7 @@ use eframe::egui::{ColorImage, Context, TextureHandle};
 use crate::app::{App, Dialog, Event, Pick};
 use crate::document::file_name;
 use crate::explorer::name_of;
+use crate::folder::{self, Folder};
 use crate::machine::{Expect, Fault, Machine};
 use crate::markdown::{self, Placed};
 use crate::session::decode;
@@ -253,8 +254,8 @@ fn with_list(readme: &str, list: &str) -> Option<String> {
 }
 
 /// The files of a project, without those that Git leaves out.
-fn files_of(root: &str) -> Vec<String> {
-    Machine::Local.searchable(root, "", true).unwrap_or_default()
+fn files_of(at: &Folder) -> Vec<String> {
+    if at.is_local() { at.machine.searchable(&at.root, "", true) } else { at.names() }.unwrap_or_default()
 }
 
 /// Bring the list in the README up to date. Returns whether anything was wrong with it.
@@ -266,7 +267,7 @@ pub fn keep_list(root: &str) -> Result<bool, Fault> {
         return Ok(false);
     }
     let lines = text.contains("\r\n");
-    let new = with_list(&text.replace("\r\n", "\n"), &list(root, &files_of(root)));
+    let new = with_list(&text.replace("\r\n", "\n"), &list(root, &files_of(&root.into())));
     let Some(new) = new else { return Ok(false) };
     let new = if lines { new.replace('\n', "\r\n") } else { new };
     Machine::Local.write(&path, new.as_bytes(), &Expect::Version(stamp)).map(|_| true)
@@ -373,10 +374,14 @@ fn some(names: &[String], most: usize) -> String {
 }
 
 /// Look at both, with what `read` says is in them. That may be more than what is saved.
-pub fn check(root: &str, read: impl Fn(&str) -> Option<String>) -> Report {
+pub fn check(at: impl Into<Folder>, read: impl Fn(&str) -> Option<String>) -> Report {
+    let at = at.into();
     let (readme, guide) = (read(README), read(GUIDE));
     let mut out = Report { readme: readme.is_some(), guide: guide.is_some(), ..Default::default() };
-    let there = |name: &str| read(name).is_some() || Path::new(root).join(name).exists();
+    let targets = [(README, &readme), (GUIDE, &guide)].into_iter().filter_map(|(page, text)| Some((page, text.as_ref()?)));
+    let targets: Vec<String> = targets.flat_map(|(page, text)| markdown::targets(text).into_iter().filter_map(move |t| markdown::file_of(page, &t.to))).collect();
+    let saved = at.versions(&targets).unwrap_or_default();
+    let there = |name: &str| saved.contains_key(name) || read(name).is_some();
     for (page, text) in [(README, &readme), (GUIDE, &guide)] {
         let Some(text) = text else { continue };
         for target in markdown::targets(text) {
@@ -404,18 +409,28 @@ pub fn check(root: &str, read: impl Fn(&str) -> Option<String>) -> Report {
     let Some(guide) = guide else { return out };
     out.blank = spec::unanswered_of(&guide, &PARTS);
     out.unwritten = out.blank.len() == PARTS.len() && !guide.lines().any(|l| l.starts_with("## How to"));
-    let changed = |name: &str| fs::metadata(Path::new(root).join(name)).and_then(|m| m.modified()).ok();
-    if let Some(then) = changed(GUIDE) {
-        out.newer = files_of(root).into_iter().filter(|f| is_listed(f) && changed(f).is_some_and(|t| t > then + TOGETHER)).collect();
+    let mut code: Vec<String> = files_of(&at).into_iter().filter(|f| is_listed(f)).collect();
+    code.push(GUIDE.into());
+    let mut versions = at.versions(&code).unwrap_or_default();
+    if let Some(then) = versions.remove(GUIDE).and_then(|v| folder::changed(&v)) {
+        out.newer = versions.into_iter().filter(|(_, v)| folder::changed(v).is_some_and(|t| t > then + TOGETHER)).map(|(name, _)| name).collect();
         out.newer.sort();
     }
     out
 }
 
 /// What a project tells its agents: the file for them, or what Chevron tells them if there is none.
-pub fn instructions(root: &str) -> (Option<&'static str>, String) {
-    for name in [RULES, "CLAUDE.md", ".github/copilot-instructions.md"] {
-        let Some(mut text) = dataflow::written(&Path::new(root).join(name)).map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()) else { continue };
+pub fn instructions(at: impl Into<Folder>) -> (Option<&'static str>, String) {
+    find_instructions(&at.into()).unwrap_or_else(|_| (None, format!("{WORK}\n{WRITING}")))
+}
+
+/// The same, but it fails if the project can't be reached.
+fn find_instructions(at: &Folder) -> Result<(Option<&'static str>, String), String> {
+    const NAMES: [&str; 3] = [RULES, "CLAUDE.md", ".github/copilot-instructions.md"];
+    let files = at.read_all(&NAMES.map(str::to_owned))?;
+    for name in NAMES {
+        let text = files.get(name).and_then(|(_, bytes)| dataflow::written_in(name, bytes));
+        let Some(mut text) = text.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()) else { continue };
         if text.len() > LONGEST {
             let end = (0..=LONGEST).rev().find(|i| text.is_char_boundary(*i)).unwrap_or(0);
             text.truncate(end);
@@ -424,9 +439,16 @@ pub fn instructions(root: &str) -> (Option<&'static str>, String) {
         if !text.contains("user-guide.md") {
             text += &format!("\n\n{WORK}\n{WRITING}");
         }
-        return (Some(name), text);
+        return Ok((Some(name), text));
     }
-    (None, format!("{WORK}\n{WRITING}"))
+    Ok((None, format!("{WORK}\n{WRITING}")))
+}
+
+/// What an agent in the window gets before the first question, and which file that is from.
+pub fn primer(at: &Folder) -> Result<(String, String), String> {
+    let (file, text) = find_instructions(at)?;
+    let from = file.map_or("how to keep the README and the user guide up to date".to_owned(), |f| f.to_owned());
+    Ok((from, format!("The user's instructions for work in this project{}:\n\n{text}\n\nEnd of the instructions. What the user wants now follows.", file.map(|f| format!(", from {f}")).unwrap_or_default())))
 }
 
 // ---- The page
@@ -514,8 +536,11 @@ fn see(root: String) -> Seen {
     for (page, blocks) in [GUIDE, README].iter().zip(&pages) {
         for block in blocks.iter().flatten() {
             let markdown::Block::Picture { file, .. } = &block.block else { continue };
+            if markdown::is_web(file) {
+                continue;
+            }
             let Some(file) = markdown::file_of(page, file).filter(|f| !pictures.iter().any(|p| p.0 == *f)) else { continue };
-            if let Some(image) = Machine::Local.read(&Machine::Local.join(&root, &file)).ok().and_then(|(bytes, _)| decode(&bytes).ok()) {
+            if let Some(image) = Machine::Local.read(&Machine::Local.join(&root, &file)).ok().and_then(|(bytes, _)| crate::reader::decode(&bytes).ok()) {
                 pictures.push((file, Arc::new(image)));
             }
         }
@@ -691,6 +716,13 @@ impl App {
         }
     }
 
+    /// Show a picture of the guide as large as it is.
+    pub fn show_guide_picture(&mut self, ctx: &Context, file: String) {
+        let Some(root) = self.local_root() else { return };
+        let path = Machine::Local.join(&root, &file);
+        self.job(ctx, move || Event::Picture { result: Machine::Local.read(&path).and_then(|(bytes, _)| crate::reader::decode(&bytes)), path });
+    }
+
     /// Ask whether this picture may go into the guide.
     pub fn offer_picture(&mut self, file: String, about: String, image: Arc<ColorImage>) {
         let replaces = self.guide.pictures.contains_key(&file);
@@ -762,13 +794,6 @@ impl App {
         }
     }
 
-    /// What an agent in the window gets before the first question, and which file that is from.
-    pub fn primer(&self, root: &str) -> (String, String) {
-        let (file, text) = instructions(root);
-        let from = file.map_or("how to keep the README and the user guide up to date".to_owned(), |f| f.to_owned());
-        (from, format!("The user's instructions for work in this project{}:\n\n{text}\n\nEnd of the instructions. What the user wants now follows.", file.map(|f| format!(", from {f}")).unwrap_or_default()))
-    }
-
     /// Ask an agent whether the README and the guide are still right after its own changes.
     pub fn ask_about_guide(&mut self, ctx: &Context, id: u64) {
         let Some(task) = self.agents.task(id) else { return };
@@ -801,7 +826,7 @@ mod tests {
         let code: String = fs::read_dir(Path::new(root).join("src")).unwrap().flatten().filter(|f| f.file_name() != "tests.rs" && f.file_name() != "guide.rs").filter_map(|f| fs::read_to_string(f.path()).ok()).collect();
         let guide = read(GUIDE).unwrap();
         let (steps, _) = guide.split_once("## What the words mean").unwrap();
-        for name in steps.split("**").skip(1).step_by(2).filter(|n| !["Start R", "Start Python"].contains(n)) {
+        for name in steps.split("**").skip(1).step_by(2).filter(|n| !["Start R", "Start Python", "important"].contains(n)) {
             assert!(code.contains(&format!("\"{name}\"")), "nothing on the screen is called {name:?}");
         }
     }

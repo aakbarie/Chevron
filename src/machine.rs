@@ -364,7 +364,7 @@ fn open_alone(path: &str) -> io::Result<fs::File> {
     Ok(file)
 }
 
-fn stamp(meta: &fs::Metadata) -> Stamp {
+pub fn stamp(meta: &fs::Metadata) -> Stamp {
     let time = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
     format!("{}.{}", time.unwrap_or_default().as_nanos(), meta.len())
 }

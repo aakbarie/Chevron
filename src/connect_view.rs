@@ -7,12 +7,16 @@ use crate::app::{App, Dialog};
 use crate::connect::{Client, Link, State};
 use crate::deploy_view::{Reaction, body, buttons, copyable, heading, small};
 use crate::errand_view;
+use crate::foundry;
+use crate::planner::Wish;
 use crate::services_view::choice;
 use crate::theme::{self, Kind, Look, button, describe};
 use crate::view::{Action, row};
 
 /// Works in every shell. Windows PowerShell drops the `""` that others use for this.
 const ONLY_CHEVRON: &str = "claude --tools=";
+
+const POLICIES: &str = "With a Copilot licence from your organisation, two of its policies have to be on: “Copilot CLI” and “MCP servers in Copilot”.";
 
 pub fn state(link: &Link) -> &'static str {
     match (link.state, &link.program) {
@@ -34,6 +38,10 @@ pub fn sheet(app: &App, ui: &mut Ui, look: &Look) -> Reaction {
             if let Some(action) = inside(app, ui, look, agent) {
                 out = Reaction::Do(action);
             }
+        }
+        let end = app.settings.foundry.as_ref().map_or("Connect", |f| &f.resource);
+        if choice(ui, look, foundry::NAME, "Models from your organisation's own resource, for the agents above", end) {
+            out = Reaction::Do(Box::new(|app, _| app.offer_foundry()));
         }
         let (end, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
         ui.painter().hline(end.x_range(), end.top(), Stroke::new(1.0, look.line));
@@ -71,6 +79,39 @@ pub fn sheet(app: &App, ui: &mut Ui, look: &Look) -> Reaction {
     }
 }
 
+/// Comes up when somebody wants a plan, and no agent may work here yet.
+pub fn who(app: &App, ui: &mut Ui, look: &Look, plan: &Wish) -> Reaction {
+    let mut out = Reaction::Nothing;
+    let links = &app.outside.links;
+    let there: Vec<_> = Agent::ALL.into_iter().filter_map(|a| Some((a, links.iter().find(|l| l.client == a.client())?.program.as_ref()?))).collect();
+    let text = match () {
+        () if links.is_empty() => "Looking for Claude Code and GitHub Copilot…",
+        () if there.is_empty() => "Neither Claude Code nor GitHub Copilot was found on this computer. Install one of them and try again.",
+        () => "Chevron starts the program that is installed here, and it works with your own account. It gets Chevron's tools and no others. You see each change before it is saved, and you decide.",
+    };
+    heading(ui, look, "Who should plan this?", text);
+    ui.add_space(12.0);
+    body(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for (agent, program) in &there {
+            let agent = *agent;
+            if choice(ui, look, agent.name(), &program.to_string_lossy(), "") {
+                let plan = plan.clone();
+                out = Reaction::Do(Box::new(move |app, ctx| app.work_with(ctx, agent, plan)));
+            }
+        }
+        if there.iter().any(|t| t.0 == Agent::Copilot) {
+            ui.add_space(8.0);
+            small(ui, POLICIES, look.soft);
+        }
+    });
+    let more: Action = Box::new(|app, ctx| app.offer_agents(ctx));
+    match buttons(ui, None, "Cancel", vec![("More Ways…", Kind::Plain, more)]) {
+        Reaction::Nothing => out,
+        other => other,
+    }
+}
+
 fn part(ui: &mut Ui, look: &Look, title: &str, text: &str) {
     ui.label(RichText::new(title).font(theme::strong(14.0)).color(look.text));
     ui.add_space(3.0);
@@ -93,8 +134,11 @@ fn inside(app: &App, ui: &mut Ui, look: &Look, agent: Agent) -> Option<Action> {
     program?;
     let on = app.settings.inside.contains(&agent);
     let clicked = theme::switch(ui, pos2(line.right() - 19.0, line.center().y), on, &format!("Use {} in this window", agent.name())).clicked();
-    if on && agent == Agent::Copilot {
-        small(ui, "With a licence from your organisation, two of its policies have to be on: “Copilot CLI” and “MCP servers in Copilot”.", look.soft);
+    if let Some(foundry) = app.foundry_for(agent) {
+        small(ui, &format!("Uses {} in {}, not your own account", foundry.for_agent(agent).unwrap_or_default(), foundry::NAME), look.soft);
+        ui.add_space(12.0);
+    } else if on && agent == Agent::Copilot {
+        small(ui, POLICIES, look.soft);
         ui.add_space(12.0);
     }
     clicked.then(|| Box::new(move |app: &mut App, ctx: &_| {

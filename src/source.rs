@@ -589,7 +589,7 @@ fn bring_once(root: &str, project: &str, source: &Source, all: &[Fresh], out: &m
     // All names first, as the items point at each other.
     let mut new: Vec<&Fresh> = new_for(&board, all, source).into_iter().map(|i| &all[i]).collect();
     new.sort_by_key(|f| f.item.kind);
-    let mut number = board::next_number(root);
+    let mut number = board::next_number(root)?;
     for one in &new {
         keys.insert(&one.id, (format!("{letters}-{number}"), one.item.kind));
         number += 1;

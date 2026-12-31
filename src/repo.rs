@@ -12,9 +12,12 @@ use crate::agent::{Line, Verdict};
 use crate::app::{App, Dialog, Event};
 use crate::board::{self, Board, Item};
 use crate::explorer::name_of;
+use crate::folder::Folder;
 use crate::git::{self, Git, Look, Outgoing, Progress, Repository, State, Status};
+use crate::hub::over_ssh;
 use crate::memory::same_path;
 use crate::project::{Draft, Kind};
+use crate::ssh::NOT_NOW;
 use crate::team::together;
 
 /// The usual place, unless the user has copied something from elsewhere before.
@@ -24,8 +27,9 @@ pub const GITHUB: &str = "github.com";
 pub struct Repo {
     /// The page is on show in place of a document.
     pub shown: bool,
-    /// The project that everything here is about.
+    /// The project that everything here is about, and where that is.
     pub root: String,
+    pub folder: Folder,
     pub look: Option<Result<Look, String>>,
     pub message: String,
     /// What the user decided about single files.
@@ -88,15 +92,18 @@ impl App {
         self.repo.git.get_or_insert_with(Git::find).clone()
     }
 
-    fn project_here(&self) -> Option<String> {
-        self.workspace.as_ref().filter(|w| w.machine.is_local()).map(|w| w.root.clone())
+    /// The Git for the open project. If that is on a server, it is the one that is installed there.
+    pub fn git_there(&mut self) -> Option<Git> {
+        let here = self.git();
+        match self.repo.folder.remote() {
+            // Only tests tell it more than that.
+            Some(remote) => Some(Git::on(remote.clone(), here.map(|g| g.env).unwrap_or_default())),
+            None => here,
+        }
     }
 
     pub fn show_git(&mut self, ctx: &Context) {
-        if !self.is_here(ctx, "The Git page is") {
-            return;
-        }
-        if self.project_here().is_none() {
+        if self.workspace.is_none() {
             return self.tell(ctx, "Open a project first. Its history comes with it.");
         }
         self.front();
@@ -106,9 +113,10 @@ impl App {
 
     /// Ask Git how things are. That only happens while its page is on show.
     pub fn look_at_git(&mut self, ctx: &Context) {
-        let root = self.project_here().unwrap_or_default();
+        let folder = self.folder_here().unwrap_or_default();
+        let root = folder.key();
         if self.repo.root != root {
-            self.repo = Repo { shown: self.repo.shown, root: root.clone(), git: self.repo.git.take(), copying: self.repo.copying.take(), ..Default::default() };
+            self.repo = Repo { shown: self.repo.shown, root: root.clone(), folder, git: self.repo.git.take(), copying: self.repo.copying.take(), ..Default::default() };
         }
         if root.is_empty() || !self.repo.shown {
             return;
@@ -117,13 +125,15 @@ impl App {
             self.repo.again = true;
             return;
         }
-        let Some(git) = self.git() else {
+        let Some(git) = self.git_there() else {
             self.repo.look = Some(Err(MISSING.into()));
             return;
         };
         self.repo.looking = true;
-        let (flow, trusted) = (self.flow.clone(), self.settings.trusted.clone());
-        self.quietly(ctx, move || Event::Git(Happened::Looked { result: git.look(&root, &flow, &trusted), root }));
+        // Only the first look may ask for a password.
+        let git = if matches!(self.repo.look, Some(Ok(_))) { git.quietly() } else { git };
+        let (flow, trusted, place) = (self.flow.clone(), self.settings.trusted.clone(), self.repo.folder.root.clone());
+        self.quietly(ctx, move || Event::Git(Happened::Looked { result: git.look(&place, &flow, &trusted), root }));
     }
 
     pub fn status(&self) -> Option<&Status> {
@@ -141,6 +151,10 @@ impl App {
                     self.look_at_git(ctx);
                 }
                 if self.repo.root != root {
+                    return;
+                }
+                if result.as_ref().is_err_and(|e| e == NOT_NOW) && matches!(self.repo.look, Some(Ok(_))) {
+                    // What was there before stays on show. The next look comes with the connection.
                     return;
                 }
                 self.repo.look = Some(result);
@@ -255,7 +269,7 @@ impl App {
     }
 
     pub fn open_details(&mut self, ctx: &Context, what: &str) {
-        let (Some(git), Some(status)) = (self.git(), self.status()) else { return };
+        let (Some(git), Some(status)) = (self.git_there(), self.status()) else { return };
         let (root, top, file) = (self.repo.root.clone(), status.top.clone(), status.files.iter().find(|f| f.name == what).cloned());
         if file.is_none() && !status.commits.iter().any(|c| c.id == what) {
             self.repo.open = None;
@@ -276,15 +290,16 @@ impl App {
     // ---- Things that the user starts
 
     fn git_job(&mut self, ctx: &Context, label: &'static str, act: Act, work: impl FnOnce(Git, String, &Progress) -> Result<String, String> + Send + 'static) {
-        let Some(git) = self.git().filter(|_| self.repo.running.is_none()) else { return };
+        let Some(git) = self.git_there().filter(|_| self.repo.running.is_none()) else { return };
+        let git = self.on_its_way(ctx, git);
         let progress = Arc::new(Progress::default());
         self.repo.running = Some((label, progress.clone()));
         self.repo.trouble = None;
-        let root = self.repo.root.clone();
+        let (root, place) = (self.repo.root.clone(), self.repo.folder.root.clone());
         self.job(ctx, move || {
             let after = Clone::clone(&git);
-            let result = work(git, root.clone(), &progress);
-            Event::Git(Happened::Did { commit: after.head(&root), root, act, result })
+            let result = work(git, place.clone(), &progress);
+            Event::Git(Happened::Did { commit: after.head(&place), root, act, result })
         });
     }
 
@@ -292,7 +307,8 @@ impl App {
     fn all_saved(&mut self) -> bool {
         let Some(top) = self.status().map(|s| s.top.clone()) else { return true };
         // Git may write the way to the same folder differently.
-        let inside = |d: &&crate::document::Document| d.dirty && d.path.as_ref().is_some_and(|p| [&top, &self.repo.root].iter().any(|r| d.machine.relative(r, p).is_some()));
+        let folder = &self.repo.folder;
+        let inside = |d: &&crate::document::Document| d.dirty && d.machine.same(&folder.machine) && d.path.as_ref().is_some_and(|p| [&top, &folder.root].iter().any(|r| d.machine.relative(r, p).is_some()));
         let names: Vec<String> = self.all_docs().filter(inside).map(|d| d.title()).collect();
         if !names.is_empty() {
             let names: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -335,16 +351,16 @@ impl App {
         if !self.all_saved() {
             return;
         }
-        let Some(top) = self.status().map(|s| s.top.clone()) else { return };
+        let Some(status) = self.status().cloned() else { return };
         self.git_job(ctx, "Pulling…", Act::Pull, move |git, _, progress| {
-            let clean = git.pull(&top, progress)?;
+            let clean = git.pull(&status, progress)?;
             Ok(if clean { "You have everything that is on the server".into() } else { "You and someone else changed the same lines".into() })
         });
     }
 
     /// Look at what a push would send. It only goes on by itself if there is nothing to ask.
     pub fn push(&mut self, ctx: &Context) {
-        let (Some(git), Some(status)) = (self.git().filter(|_| self.repo.running.is_none()), self.status().cloned()) else { return };
+        let (Some(git), Some(status)) = (self.git_there().filter(|_| self.repo.running.is_none()), self.status().cloned()) else { return };
         self.repo.trouble = None;
         self.repo.running = Some(("Looking at what will be sent…", Arc::default()));
         let (root, flow) = (self.repo.root.clone(), self.flow.clone());
@@ -378,16 +394,18 @@ impl App {
             Ok(repository) => repository,
             Err(e) => return self.dialog = Some(Dialog::Publish { address, trouble: Some(e) }),
         };
-        let (Some(git), Some(status)) = (self.git().filter(|_| self.repo.running.is_none()), self.status().cloned()) else { return };
+        let repository = over_ssh(&self.settings.hubs, &repository).unwrap_or(repository);
+        let (Some(git), Some(status)) = (self.git_there().filter(|_| self.repo.running.is_none()), self.status().cloned()) else { return };
         self.repo.trouble = None;
         self.repo.publishing = Some(address);
         self.repo.running = Some(("Looking at what will be sent…", Arc::default()));
         self.use_host(ctx, &repository);
         let (root, flow, trusted) = (self.repo.root.clone(), self.flow.clone(), self.settings.trusted.clone());
+        let place = self.repo.folder.root.clone();
         self.job(ctx, move || {
             let connected = || {
                 git.connect(&status.top, &repository)?;
-                let look = git.look(&root, &flow, &trusted)?;
+                let look = git.look(&place, &flow, &trusted)?;
                 let Look::Here(now) = &look else { return Err("The project has changed. Try again.".into()) };
                 let outgoing = git.outgoing(now, &flow)?;
                 Ok((look, outgoing))
@@ -431,6 +449,8 @@ impl App {
 
     pub fn copy_repository(&mut self, ctx: &Context, draft: Draft) {
         let (Ok(from), Some(git)) = (Repository::parse(&draft.address, &self.usual_host()), self.git()) else { return };
+        let git = self.on_its_way(ctx, git);
+        let from = over_ssh(&self.settings.hubs, &from).unwrap_or(from);
         self.copy_from(ctx, git, draft, from);
     }
 
@@ -465,6 +485,7 @@ impl App {
                 }
                 self.look_for_projects(ctx);
                 self.planning.next = true;
+                self.planning.next_plan = self.first_wish(&draft);
                 self.open_folder(ctx, path);
             }
             Err(e) => {
@@ -501,15 +522,15 @@ pub fn draft_from_github() -> Draft {
     Draft { kind: Kind::Repository, ..Default::default() }
 }
 
-/// What the changes are, in one line for the top of the page.
-pub fn in_short(status: &Status) -> String {
+/// What the changes are, in one line for the top of the page. `host` is the server that the project is on.
+pub fn in_short(status: &Status, host: Option<&str>) -> String {
     let count = |state: State| status.files.iter().filter(|f| f.state == state).count();
     let conflicts = count(State::Conflict);
     let mut out = status.branch.clone().unwrap_or_else(|| "An older version".into());
     if let Some(repository) = &status.repository {
         out += &format!("  ·  {}", repository.place());
     } else if status.remote.is_none() {
-        out += "  ·  only on this computer";
+        out += &format!("  ·  only on {}", host.unwrap_or("this computer"));
     }
     if conflicts > 0 {
         out += &format!("  ·  {}", crate::memory_view::plural(conflicts, "conflict"));

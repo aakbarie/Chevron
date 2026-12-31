@@ -42,11 +42,39 @@ fn command(program: &Path, folder: &str) -> Command {
     command
 }
 
-/// Whether Rust can build for browsers in this project. A part of its own has to be there for that.
+/// Whether a project brings a compiler of its own. Then even a look at its version would run a program of the project.
+fn brings_compiler(folder: &str) -> bool {
+    let names = |f: &Path| ["rust-toolchain.toml", "rust-toolchain"].map(|n| f.join(n));
+    Path::new(folder).ancestors().flat_map(names).filter_map(|file| std::fs::read_to_string(file).ok()).any(|text| {
+        toml::from_str::<toml::Table>(&text).is_ok_and(|t| t.get("toolchain").is_some_and(|t| t.get("path").is_some()))
+    })
+}
+
+/// Whether Rust can build for browsers in this project. A part of its own has to be there for that. Chevron looks at
+/// this before the user has started anything.
 pub fn builds_for_browsers(cargo: &Path, folder: &str) -> bool {
+    if brings_compiler(folder) {
+        return false;
+    }
     let rustc = cargo.with_file_name(if cfg!(windows) { "rustc.exe" } else { "rustc" });
     let said = hidden(command(&rustc, folder).args(["--print", "target-libdir", "--target", BROWSER])).output();
     said.is_ok_and(|o| Path::new(String::from_utf8_lossy(&o.stdout).trim()).is_dir())
+}
+
+/// The rustup that takes care of this Rust. Some come from the system's own packages instead.
+pub fn rustup(cargo: &Path) -> Option<PathBuf> {
+    Some(cargo.with_file_name(if cfg!(windows) { "rustup.exe" } else { "rustup" })).filter(|p| crate::session::usable(p))
+}
+
+/// The program that knows Rust code, as a part of the Rust that this project uses. It needs the source code of Rust's
+/// own library beside it, and rustup can add both.
+pub fn analyzer(cargo: &Path, folder: &str) -> Option<PathBuf> {
+    let rustc = cargo.with_file_name(if cfg!(windows) { "rustc.exe" } else { "rustc" });
+    let said = hidden(command(&rustc, folder).args(["--print", "sysroot"])).output().ok().filter(|o| o.status.success())?;
+    let home = PathBuf::from(String::from_utf8_lossy(&said.stdout).trim());
+    let program = home.join("bin").join(if cfg!(windows) { "rust-analyzer.exe" } else { "rust-analyzer" });
+    let source = home.join("lib/rustlib/src/rust/library").is_dir();
+    (crate::session::usable(&program) && (source || rustup(cargo).is_none())).then_some(program)
 }
 
 /// Such as “1.95.0”, for the Rust that this project uses.

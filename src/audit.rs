@@ -809,7 +809,13 @@ impl Log {
 /// Everything that leaves this computer is on record here, too.
 impl dataflow::Witness for Log {
     fn see(&self, entry: &dataflow::Entry) {
-        let note = Note::new(Sort::Left, format!("{} {}", if entry.refused.is_some() { "Kept from" } else { "Sent to" }, entry.kind.plural()));
+        let note = match (entry.kind, &entry.refused) {
+            // This is the other way round. How it ended comes with the download itself.
+            (dataflow::Kind::Here, None) => Note::new(Sort::Files, "Began a download"),
+            (dataflow::Kind::Here, Some(_)) => Note::new(Sort::Files, "Kept from this computer"),
+            (kind, None) => Note::new(Sort::Left, format!("Sent to {}", kind.plural())),
+            (kind, Some(_)) => Note::new(Sort::Left, format!("Kept from {}", kind.plural())),
+        };
         let note = note.about(&entry.to).of(&entry.project).list("what", entry.what.clone()).with("how many", entry.count).with("bytes", entry.size);
         let note = note.with("left out", json!(entry.left_out).as_object().filter(|l| !l.is_empty()).cloned().map(Json::Object));
         self.add(note.ended(entry.refused.clone().map_or(Outcome::Done, Outcome::Refused)));

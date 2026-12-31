@@ -1,7 +1,7 @@
 //! The part of a request's page where the business owner says how to tell that a requirement is met, and which earlier
 //! checks no longer count.
 
-use eframe::egui::{Frame, Id, Margin, Popup, Response, RichText, ScrollArea, Sense, TextEdit, Ui, pos2, vec2};
+use eframe::egui::{Frame, Id, Margin, Response, RichText, Sense, TextEdit, Ui, pos2, vec2};
 
 use crate::agreed::{Check, OWNER};
 use crate::app::App;
@@ -10,7 +10,7 @@ use crate::deploy_view::small;
 use crate::requests::{Choice, Request, Requirement, shorten};
 use crate::requests_view::{WIDE, field, section, words};
 use crate::theme::{self, Kind as Style, Look, button, describe};
-use crate::view::quiet;
+use crate::view::{list_menu, quiet};
 
 /// A place to type, with its name above it.
 fn named(ui: &mut Ui, look: &Look, name: &str, input: TextEdit) -> Response {
@@ -50,14 +50,12 @@ fn pick(ui: &mut Ui, look: &Look, name: &str, shown: &str, width: f32, all: &[(S
     theme::write(ui.painter(), pos2(rect.left() + 12.0, rect.center().y), shown, theme::body(13.5), look.text, (rect.width() - 38.0).max(0.0));
     theme::disclosure(ui.painter(), pos2(rect.right() - 15.0, rect.center().y + 1.0), 1.0, look.soft);
     let mut out = None;
-    Popup::menu(&response).show(|ui| {
-        ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-            for (key, label) in all {
-                if ui.button(label).clicked() {
-                    out = Some(key.clone());
-                }
+    list_menu(&response, 300.0, |ui| {
+        for (key, label) in all {
+            if ui.button(label).clicked() {
+                out = Some(key.clone());
             }
-        });
+        }
     });
     out
 }

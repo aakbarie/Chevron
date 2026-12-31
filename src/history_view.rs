@@ -12,7 +12,6 @@ use crate::document::file_name;
 use crate::explorer::name_of;
 use crate::flow_view::day;
 use crate::history::{Decision, Entry, Sort};
-use crate::machine::Machine;
 use crate::memory::same_path;
 use crate::memory_view::plural;
 use crate::theme::{self, Icon, Look, describe};
@@ -186,9 +185,12 @@ fn details(app: &App, ui: &mut Ui, look: &Look, entry: &Entry, index: usize, act
     let inside = &mut row(ui, place.translate(vec2(-7.0, 0.0)), Layout::left_to_right(Align::Center));
     inside.spacing_mut().item_spacing.x = 2.0;
     if matches!(entry.sort, Sort::Change | Sort::NewFile) {
-        let path = Machine::Local.join(&entry.root, &entry.name);
-        if quiet(inside, look, "Open File").clicked() {
-            actions.push(Box::new(move |app, ctx| app.open_at(ctx, path, None)));
+        // A file on a server can be opened while its project is.
+        if let Some(folder) = app.folder_of(&entry.root).filter(|f| f.is_local() || app.is_open_here(&entry.root)) {
+            let path = folder.path(&entry.name);
+            if quiet(inside, look, "Open File").clicked() {
+                actions.push(Box::new(move |app, ctx| app.open_at(ctx, path, None)));
+            }
         }
     }
     // Tasks can be opened only on the board of the open project.

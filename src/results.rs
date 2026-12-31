@@ -14,7 +14,7 @@ use crate::table_view;
 use crate::terminal::shells;
 use crate::terminal_view;
 use crate::theme::{self, Icon, Look, describe, icon_button};
-use crate::view::{Action, keys, quiet, row, tip};
+use crate::view::{Action, context_menu, keys, menu, quiet, row, tip};
 
 const PAD: f32 = 18.0;
 /// Room for the mark in front of each piece of code.
@@ -197,7 +197,7 @@ fn new_terminal(app: &App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) 
         }
         return;
     }
-    egui::Popup::menu(&button).show(|ui| {
+    menu(&button, |ui| {
         for shell in shells() {
             if ui.button(&shell.name).on_hover_text(&shell.program).clicked() {
                 actions.push(Box::new(move |app, ctx| {
@@ -378,7 +378,7 @@ fn plot(ui: &mut Ui, look: &Look, picture: &mut Picture, view: egui::Vec2) -> Op
     describe(&response, false, "Plot");
     let rect = Rect::from_min_size(rect.min + vec2(0.0, 5.0), whole * scale);
     paint(ui, look, texture, rect);
-    response.context_menu(|ui| {
+    context_menu(&response, |ui| {
         if ui.button("Copy Image").clicked() {
             ui.ctx().copy_image((**image).clone());
         }
@@ -407,7 +407,7 @@ pub fn enlarged(app: &mut App, ctx: &Context) {
         let (rect, response) = ui.allocate_exact_size(whole * scale, Sense::click());
         describe(&response, false, "Large Plot");
         paint(ui, look, texture, rect);
-        response.context_menu(|ui| {
+        context_menu(&response, |ui| {
             if ui.button("Copy Image").clicked() {
                 ui.ctx().copy_image((**image).clone());
             }
