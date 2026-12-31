@@ -72,6 +72,10 @@ impl Contact {
         web::key_for(SERVICE, &self.url)
     }
 
+    pub fn has_key(&self) -> bool {
+        web::has_key(SERVICE, &self.url)
+    }
+
     pub fn version(&self) -> &'static str {
         if self.speech == Speech::Old { "0.3" } else { "1.0" }
     }

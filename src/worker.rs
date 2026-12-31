@@ -5,12 +5,13 @@
 //! the data rules, and what it proposes arrives as letters (see `outside`). It is started in an empty folder.
 //!
 //! Both programs talk in lines of JSON. Claude Code has a format of its own, and GitHub Copilot speaks the
-//! Agent Client Protocol.
+//! Agent Client Protocol. Chevron's own agent is no program: it runs on a thread of the window (see `own`).
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -22,6 +23,8 @@ use crate::agent::{Agent, Message};
 use crate::explorer::name_of;
 use crate::foundry::Foundry;
 use crate::machine::hidden;
+use crate::models::Model;
+use crate::own::Question;
 use crate::relay::Door;
 
 /// Tells Chevron's server for agents which task it works for.
@@ -47,7 +50,7 @@ pub struct Order<'a> {
     pub others: &'a [String],
 }
 
-fn manners(root: &str) -> String {
+pub fn manners(root: &str) -> String {
     format!(
         "You are working inside Chevron, the user's editor, on the project “{}”. Your only tools are those of Chevron. \
          You cannot run commands. What you propose is shown to the user, who accepts or rejects it; check_proposals says what they decided, \
@@ -83,6 +86,7 @@ impl Order<'_> {
                 command.arg(format!("--allow-tool={HERE}"));
                 command.args(["shell", "write", "read", "url", "memory"].map(|t| format!("--deny-tool={t}")));
             }
+            Agent::Own => {}
         }
         command
     }
@@ -91,6 +95,7 @@ impl Order<'_> {
     pub fn tongue(&self) -> Tongue {
         match self.agent {
             Agent::Claude => Tongue::Claude,
+            Agent::Own => Tongue::Own { stop: Arc::default() },
             Agent::Copilot => {
                 let env = json!([{ "name": TASK, "value": self.token }]);
                 let server = json!({ "name": HERE, "command": self.chevron, "args": ["mcp", self.root], "env": env });
@@ -105,10 +110,14 @@ pub enum Tongue {
     Claude,
     /// The Agent Client Protocol: say hello, open a session, then ask.
     Protocol { opening: Value, manners: Option<String>, session: Option<String>, prompt: Option<u64> },
+    /// Chevron's own agent, which looks at this while it works.
+    Own { stop: Arc<AtomicBool> },
 }
 
 enum News {
     Line(Value),
+    /// From Chevron's own agent, which needs no format in between.
+    Said(Message),
     /// It is gone, and why it did not even start.
     Ended(Option<String>),
 }
@@ -150,6 +159,20 @@ pub struct Worker {
     pub door: Option<Door>,
     /// Where its models are, if that is not the user's own account.
     pub foundry: Option<Foundry>,
+    /// The model of Chevron's own agent.
+    pub model: Option<Model>,
+    /// The next question is for a plan.
+    pub plan: bool,
+}
+
+/// Says that the agent is gone, also if its thread fell over.
+struct Farewell<F: Fn()>(Sender<News>, F);
+
+impl<F: Fn()> Drop for Farewell<F> {
+    fn drop(&mut self) {
+        _ = self.0.send(News::Ended(None));
+        (self.1)();
+    }
 }
 
 fn hold<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -236,6 +259,22 @@ impl Worker {
         worker
     }
 
+    /// Let Chevron's own agent work on a thread of the window. `live` gets the questions, a sign to stop, and a way to answer.
+    pub fn inside(live: impl FnOnce(&Receiver<String>, Arc<AtomicBool>, &dyn Fn(Message)) + Send + 'static, wake: impl Fn() + Send + 'static) -> Self {
+        let (out, questions) = channel();
+        let (tell, news) = channel();
+        let stop: Arc<AtomicBool> = Arc::default();
+        let worker = Self::new(Agent::Own, Tongue::Own { stop: stop.clone() }, out, news);
+        thread::spawn(move || {
+            let end = Farewell(tell, wake);
+            live(&questions, stop, &|message| {
+                _ = end.0.send(News::Said(message));
+                (end.1)();
+            });
+        });
+        worker
+    }
+
     /// Talk with something that is there already.
     #[cfg(any(test, feature = "shot"))]
     pub fn connect(input: impl Write + Send + 'static, output: impl Read + Send + 'static, agent: Agent, tongue: Tongue, wake: impl Fn() + Send + 'static) -> Self {
@@ -254,7 +293,7 @@ impl Worker {
         let hello = matches!(tongue, Tongue::Protocol { .. });
         let worker = Self {
             agent,
-            program: match agent { Agent::Claude => "claude", Agent::Copilot => "copilot" }.into(),
+            program: match agent { Agent::Claude => "claude", Agent::Copilot => "copilot", Agent::Own => "chevron" }.into(),
             tongue,
             out: Some(out),
             news,
@@ -271,6 +310,8 @@ impl Worker {
             idle: Instant::now(),
             door: None,
             foundry: None,
+            model: None,
+            plan: false,
         };
         if hello {
             let client = json!({ "name": "chevron", "title": "Chevron", "version": env!("CARGO_PKG_VERSION") });
@@ -316,6 +357,11 @@ impl Worker {
         let number = self.next;
         let message = match &mut self.tongue {
             Tongue::Protocol { session: None, .. } => return,
+            Tongue::Own { stop } => {
+                let Some(text) = self.queue.pop_front() else { return };
+                stop.store(false, Ordering::Relaxed);
+                json!(Question { text, plan: self.plan })
+            }
             Tongue::Claude => {
                 let Some(text) = self.queue.pop_front() else { return };
                 json!({ "type": "user", "message": { "role": "user", "content": [{ "type": "text", "text": text }] } })
@@ -342,6 +388,7 @@ impl Worker {
         match &self.tongue {
             Tongue::Claude => self.send(&json!({ "type": "control_request", "request_id": format!("stop-{}", self.next), "request": { "subtype": "interrupt" } })),
             Tongue::Protocol { session, .. } => self.send(&json!({ "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": session } })),
+            Tongue::Own { stop } => stop.store(true, Ordering::Relaxed),
         }
     }
 
@@ -353,7 +400,18 @@ impl Worker {
                 News::Line(message) => match self.tongue {
                     Tongue::Claude => self.hear_claude(&message, &mut out),
                     Tongue::Protocol { .. } => self.hear_protocol(&message, &mut out),
+                    Tongue::Own { .. } => {}
                 },
+                News::Said(Message::Say(text)) => self.say(&text, &mut out),
+                News::Said(Message::Step(text)) => self.step(text, &mut out),
+                News::Said(Message::Steps(steps)) => {
+                    if self.stopping.is_none() && self.asking {
+                        self.said = false;
+                        out.push(Message::Steps(steps));
+                    }
+                }
+                News::Said(Message::Done) => self.finish(None, &mut out),
+                News::Said(Message::Failed(why)) => self.finish(Some(why), &mut out),
                 News::Ended(why) => {
                     let wanted = self.is_busy() && self.stopping.is_none();
                     self.ended = true;
@@ -404,6 +462,7 @@ impl Worker {
         if signed_out.iter().any(|w| low.contains(w)) {
             return match self.agent {
                 Agent::Claude => format!("Claude Code is not signed in, or its sign-in has ended. Run this in a terminal, and ask again:\n\n{} auth login", self.program),
+                Agent::Own => said,
                 Agent::Copilot => "GitHub Copilot is not signed in. Run “copilot login” in a terminal and ask again. If your organisation has an address of its own at ghe.com, add --host and that address.".into(),
             };
         }
@@ -596,6 +655,9 @@ impl Worker {
     /// Let it finish by itself, but not for longer than this.
     fn close(&mut self, patience: Duration) {
         self.out = None;
+        if let Tongue::Own { stop } = &self.tongue {
+            stop.store(true, Ordering::Relaxed);
+        }
         let mut process = hold(&self.process);
         process.unwanted = true;
         if let Some(mut child) = process.child.take() {
@@ -640,7 +702,7 @@ fn is_own(title: &str) -> bool {
 }
 
 /// What an agent does with a tool, for the user.
-fn deed(title: &str, input: &Value) -> String {
+pub fn deed(title: &str, input: &Value) -> String {
     let get = |key: &str| input[key].as_str().map(|t| t.chars().filter(|c| !c.is_control()).take(100).collect::<String>()).filter(|t| !t.is_empty());
     let with = |key: &str, with: &dyn Fn(String) -> String, without: &str| get(key).map_or(without.to_owned(), with);
     match own_tool(title) {
@@ -665,7 +727,7 @@ fn deed(title: &str, input: &Value) -> String {
 }
 
 /// Why a tool did not do what the agent wanted.
-fn trouble(content: &Value) -> String {
+pub fn trouble(content: &Value) -> String {
     let text = match content {
         Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join(" "),
         Value::String(text) => text.clone(),
@@ -730,6 +792,7 @@ mod tests {
                 out.push(match m {
                     Message::Say(t) => format!("say {t}"),
                     Message::Step(t) => format!("step {t}"),
+                    Message::Steps(all) => format!("steps {}", all.len()),
                     Message::Done => "done".into(),
                     Message::Failed(t) => format!("failed {t}"),
                 });
@@ -1005,7 +1068,7 @@ mod real {
 
     /// The command as the window runs it, but without the user's settings and accounts.
     fn alone(agent: Agent, place: &Place) -> Option<Command> {
-        let program = Computer::this().unwrap().program(agent.client())?;
+        let program = Computer::this().unwrap().program(agent.client()?)?;
         println!("{}", program.display());
         let order = Order { agent, program: &program, desk: &place.desk, chevron: &place.chevron, root: &place.root.to_string_lossy(), token: "test", others: &[] };
         let mut command = order.command();
@@ -1096,6 +1159,7 @@ mod real {
         let tongue = match agent {
             Agent::Claude => Tongue::Claude,
             Agent::Copilot => Tongue::Protocol { opening: json!({ "cwd": place.desk, "mcpServers": [] }), manners: None, session: None, prompt: None },
+            Agent::Own => return None,
         };
         let mut worker = Worker::start(command, agent, tongue, || {});
         worker.foundry = Some(foundry.clone());

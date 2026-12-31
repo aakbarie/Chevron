@@ -6,6 +6,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use dataflow::{Cleared, To};
@@ -43,19 +45,23 @@ const EARLIER: usize = 24_000;
 pub enum Agent {
     Claude,
     Copilot,
+    /// Chevron's own, with a model that the user has connected.
+    Own,
 }
 
 impl Agent {
-    pub const ALL: [Self; 2] = [Self::Claude, Self::Copilot];
+    pub const ALL: [Self; 3] = [Self::Claude, Self::Copilot, Self::Own];
 
     pub fn name(self) -> &'static str {
-        self.client().name()
+        self.client().map_or("Chevron Agent", Client::name)
     }
 
-    pub fn client(self) -> Client {
+    /// The program that has to be installed for it.
+    pub fn client(self) -> Option<Client> {
         match self {
-            Self::Claude => Client::Claude,
-            Self::Copilot => Client::Copilot,
+            Self::Claude => Some(Client::Claude),
+            Self::Copilot => Some(Client::Copilot),
+            Self::Own => None,
         }
     }
 
@@ -98,6 +104,8 @@ pub struct Agents {
     /// Which agent gets the next new task.
     pub chosen: usize,
     pub draft: String,
+    /// The next question is for a plan. Only Chevron's own agent knows the difference.
+    pub plan_first: bool,
     /// Put the keyboard in the box for writing to an agent.
     pub focus: bool,
     pub outbox: Vec<Request>,
@@ -106,7 +114,7 @@ pub struct Agents {
     /// `None` keeps every question in the outbox.
     pub start: Option<Start>,
     /// The programs that work, one for each task.
-    workers: HashMap<u64, Worker>,
+    pub workers: HashMap<u64, Worker>,
     last_id: u64,
 }
 
@@ -148,6 +156,8 @@ pub struct Task {
     looking: Option<String>,
     /// Whether the agent is known to have Chevron's tools.
     equipped: bool,
+    /// The user wants to see a plan before anything is proposed.
+    plan: bool,
     /// What the checks say about its changes.
     pub checks: Report,
     /// The user has asked it whether the README and the guide are still right.
@@ -166,6 +176,8 @@ pub enum Entry {
     Agent(String),
     /// Something the agent did, such as reading a file.
     Step(String),
+    /// What it is going to do, and how far it is.
+    Steps(Vec<Planned>),
     /// What the agent got from Memory Alpha: passages, and how many other projects it knows by name.
     Context { sources: Vec<Source>, projects: usize },
     Problem(String),
@@ -177,8 +189,24 @@ pub enum Message {
     /// More of its answer. Pieces that follow each other are joined.
     Say(String),
     Step(String),
+    /// All steps of its work, each time that one of them changes.
+    Steps(Vec<Planned>),
     Done,
     Failed(String),
+}
+
+/// One step of what an agent is going to do.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Planned {
+    pub text: String,
+    pub state: Progress,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Progress {
+    Waiting,
+    Doing,
+    Done,
 }
 
 pub struct Change {
@@ -250,7 +278,7 @@ impl Agents {
     pub fn begin(&mut self, who: Who, folder: Folder, title: String) -> u64 {
         self.last_id += 1;
         let token = crate::ssh::random_hex();
-        self.tasks.push(Task { id: self.last_id, root: folder.key(), folder, who, token, card: None, title, entries: Vec::new(), changes: Vec::new(), working: false, asks: false, stops: 0, looking: None, equipped: false, checks: Report::default(), asked_about_guide: false, put_away: false, primer: None, priming: false });
+        self.tasks.push(Task { id: self.last_id, root: folder.key(), folder, who, token, card: None, title, entries: Vec::new(), changes: Vec::new(), working: false, asks: false, stops: 0, looking: None, equipped: false, plan: false, checks: Report::default(), asked_about_guide: false, put_away: false, primer: None, priming: false });
         self.last_id
     }
 
@@ -404,7 +432,9 @@ impl App {
     fn send(&mut self, ctx: &Context, id: u64, text: &str, about: Option<String>) {
         // The conversation shows what the agent really gets.
         let clean = self.flow.clean(text);
+        let plan = self.agents.plan_first;
         let Some(task) = self.agents.task(id) else { return };
+        task.plan = plan && task.who == Who::Inside(Agent::Own);
         task.entries.push(Entry::You(clean.text.clone()));
         if !clean.left_out.is_empty() {
             let what: Vec<&str> = clean.left_out.keys().map(|w| w.name()).collect();
@@ -554,8 +584,12 @@ impl App {
             self.agents.start = Some(start);
             self.make_room();
             let worker = worker?;
-            if let (Some(foundry), Some(task)) = (&worker.foundry, self.agents.task(id)) {
-                let step = format!("Uses {} in {}", foundry.for_agent(agent).unwrap_or_default(), crate::foundry::NAME);
+            let source = match (&worker.foundry, &worker.model) {
+                (Some(foundry), _) => Some(format!("Uses {} in {}", foundry.for_agent(agent).unwrap_or_default(), crate::foundry::NAME)),
+                (_, Some(model)) => Some(format!("Uses {} in {}", model.name, model.place())),
+                _ => None,
+            };
+            if let (Some(step), Some(task)) = (source, self.agents.task(id)) {
                 if !task.entries.iter().any(|e| matches!(e, Entry::Step(s) if *s == step)) {
                     task.entries.push(Entry::Step(step));
                 }
@@ -566,7 +600,9 @@ impl App {
         for part in [primer, earlier.filter(|_| !known), context, looking, text].into_iter().flatten() {
             parts.push(part.deliver(&agent.place()).map_err(|r| r.why)?);
         }
+        let plan = self.agents.task(id).is_some_and(|t| t.plan);
         if let Some(worker) = self.agents.workers.get_mut(&id) {
+            worker.plan = plan;
             worker.ask(parts.join("\n\n"));
         }
         Ok(())
@@ -575,7 +611,8 @@ impl App {
     /// An agent only hears at its start where its models are. The next question starts those anew that are not up to date.
     fn let_go_of_outdated(&mut self) {
         let now = |agent| self.settings.foundry.as_ref().filter(|f| f.for_agent(agent).is_some());
-        self.agents.workers.retain(|_, w| w.is_busy() || w.foundry.as_ref() == now(w.agent()));
+        let model = |agent| self.settings.model_in_use().filter(|_| agent == Agent::Own);
+        self.agents.workers.retain(|_, w| w.is_busy() || w.foundry.as_ref() == now(w.agent()) && w.model.as_ref() == model(w.agent()));
     }
 
     /// Each program takes memory. Those that rested longest go first, and start again when they are needed.
@@ -589,7 +626,10 @@ impl App {
 
     /// Which agents can work in the window: those that the user has switched on, if they are there.
     pub fn choose_agents(&mut self) {
-        let there = |a: &Agent| self.outside.links.iter().any(|l| l.client == a.client() && l.program.is_some());
+        let there = |a: &Agent| match a.client() {
+            Some(client) => self.outside.links.iter().any(|l| l.client == client && l.program.is_some()),
+            None => !self.settings.models.is_empty(),
+        };
         let chosen = self.agents.connected.get(self.agents.chosen).copied();
         self.agents.connected = Agent::ALL.into_iter().filter(|a| self.settings.inside.contains(a) && there(a)).collect();
         self.agents.chosen = self.agents.connected.iter().position(|a| Some(*a) == chosen).unwrap_or(0);
@@ -665,6 +705,14 @@ impl App {
                 _ => task.entries.push(Entry::Agent(more)),
             },
             Message::Step(text) => task.entries.push(Entry::Step(text)),
+            Message::Steps(steps) => {
+                // There is one list for each question, and it stays where the news are.
+                let question = task.entries.iter().rposition(|e| matches!(e, Entry::You(_))).unwrap_or(0);
+                if let Some(old) = task.entries.iter().skip(question).position(|e| matches!(e, Entry::Steps(_))) {
+                    task.entries.remove(question + old);
+                }
+                task.entries.push(Entry::Steps(steps));
+            }
             Message::Done => {
                 task.working = false;
                 // Without its tools an agent only talks, and does not say why.
@@ -766,6 +814,7 @@ fn unequipped(agent: Agent) -> String {
     let why = match agent {
         Agent::Claude => "Your organisation may allow only certain MCP servers.",
         Agent::Copilot => "Your organisation may have switched them off: the policy is called “MCP servers in Copilot”, and an administrator can change it on GitHub.",
+        Agent::Own => "Chevron's own folder may be full, or closed to it.",
     };
     format!("{} did not start Chevron's tools, so it could not see your project or propose anything. {why}", agent.name())
 }
@@ -787,12 +836,13 @@ fn earlier(entries: &[Entry], question: &str) -> Option<String> {
 /// Start the program that the user has installed.
 pub fn start(folder: PathBuf) -> Start {
     Box::new(move |app, ctx, agent, place, token| {
+        let Some(client) = agent.client() else { return start_own(app, ctx, place, token, Settings::load) };
         let computer = app.outside.computer.as_ref().ok_or("Chevron doesn't know where it is itself.")?;
         let name = agent.name();
-        let program = computer.program(agent.client()).ok_or_else(|| format!("{name} was not found on this computer."))?;
+        let program = computer.program(client).ok_or_else(|| format!("{name} was not found on this computer."))?;
         std::fs::create_dir_all(&folder).map_err(|e| format!("{name} has no place to start in: {e}"))?;
         let door = (!place.is_local()).then(|| door(app, place, token)).transpose()?;
-        let (others, root) = (computer.servers(agent.client()), place.key());
+        let (others, root) = (computer.servers(client), place.key());
         let order = Order { agent, program: &program, desk: &folder, chevron: &computer.chevron, root: &root, token, others: &others };
         let again = ctx.clone();
         let (mut command, foundry) = (order.command(), app.foundry_for(agent).cloned());
@@ -803,6 +853,17 @@ pub fn start(folder: PathBuf) -> Start {
         (worker.door, worker.foundry) = (door, foundry);
         Ok(worker)
     })
+}
+
+/// Let Chevron's own agent work with the model that the user has chosen. It needs no other program.
+pub fn start_own(app: &App, ctx: &Context, place: &Folder, token: &str, settings: fn() -> Settings) -> Result<Worker, String> {
+    let model = app.settings.model_in_use().ok_or("Chevron Agent has no model yet. Choose “Connect a Model…”.")?.clone();
+    let (line, server, manners) = (model.line()?, answers(app, place, token, settings)?, crate::worker::manners(&place.key()));
+    let (again, uses) = (ctx.clone(), model.clone());
+    let live = move |questions: &_, stop: Arc<AtomicBool>, tell: &dyn Fn(Message)| crate::own::live(uses, line, server().until(stop.clone()), &manners, questions, stop, tell);
+    let mut worker = Worker::inside(live, move || again.request_repaint());
+    worker.model = Some(model);
+    Ok(worker)
 }
 
 /// Makes what answers the agent of a task from inside of this window. It writes into the same audit log.

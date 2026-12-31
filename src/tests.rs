@@ -2569,7 +2569,7 @@ impl Ui {
 
     fn said(&self) -> Vec<String> {
         let entries = self.app.agents.tasks.iter().flat_map(|t| &t.entries);
-        entries.filter_map(|e| match e { Entry::You(t) | Entry::Agent(t) | Entry::Step(t) | Entry::Problem(t) => Some(t.clone()), Entry::Context { .. } => None }).collect()
+        entries.filter_map(|e| match e { Entry::You(t) | Entry::Agent(t) | Entry::Step(t) | Entry::Problem(t) => Some(t.clone()), Entry::Context { .. } | Entry::Steps(_) => None }).collect()
     }
 
     /// Click something that is not in the column with agents, although they have the same there.
@@ -7489,6 +7489,7 @@ fn github_is_connected_with_the_key_of_this_computer() {
     ui.make("ssh/config", "");
     ui.app.servers.config = Some(ui.dir.0.join("ssh/config"));
     ui.app.hubs.pretend = Some(|hub| if hub.host == "git.example.org" { Ok("ana-reyes".into()) } else { Err(format!("{}@{}: Permission denied (publickey).", hub.user, hub.host)) });
+    ui.size = vec2(1280.0, 1000.0);
     ui.app.run(&ctx, Command::ShowIntegrations);
     ui.settle();
     ui.click("GitHub");
@@ -10738,4 +10739,316 @@ fn the_audit_log_tells_which_pictures_a_page_showed() {
     assert_eq!(ui.logged("Files"), ["Opened a file: p.md (Ana, Done)", "Showed a picture on a page: p.md (Ana, Done)"]);
     let shown = ui.log().into_iter().find(|e| e.what == "Showed a picture on a page").unwrap();
     assert_eq!(shown.details()["picture"], "a.png");
+}
+
+// ---- Chevron's own agent
+
+impl Ui {
+    /// A window whose own agent works with a pretend model. That gives these answers in turn, and what it was asked is kept.
+    fn with_own_agent(answers: Vec<String>) -> (Self, std::sync::Arc<std::sync::Mutex<Vec<crate::web::tests::Asked>>>) {
+        let mut ui = Self::new();
+        let left = std::sync::Mutex::new(answers.into_iter());
+        let (url, asked) = crate::web::tests::pretend(move |a| match a.line.as_str() {
+            "GET /api/ps" => (200, r#"{"models":[{"name":"kind:4b","context_length":65536}]}"#.into()),
+            _ => left.lock().unwrap().next().map_or((500, String::new()), |answer| (200, answer)),
+        });
+        let mailbox = Mailbox { folder: ui.dir.0.join("Agents") };
+        ui.app.watch_mail(&ui.ctx.clone(), mailbox);
+        ui.app.settings.models = vec![crate::models::Model { service: crate::models::Service::Ollama, at: url, name: "kind:4b".into(), version: 1 }];
+        ui.app.settings.inside = vec![Agent::Own];
+        ui.app.choose_agents();
+        assert_eq!(ui.app.agents.connected, [Agent::Own], "it needs no program");
+        ui.app.agents.start = Some(Box::new(|app, ctx, agent, place, token| {
+            assert_eq!(agent, Agent::Own);
+            crate::agent::start_own(app, ctx, place, token, Settings::default)
+        }));
+        (ui, asked)
+    }
+}
+
+/// What the model was asked, one request after the other.
+fn bodies(asked: &std::sync::Mutex<Vec<crate::web::tests::Asked>>) -> Vec<serde_json::Value> {
+    asked.lock().unwrap().iter().filter(|a| a.line == "POST /v1/messages").map(|a| serde_json::from_slice(&a.body).unwrap()).collect()
+}
+
+fn says(text: &str) -> String {
+    crate::talk::pretend::events(&[serde_json::json!({ "type": "text", "text": text })], "end_turn")
+}
+
+fn uses(id: &str, name: &str, input: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({ "type": "tool_use", "id": id, "name": name, "input": input })
+}
+
+#[test]
+fn chevrons_own_agent_works_from_question_to_accepted_change() {
+    use crate::talk::pretend::events;
+    use serde_json::json;
+    let steps = |first: &str, second: &str| uses("s", "show_steps", json!({ "steps": [{ "text": "Find it", "state": first }, { "text": "Rename it", "state": second }] }));
+    let (mut ui, asked) = Ui::with_own_agent(vec![
+        events(&[steps("doing", "to do"), uses("r", "read_file", json!({ "path": "main.rs" }))], "tool_use"),
+        events(&[uses("p", "propose_edit", json!({ "path": "main.rs", "old_text": "    let a = 1;", "new_text": "    let count = 1;", "why": "A better name." })), steps("done", "done")], "tool_use"),
+        says("I renamed it."),
+        says("You are welcome."),
+    ]);
+    let _place = ui.keep_a_log();
+    ui.open("main.rs");
+    ui.ask("Rename a to count");
+    ui.wait_for(|ui| ui.sees("Review Change") && !ui.app.agents.working());
+    let entries = &ui.app.agents.tasks[0].entries;
+    assert!(ui.sees("Done: Find it") && ui.sees("Done: Rename it") && !ui.sees("Doing: Find it"), "{:?}", ui.nodes);
+    assert_eq!(entries.iter().filter(|e| matches!(e, Entry::Steps(_))).count(), 1, "there is one list, which changes");
+    assert!(entries.contains(&Entry::Step("Uses kind:4b in Ollama on this computer".into())) && entries.contains(&Entry::Step("Read main.rs".into())), "{entries:?}");
+    assert_eq!(entries.last(), Some(&Entry::Agent("I renamed it.".into())));
+    ui.click("Review Change");
+    ui.click("Accept main.rs");
+    assert!(ui.disk("main.rs").contains("let count = 1;"));
+    ui.ask("Thanks");
+    ui.answered();
+
+    let bodies = bodies(&asked);
+    assert_eq!(bodies.len(), 4);
+    assert!(bodies[1]["messages"][2]["content"][1]["content"].to_string().contains("let a = 1;"), "{}", bodies[1]["messages"]);
+    assert!(bodies[3]["messages"].as_array().unwrap().len() > bodies[2]["messages"].as_array().unwrap().len(), "it is the same conversation");
+    let entries = ui.log();
+    let whats: Vec<&str> = entries.iter().map(|e| e.what.as_str()).collect();
+    for what in ["Asked an agent", "Planned its steps", "Did a step", "Answered"] {
+        assert!(whats.contains(&what), "{what}: {whats:?}");
+    }
+    assert_eq!(entries.iter().find(|e| e.what == "Asked an agent").unwrap().details()["models from"], "kind:4b in Ollama on this computer");
+}
+
+#[test]
+fn a_plan_comes_first_if_the_user_wants_one() {
+    use crate::talk::pretend::events;
+    use serde_json::json;
+    let change = || events(&[uses("p", "propose_file", json!({ "path": "new.rs", "text": "// new\n", "why": "It is needed." }))], "tool_use");
+    let (mut ui, _asked) = Ui::with_own_agent(vec![change(), says("I would add a file."), change(), says("There it is.")]);
+    ui.app.run(&ui.ctx.clone(), Command::AskAgent);
+    ui.settle();
+    ui.click("Plan First");
+    ui.ask("Add a file");
+    ui.answered();
+    assert!(ui.app.agents.tasks[0].changes.is_empty() && ui.sees_part("The user wants a plan first"), "{:?}", ui.nodes);
+    ui.click("Plan First");
+    ui.ask("Do it");
+    ui.wait_for(|ui| !ui.app.agents.tasks[0].changes.is_empty() && !ui.app.agents.working());
+    // Others have no such switch.
+    ui.app.agents.current = None;
+    ui.app.agents.connected = vec![Agent::Claude];
+    ui.settle();
+    assert!(!ui.sees("Plan First"));
+}
+
+#[test]
+fn a_conversation_goes_on_with_another_model() {
+    let (mut ui, asked) = Ui::with_own_agent(vec![says("One is odd."), says("Two is even.")]);
+    let first = ui.app.settings.models[0].clone();
+    ui.app.settings.models.push(crate::models::Model { name: "other:8b".into(), ..first });
+    ui.ask("Is one odd?");
+    ui.answered();
+    let ctx = ui.ctx.clone();
+    ui.click("Chevron Agent  ·  kind:4b");
+    ui.settle();
+    ui.click("Chevron Agent  ·  other:8b");
+    assert_eq!(ui.message(), "Chevron Agent uses other:8b from now on");
+    ui.ask("And two?");
+    ui.answered();
+    let all = bodies(&asked);
+    assert_eq!((&all[0]["model"], &all[1]["model"]), (&"kind:4b".into(), &"other:8b".into()));
+    let told = all[1]["messages"].to_string();
+    assert!(told.contains("Is one odd?") && told.contains("One is odd."), "it knows what was said: {told}");
+    assert!(ui.sees("Uses other:8b in Ollama on this computer"), "{:?}", ui.nodes);
+
+    // The one that is gone is not asked any more.
+    ui.app.part_from_model(&ctx, 1);
+    assert_eq!(ui.app.settings.model_in_use().unwrap().name, "kind:4b");
+    ui.app.part_from_model(&ctx, 0);
+    ui.settle();
+    assert!(ui.app.agents.connected.is_empty() && ui.app.settings.inside.is_empty());
+}
+
+#[test]
+fn chevrons_own_agent_says_what_is_wrong() {
+    let (mut ui, _asked) = Ui::with_own_agent(vec![]);
+    ui.app.settings.models[0].at = "http://127.0.0.1:9".into();
+    ui.ask("Hello");
+    ui.answered();
+    assert!(ui.sees_part("Ollama does not answer on this computer. Start it, and ask again."), "{:?}", ui.nodes);
+    ui.app.settings.models = vec![crate::models::Model { service: crate::models::Service::Bedrock, at: "eu-west-9".into(), name: "opus".into(), version: 0 }];
+    ui.ask("Hello again");
+    ui.answered();
+    assert!(ui.sees_part("The key for Amazon Bedrock (eu-west-9) is not here any more."), "{:?}", ui.nodes);
+}
+
+#[test]
+fn the_user_can_stop_chevrons_own_agent() {
+    let (mut ui, asked) = Ui::with_own_agent(vec![]);
+    // It takes the question, and never answers.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let there = ui.app.settings.models[0].at.clone();
+    ui.app.settings.models[0].at = format!("http://127.0.0.1:{}", silent.local_addr().unwrap().port());
+    ui.ask("Think about it");
+    let start = Instant::now();
+    ui.click("Stop");
+    ui.wait_for(|ui| ui.app.agents.workers.values().all(|w| !w.is_busy()));
+    assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
+    assert!(ui.sees("Stopped"), "{:?}", ui.nodes);
+    ui.app.settings.models[0].at = there;
+    ui.ask("Never mind");
+    ui.answered();
+    assert!(!bodies(&asked).is_empty(), "the next question goes out");
+}
+
+#[test]
+fn models_are_connected_and_disconnected() {
+    use crate::models::{Joining, Service};
+    let mut ui = Ui::new();
+    let _place = ui.keep_a_log();
+    let ctx = ui.ctx.clone();
+    ui.app.models.pretend = Some(|m, key| match (m.service, key) {
+        (Service::Ollama, None) | (_, Some("right")) => Ok(()),
+        _ => Err(format!("{} does not accept this key.\n\nDenied", m.place())),
+    });
+    let fill = |ui: &mut Ui, change: &dyn Fn(&mut Joining)| {
+        let Some(Dialog::Models(joining)) = &mut ui.app.dialog else { panic!("{:?}", ui.nodes) };
+        change(joining);
+        ui.settle();
+        ui.click("Connect");
+    };
+    ui.app.run(&ctx, Command::ShowIntegrations);
+    ui.settle();
+    ui.click("Models for Chevron Agent");
+    ui.click("Amazon Bedrock");
+    let wrong: [(&dyn Fn(&mut Joining), &str); 4] = [
+        (&|j| (j.at, j.name) = ("virginia".into(), "anthropic.claude-opus-5-5".into()), "Enter the region, such as us-east-1. The AWS console shows it at the top right."),
+        (&|j| (j.at, j.name) = ("us-east-1".into(), "Opus 5.5".into()), "“Opus 5.5” is no name for a model. It has no spaces, and only letters, digits and - _ . : / @"),
+        (&|j| j.name = "anthropic.claude-opus-5-5".into(), "Enter the key."),
+        (&|j| j.key = "wrong".into(), "Amazon Bedrock (us-east-1) does not accept this key."),
+    ];
+    for (change, says) in wrong {
+        fill(&mut ui, change);
+        assert!(ui.sees(says), "{says}: {:?}", ui.nodes);
+        assert!(ui.app.settings.models.is_empty() && ui.app.agents.connected.is_empty());
+    }
+    fill(&mut ui, &|j| j.key = " right ".into());
+    assert_eq!(ui.message(), "Chevron Agent uses anthropic.claude-opus-5-5 from now on");
+    assert_eq!((ui.app.agents.connected.as_slice(), ui.app.agents.chosen), (&[Agent::Own][..], 0));
+    let first = ui.app.settings.models[0].clone();
+    assert_eq!(first.key().as_deref(), Some("right"));
+    assert!(!serde_json::to_string(&ui.app.settings).unwrap().contains("right"), "the settings are a file, and the key is not in there");
+    assert!(crate::integrations::keys(&ui.app.settings).contains(&"right".to_owned()), "nothing with this key leaves");
+
+    // A second one in the same place needs no key, and one on this computer never does.
+    ui.app.run(&ctx, Command::ConnectModel);
+    ui.settle();
+    assert!(ui.sees("Use anthropic.claude-opus-5-5 in Amazon Bedrock (us-east-1)") && ui.sees("In use"), "{:?}", ui.nodes);
+    ui.click("Amazon Bedrock");
+    fill(&mut ui, &|j| (j.at, j.name) = ("us-east-1".into(), "anthropic.claude-haiku-5-5".into()));
+    ui.app.run(&ctx, Command::ConnectModel);
+    ui.settle();
+    ui.click("Ollama");
+    assert!(!ui.sees("Key"), "{:?}", ui.nodes);
+    fill(&mut ui, &|j| j.name = "kind:4b".into());
+    assert_eq!(ui.app.settings.models.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["anthropic.claude-opus-5-5", "anthropic.claude-haiku-5-5", "kind:4b"]);
+    assert_eq!(ui.app.settings.model_in_use().unwrap().place(), "Ollama on this computer");
+    // The same one again takes the place of the old one.
+    let version = ui.app.settings.models[1].version;
+    ui.app.run(&ctx, Command::ConnectModel);
+    ui.settle();
+    ui.click("Amazon Bedrock");
+    fill(&mut ui, &|j| (j.at, j.name, j.key) = ("us-east-1".into(), "anthropic.claude-opus-5-5".into(), "right".into()));
+    assert_eq!((ui.app.settings.models.len(), ui.app.settings.model), (3, 0));
+    assert!(ui.app.settings.models[1].version > version, "its neighbour has the new key, too");
+
+    // The list of agents tells which one it is.
+    ui.app.dialog = Some(Dialog::Agents);
+    ui.settle();
+    assert!(ui.sees_part("Uses anthropic.claude-opus-5-5 in Amazon Bedrock (us-east-1)"), "{:?}", ui.nodes);
+    ui.click("Models for Chevron Agent");
+    ui.click("Use kind:4b in Ollama on this computer");
+    assert_eq!(ui.app.settings.model, 2);
+    ui.click("Disconnect anthropic.claude-opus-5-5");
+    assert_eq!((ui.app.settings.model_in_use().unwrap().name.as_str(), first.key().is_some()), ("kind:4b", true), "the other one still needs the key");
+    ui.click("Disconnect anthropic.claude-haiku-5-5");
+    assert_eq!(first.key(), None);
+    ui.click("Disconnect kind:4b");
+    assert!(ui.app.settings.models.is_empty() && ui.app.agents.connected.is_empty());
+    ui.click("Done");
+    let log = format!("{:?}", ui.log());
+    assert!(log.contains("Connected a model") && log.contains("Disconnected a model") && !log.contains("wrong"), "{log}");
+}
+
+#[test]
+fn smoke_models_at_every_size() {
+    use crate::models::{Joining, Model, Service};
+    let mut ui = Ui::new();
+    let long = "x".repeat(300);
+    for size in [vec2(1400.0, 900.0), vec2(720.0, 460.0), vec2(300.0, 200.0), vec2(80.0, 60.0), vec2(3840.0, 2160.0)] {
+        ui.size = size;
+        for count in [0, 1, 12] {
+            ui.app.settings.models = (0..count).map(|i| Model { service: Service::ALL[i % 3], at: long.clone(), name: format!("{i}{long}"), version: 0 }).collect();
+            for service in [None, Some(Service::Foundry), Some(Service::Bedrock), Some(Service::Ollama)] {
+                for (busy, trouble) in [(false, None), (true, None), (false, Some("word ".repeat(200) + "\n\n" + &long))] {
+                    ui.app.dialog = Some(Dialog::Models(Joining { service, at: long.clone(), name: long.clone(), key: long.clone(), busy, trouble }));
+                    ui.settle();
+                }
+            }
+            ui.app.dialog = Some(Dialog::Agents);
+            ui.settle();
+            ui.app.dialog = None;
+            ui.app.settings.inside = vec![Agent::Own];
+            ui.app.choose_agents();
+            ui.app.run(&ui.ctx.clone(), Command::AskAgent);
+            ui.settle();
+        }
+        ui.ask("Hello");
+        let all = [crate::agent::Progress::Done, crate::agent::Progress::Doing, crate::agent::Progress::Waiting].map(|state| crate::agent::Planned { text: "word ".repeat(40), state });
+        ui.hear(Message::Steps(all.to_vec()));
+        ui.app.agents.current = None;
+    }
+}
+
+/// Set `CHEVRON_TEST_MODEL` to the name of a model in Ollama that can use tools, and `CHEVRON_TEST_OLLAMA` to its
+/// address if that is not the usual one. A small model may do something else than it should, so read what it says.
+#[test]
+#[ignore = "asks a real model on this computer"]
+fn chevrons_own_agent_works_with_a_real_model() {
+    use crate::models::Service;
+    let Ok(name) = std::env::var("CHEVRON_TEST_MODEL") else { return };
+    let (mut ui, _) = Ui::with_own_agent(vec![]);
+    let at = std::env::var("CHEVRON_TEST_OLLAMA").unwrap_or("http://127.0.0.1:11434".into());
+    let model = crate::models::Model { service: Service::Ollama, at, name, version: 1 };
+    let nobody = crate::models::Model { name: "nobody-has-this".into(), ..model.clone() };
+    println!("{}", nobody.check(None).unwrap_err());
+    model.check(None).unwrap();
+    ui.app.settings.models = vec![model];
+    let wait = |ui: &mut Ui| {
+        let start = Instant::now();
+        while ui.app.agents.working() {
+            assert!(start.elapsed() < Duration::from_secs(900), "{:?}", ui.said());
+            std::thread::sleep(Duration::from_millis(20));
+            ui.frame(vec![]);
+        }
+        println!("--- after {:?}", start.elapsed());
+        ui.app.agents.tasks[0].entries.iter().for_each(|e| println!("{e:?}"));
+    };
+    ui.open("main.rs");
+    ui.ask("Rename the variable a to count in main.rs, everywhere it is used. Propose the change.");
+    wait(&mut ui);
+    let changes = &ui.app.agents.tasks[0].changes;
+    changes.iter().for_each(|c| println!("--- {}\n{}", c.name, c.after));
+    assert!(changes.iter().any(|c| c.after.contains("let count = 1;") && c.after.contains("let b = count;")), "it proposed something else");
+    assert!(ui.disk("main.rs").contains("let a = 1;"), "nothing is saved before the user agrees");
+    ui.ask("In one short sentence: what did you change?");
+    wait(&mut ui);
+    // Stopping works while a real one writes.
+    ui.ask("Explain every line of main.rs in great detail, in at least 500 words.");
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(8) && ui.app.agents.working() {
+        std::thread::sleep(Duration::from_millis(20));
+        ui.frame(vec![]);
+    }
+    let id = ui.app.agents.tasks[0].id;
+    ui.app.stop(id);
+    ui.wait_for(|ui| ui.app.agents.workers.values().all(|w| !w.is_busy()));
 }

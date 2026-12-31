@@ -8,7 +8,7 @@ use eframe::egui::{
 };
 
 use crate::explorer::name_of;
-use crate::agent::{self, Change, Entry, Task, Verdict, Who};
+use crate::agent::{self, Change, Agent, Entry, Planned, Progress, Task, Verdict, Who};
 use crate::app::{App, Command};
 use crate::cloud::{self, Talk};
 use crate::checks_view;
@@ -20,7 +20,7 @@ use crate::highlight::Syntaxes;
 use crate::markdown::Taste;
 use crate::reader_view::{self, Click, Set};
 use crate::theme::{self, Icon, Kind, Look, button, describe, icon_button};
-use crate::view::{Action, Tab, TOP, list_menu, marked_tab, menu, quiet, row, tip};
+use crate::view::{Action, Tab, TOP, list_menu, marked_tab, menu, quiet, quiet_within, row, tip};
 
 const PAD: f32 = 18.0;
 
@@ -122,16 +122,19 @@ fn introduction(app: &App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) 
         let text = "What agents propose arrives here. You see each change before it is saved, and you decide.";
         ui.label(RichText::new(text).font(theme::prose(19.0)).line_height(Some(27.0)));
         ui.add_space(22.0);
-        for link in &app.outside.links {
-            let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
-            let (name, text) = (link.client.name(), connect_view::state(link));
-            let fits = agent::Agent::ALL.iter().any(|a| a.client() == link.client) && link.program.is_some();
+        let links = app.outside.links.iter().map(|link| {
+            let fits = agent::Agent::ALL.iter().any(|a| a.client() == Some(link.client)) && link.program.is_some();
             // This list shows only while no agent is switched on here, so a plain “Connected” would mislead.
             let text = match link.state {
                 State::On => "Connected elsewhere",
                 State::Off if fits => "Ready to use",
-                _ => text,
+                _ => connect_view::state(link),
             };
+            (link.client.name(), text)
+        });
+        let own = (agent::Agent::Own.name(), if app.settings.models.is_empty() { "Needs a model" } else { "Ready to use" });
+        for (name, text) in links.chain([own]) {
+            let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, format!("{name}: {text}")));
             let p = ui.painter();
             p.hline(rect.x_range(), rect.top(), egui::Stroke::new(1.0, look.line));
@@ -292,6 +295,30 @@ fn voice(ui: &mut Ui, look: &Look, task: &Task, moves: bool, actions: &mut Vec<A
     });
 }
 
+/// One step of the work: a tick when it is done, a light while it goes on, and a ring before that.
+fn planned(ui: &mut Ui, look: &Look, step: &Planned) {
+    let (word, colour) = match step.state {
+        Progress::Waiting => ("To do", look.soft),
+        Progress::Doing => ("Doing", look.text),
+        Progress::Done => ("Done", look.soft),
+    };
+    let wide = (ui.available_width() - 20.0).max(40.0);
+    let text = ui.painter().layout(step.text.clone(), theme::body(13.0), colour, wide);
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), text.size().y + 6.0), Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, format!("{word}: {}", step.text)));
+    let p = ui.painter();
+    let mark = pos2(rect.left() + 6.0, rect.top() + 3.0 + text.size().y.min(18.0) / 2.0);
+    match step.state {
+        Progress::Waiting => _ = p.circle_stroke(mark, 3.5, egui::Stroke::new(1.0, look.faint)),
+        Progress::Doing => _ = p.circle_filled(mark, 3.5, look.working),
+        Progress::Done => {
+            let tick = vec![mark + vec2(-4.0, 0.0), mark + vec2(-1.2, 3.0), mark + vec2(4.0, -3.5)];
+            p.add(egui::Shape::line(tick, egui::Stroke::new(1.5, look.soft)));
+        }
+    }
+    p.galley(pos2(rect.left() + 20.0, rect.top() + 3.0), text, colour);
+}
+
 /// What the agent is doing, and the way to stop it. One that has finished is only named.
 fn busy(ui: &mut Ui, look: &Look, task: &Task, writes: bool, actions: &mut Vec<Action>) {
     let id = task.id;
@@ -358,6 +385,11 @@ fn conversation(ui: &mut Ui, look: &Look, syntaxes: &Syntaxes, task: &Task, Arou
                     Entry::Step(text) => {
                         ui.label(RichText::new(text).font(theme::body(12.5)).color(look.soft));
                         ui.add_space(6.0);
+                    }
+                    Entry::Steps(steps) => {
+                        ui.add_space(4.0);
+                        steps.iter().for_each(|step| planned(ui, look, step));
+                        ui.add_space(10.0);
                     }
                     Entry::Context { sources, projects } => {
                         background(ui, look, (id, i), sources, *projects, actions);
@@ -495,6 +527,21 @@ fn composer(app: &mut App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) 
         (None, _) => ("Ask for a change…", None),
     };
     let busy = far.as_ref().is_some_and(|f| f.1);
+    let own = match current {
+        Some(task) => task.who == Who::Inside(Agent::Own),
+        None => agents.connected.get(agents.chosen) == Some(&Agent::Own),
+    };
+    // Who can answer. With several models, each of them is a choice of its own, also in the middle of a conversation.
+    let models = &app.settings.models;
+    let several = models.len() > 1;
+    let mut answering: Vec<(String, usize, Option<usize>)> = Vec::new();
+    for (i, agent) in agents.connected.iter().enumerate().filter(|a| fixed.is_none() || own && several && *a.1 == Agent::Own) {
+        if *agent == Agent::Own && several {
+            answering.extend(models.iter().enumerate().map(|(m, model)| (titled(agent.name(), &model.name), i, Some(m))));
+        } else {
+            answering.push((agent.name().to_owned(), i, None));
+        }
+    }
     Panel::bottom("composer").show_separator_line(false).frame(Frame::NONE.inner_margin(12.0)).show(ui, |ui| {
         let frame = Frame::NONE.fill(look.page).stroke(egui::Stroke::new(1.0, look.line)).corner_radius(14.0).inner_margin(12.0);
         frame.show(ui, |ui| {
@@ -516,7 +563,7 @@ fn composer(app: &mut App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) 
             });
             ui.add_space(6.0);
             let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
-            {
+            let limit = {
                 let ui = &mut row(ui, line, Layout::right_to_left(Align::Center));
                 let (rect, response) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
                 describe(&response, false, "Send");
@@ -539,20 +586,35 @@ fn composer(app: &mut App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) 
                         }));
                     }
                 }
-            }
+                if own {
+                    let on = agents.plan_first;
+                    let hint = if on { "It looks around and says what it would do, and can't propose changes yet" } else { "It may propose changes, and you decide about each" };
+                    if plan_first(ui, look, on).on_hover_text(hint).clicked() {
+                        agents.plan_first = !on;
+                    }
+                }
+                ui.min_rect().left()
+            };
             {
                 // The name lines up with the text above it, not with the edge of its button.
                 let ui = &mut row(ui, line.translate(vec2(-7.0, 0.0)), Layout::left_to_right(Align::Center));
                 let name = |i: usize| agents.connected.get(i).map_or("", |a| a.name());
-                if let Some(name) = fixed {
+                if let Some(name) = fixed.filter(|_| answering.is_empty()) {
                     ui.add_space(7.0);
                     ui.label(RichText::new(name).font(theme::body(12.0)).color(look.soft));
                 } else {
-                    let chosen = quiet(ui, look, name(agents.chosen));
+                    let who = fixed.unwrap_or(name(agents.chosen));
+                    // The model matters more than whose it is, and there is seldom room for both.
+                    let model = app.settings.model_in_use().filter(|_| own && several).map(|m| m.name.as_str());
+                    let label = model.map_or(who.to_owned(), |m| titled(who, m));
+                    let chosen = quiet_within(ui, look, model.unwrap_or(who), &label, limit - ui.max_rect().left() - 6.0);
                     menu(&chosen, |ui| {
-                        for i in 0..agents.connected.len() {
-                            if ui.button(name(i)).clicked() {
-                                actions.push(Box::new(move |app, _| {
+                        for (name, i, model) in answering {
+                            if ui.button(name).clicked() {
+                                actions.push(Box::new(move |app, ctx| {
+                                    if let Some(model) = model {
+                                        app.use_model(ctx, model);
+                                    }
                                     app.agents.chosen = i;
                                     app.agents.focus = true;
                                 }));
@@ -566,6 +628,25 @@ fn composer(app: &mut App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) 
             }
         });
     });
+}
+
+/// An agent with one of its models.
+fn titled(agent: &str, model: &str) -> String {
+    let short: String = model.chars().take(40).collect();
+    format!("{agent}  ·  {short}{}", if short.len() < model.len() { "…" } else { "" })
+}
+
+/// Whether Chevron's own agent describes what it would do before it proposes anything.
+fn plan_first(ui: &mut Ui, look: &Look, on: bool) -> egui::Response {
+    let colour = if on { look.accent } else { look.soft };
+    let text = theme::set(ui.painter(), "Plan First", theme::body(12.0), colour, f32::INFINITY);
+    let (rect, response) = ui.allocate_exact_size(text.size() + vec2(14.0, 8.0), Sense::click());
+    describe(&response, on, "Plan First");
+    if on || response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(rect, 6.0, look.fill);
+    }
+    ui.painter().galley(rect.center() - text.size() / 2.0, text, colour);
+    response
 }
 
 // ---- Reviewing

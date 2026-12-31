@@ -692,7 +692,8 @@ mod tests {
         // The program's own code is as good as any.
         let root = env!("CARGO_MANIFEST_DIR").to_owned() + "/src";
         let place = Place { machine: &Machine::Local, root: &root, without: &[] };
-        let search = |skips: &Skips, query: &Query| look_through(skips, &place, &query.finder().unwrap().unwrap(), query, &HashMap::new(), MOST, &|| false);
+        // Without a limit: which files come before it depends on which thread is faster, and this code grows.
+        let search = |skips: &Skips, query: &Query| look_through(skips, &place, &query.finder().unwrap().unwrap(), query, &HashMap::new(), usize::MAX, &|| false);
         let used = Skips::default();
         for (text, case, words, pattern) in [("zyzz", false, false, false), ("fn ", false, false, false), ("KELVIN", false, false, false), ("Machine", true, true, false), ("é", false, false, false), ("a", true, true, false), (r"Skips?::\w+\(", false, false, true)] {
             let query = Query { text: text.into(), case, words, pattern };

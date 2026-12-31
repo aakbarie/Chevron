@@ -502,6 +502,11 @@ impl Wrong {
 
 /// Such as `1,234 entries`.
 pub fn how_many(n: i64) -> String {
+    grouped(n) + if n == 1 { " entry" } else { " entries" }
+}
+
+/// Such as `1,234`.
+pub fn grouped(n: i64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, digit) in digits.chars().enumerate() {
@@ -510,7 +515,7 @@ pub fn how_many(n: i64) -> String {
         }
         out.push(digit);
     }
-    out + if n == 1 { " entry" } else { " entries" }
+    out
 }
 
 #[derive(Clone, PartialEq, Debug)]

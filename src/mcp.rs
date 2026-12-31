@@ -68,7 +68,7 @@ pub struct Server {
     /// Who introduced themselves, in the old way.
     client: Mutex<String>,
     /// The agent has hung up.
-    closed: AtomicBool,
+    closed: Arc<AtomicBool>,
 }
 
 /// What a tool says: several parts, or what went wrong.
@@ -127,7 +127,7 @@ impl Server {
             Ok((place, mailbox)) => (place, mailbox, None),
             Err(why) => (Folder::default(), Mailbox { folder: PathBuf::new() }, Some(why)),
         };
-        Self { root: place.key(), place, by: None, trouble, flow, mailbox, history: None, log: Log::default(), settings: Box::new(settings), index: Mutex::new(None), skips: Skips::default(), client: Mutex::new("An agent".into()), closed: AtomicBool::new(false) }
+        Self { root: place.key(), place, by: None, trouble, flow, mailbox, history: None, log: Log::default(), settings: Box::new(settings), index: Mutex::new(None), skips: Skips::default(), client: Mutex::new("An agent".into()), closed: Arc::default() }
     }
 
     /// Work for a task in the window. What the agent proposes belongs to it.
@@ -135,11 +135,21 @@ impl Server {
         Self { by: token.filter(|t| !t.is_empty()), ..self }
     }
 
-    /// Answer until there is nothing more to read.
-    pub fn serve(&self, input: impl BufRead, output: impl Write + Send) {
+    /// Stop to wait for the user as soon as this is set.
+    pub fn until(self, closed: Arc<AtomicBool>) -> Self {
+        Self { closed, ..self }
+    }
+
+    /// Say that the agent of a task has its tools.
+    pub fn begin(&self) {
         if let (Some(token), None) = (&self.by, &self.trouble) {
             self.mailbox.arrive(token);
         }
+    }
+
+    /// Answer until there is nothing more to read.
+    pub fn serve(&self, input: impl BufRead, output: impl Write + Send) {
+        self.begin();
         let output = Mutex::new(output);
         let send = |answer: Option<Value>| {
             if let Some(answer) = answer {
@@ -233,7 +243,7 @@ impl Server {
         Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
     }
 
-    fn instructions(&self) -> String {
+    pub fn instructions(&self) -> String {
         if let Some(why) = &self.trouble {
             return format!("Chevron is the user's editor. Its tools do not work now. {why}");
         }
@@ -261,7 +271,7 @@ impl Server {
     // ---- Tools
 
     /// Do what an agent asks for, and write it down before the agent gets its answer. `None` if there is no such tool.
-    fn call(&self, agent: &str, tool: &str, given: &Value) -> Option<Said> {
+    pub fn call(&self, agent: &str, tool: &str, given: &Value) -> Option<Said> {
         let said = self.act(agent, tool, given);
         if self.log.listens() {
             self.log.add(used_tool(agent, &self.root, tool, given, said.as_ref()));
@@ -767,7 +777,7 @@ fn cut(mut text: String) -> String {
     text
 }
 
-fn tools() -> Value {
+pub fn tools() -> Value {
     let words = |about: &str| json!({ "type": "string", "description": about });
     let count = |about: &str, least: u32| json!({ "type": "integer", "minimum": least, "description": about });
     let tool = |name: &str, title: &str, about: &str, looks: bool, fields: Value, needed: &[&str]| {

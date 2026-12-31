@@ -8,6 +8,7 @@ use crate::connect::{Client, Link, State};
 use crate::deploy_view::{Reaction, body, buttons, copyable, heading, small};
 use crate::errand_view;
 use crate::foundry;
+use crate::models_view;
 use crate::planner::Wish;
 use crate::services_view::choice;
 use crate::theme::{self, Kind, Look, button, describe};
@@ -33,14 +34,17 @@ pub fn sheet(app: &App, ui: &mut Ui, look: &Look) -> Reaction {
     ui.add_space(12.0);
     body(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        part(ui, look, "In this window", "Chevron starts the program that is installed here, and it works with your own account. It gets Chevron's tools and no others: no commands, and no files except through the data rules.");
+        part(ui, look, "In this window", "Claude Code and GitHub Copilot are the programs that are installed here, and they work with your own account. Chevron Agent is a part of Chevron, and works with a model that you connect. They get Chevron's tools and no others: no commands, and no files except through the data rules.");
         for agent in Agent::ALL {
             if let Some(action) = inside(app, ui, look, agent) {
                 out = Reaction::Do(action);
             }
         }
+        if models_view::way_in(app, ui, look, choice) {
+            out = Reaction::Do(Box::new(|app, _| app.offer_models()));
+        }
         let end = app.settings.foundry.as_ref().map_or("Connect", |f| &f.resource);
-        if choice(ui, look, foundry::NAME, "Models from your organisation's own resource, for the agents above", end) {
+        if choice(ui, look, foundry::NAME, "Your organisation's own models, for Claude Code and GitHub Copilot", end) {
             out = Reaction::Do(Box::new(|app, _| app.offer_foundry()));
         }
         let (end, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
@@ -83,22 +87,25 @@ pub fn sheet(app: &App, ui: &mut Ui, look: &Look) -> Reaction {
 pub fn who(app: &App, ui: &mut Ui, look: &Look, plan: &Wish) -> Reaction {
     let mut out = Reaction::Nothing;
     let links = &app.outside.links;
-    let there: Vec<_> = Agent::ALL.into_iter().filter_map(|a| Some((a, links.iter().find(|l| l.client == a.client())?.program.as_ref()?))).collect();
+    let there: Vec<_> = Agent::ALL.into_iter().filter_map(|a| Some((a, place(app, a)?))).collect();
     let text = match () {
-        () if links.is_empty() => "Looking for Claude Code and GitHub Copilot…",
-        () if there.is_empty() => "Neither Claude Code nor GitHub Copilot was found on this computer. Install one of them and try again.",
-        () => "Chevron starts the program that is installed here, and it works with your own account. It gets Chevron's tools and no others. You see each change before it is saved, and you decide.",
+        () if links.is_empty() && there.is_empty() => "Looking for Claude Code and GitHub Copilot…",
+        () if there.is_empty() => "Neither Claude Code nor GitHub Copilot was found on this computer. Install one of them, or connect a model for Chevron Agent.",
+        () => "It gets Chevron's tools and no others. You see each change before it is saved, and you decide. Claude Code and GitHub Copilot work with your own account.",
     };
     heading(ui, look, "Who should plan this?", text);
     ui.add_space(12.0);
     body(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        for (agent, program) in &there {
+        for (agent, place) in &there {
             let agent = *agent;
-            if choice(ui, look, agent.name(), &program.to_string_lossy(), "") {
+            if choice(ui, look, agent.name(), place, "") {
                 let plan = plan.clone();
                 out = Reaction::Do(Box::new(move |app, ctx| app.work_with(ctx, agent, plan)));
             }
+        }
+        if app.settings.models.is_empty() && models_view::way_in(app, ui, look, choice) {
+            out = Reaction::Do(Box::new(|app, _| app.offer_models()));
         }
         if there.iter().any(|t| t.0 == Agent::Copilot) {
             ui.add_space(8.0);
@@ -119,19 +126,27 @@ fn part(ui: &mut Ui, look: &Look, title: &str, text: &str) {
     ui.add_space(10.0);
 }
 
+/// Where an agent is on this computer, or which model it uses. `None` if it can't work here yet.
+fn place(app: &App, agent: Agent) -> Option<String> {
+    match agent.client() {
+        Some(client) => app.outside.links.iter().find(|l| l.client == client)?.program.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        None => app.settings.model_in_use().map(|_| models_view::state(app)),
+    }
+}
+
 /// An agent that can work here. Switching it on is what allows Chevron to start it, so its path is on show.
 fn inside(app: &App, ui: &mut Ui, look: &Look, agent: Agent) -> Option<Action> {
-    let program = app.outside.links.iter().find(|l| l.client == agent.client()).and_then(|l| l.program.clone());
+    let found = place(app, agent);
     let (line, response) = ui.allocate_exact_size(vec2(ui.available_width(), 54.0), Sense::hover());
     ui.painter().hline(line.x_range(), line.top(), Stroke::new(1.0, look.line));
-    let place = program.as_ref().map_or("Not found here".to_owned(), |p| p.to_string_lossy().into_owned());
+    let place = found.clone().unwrap_or_else(|| if agent == Agent::Own { models_view::state(app) } else { "Not found here".into() });
     describe(&response, false, &format!("{} in this window: {place}", agent.name()));
     let p = ui.painter();
     let wide = line.width() - 56.0;
     theme::write(p, line.left_center() - vec2(0.0, 9.0), agent.name(), theme::strong(14.0), look.text, wide);
     theme::write(p, line.left_center() + vec2(0.0, 10.0), &place, theme::body(12.5), look.soft, wide);
     response.on_hover_text(place);
-    program?;
+    found?;
     let on = app.settings.inside.contains(&agent);
     let clicked = theme::switch(ui, pos2(line.right() - 19.0, line.center().y), on, &format!("Use {} in this window", agent.name())).clicked();
     if let Some(foundry) = app.foundry_for(agent) {

@@ -23,6 +23,7 @@ use crate::connect_view;
 use crate::planner_view;
 use crate::flow_view;
 use crate::foundry_view;
+use crate::models_view;
 use crate::git::Repository;
 use crate::git_view;
 use crate::chain_view;
@@ -663,7 +664,12 @@ fn status(app: &mut App, ui: &mut Ui) {
 
 /// A small piece of text that can be clicked.
 pub fn quiet(ui: &mut Ui, look: &Look, label: &str) -> egui::Response {
-    let galley = theme::set(ui.painter(), label, theme::body(12.0), look.soft, f32::INFINITY);
+    quiet_within(ui, look, label, label, f32::INFINITY)
+}
+
+/// The same with a shorter text than its name, and no wider than there is room for.
+pub fn quiet_within(ui: &mut Ui, look: &Look, text: &str, label: &str, width: f32) -> egui::Response {
+    let galley = theme::set(ui.painter(), text, theme::body(12.0), look.soft, width - 14.0);
     let (rect, response) = ui.allocate_exact_size(galley.size() + vec2(14.0, 8.0), Sense::click());
     describe(&response, false, label);
     if response.hovered() || response.has_focus() {
@@ -1271,7 +1277,7 @@ fn dialog(app: &mut App, ctx: &Context) {
     let frame = Frame::NONE.fill(look.card).stroke(Stroke::new(1.0, look.line)).corner_radius(16.0).inner_margin(24.0).shadow(shadow);
     let dimmed = Color32::from_black_alpha(if ctx.theme() == egui::Theme::Dark { 130 } else { 60 });
     let response = Modal::new(Id::unique("dialog")).frame(frame).backdrop_color(dimmed).show(ctx, |ui| {
-        let width = if matches!(dialog, Dialog::Project(_) | Dialog::Share(_) | Dialog::Deploy | Dialog::Left(_) | Dialog::Agents | Dialog::Servers | Dialog::Github(_) | Dialog::Foundry(_) | Dialog::AskWho { .. } | Dialog::Wish(_) | Dialog::Card(_) | Dialog::Push(_) | Dialog::Upload(_) | Dialog::Adding(_) | Dialog::Sending(_) | Dialog::Integration(_) | Dialog::Packing(_) | Dialog::Picture(_) | Dialog::CodeHelp { .. }) { 560.0f32 } else { 440.0 };
+        let width = if matches!(dialog, Dialog::Project(_) | Dialog::Share(_) | Dialog::Deploy | Dialog::Left(_) | Dialog::Agents | Dialog::Servers | Dialog::Github(_) | Dialog::Foundry(_) | Dialog::Models(_) | Dialog::AskWho { .. } | Dialog::Wish(_) | Dialog::Card(_) | Dialog::Push(_) | Dialog::Upload(_) | Dialog::Adding(_) | Dialog::Sending(_) | Dialog::Integration(_) | Dialog::Packing(_) | Dialog::Picture(_) | Dialog::CodeHelp { .. }) { 560.0f32 } else { 440.0 };
         ui.set_width(width.min(ctx.content_rect().width() - 80.0).max(0.0));
         let heading = |ui: &mut Ui, title: &str, text: &str| {
             ui.label(RichText::new(title).font(theme::strong(17.0)));
@@ -1571,6 +1577,11 @@ fn dialog(app: &mut App, ctx: &Context) {
                 Reaction::Close => cancel = true,
                 Reaction::Do(act) => action = Some(act),
             },
+            Dialog::Models(joining) => match models_view::sheet(app, ui, look, joining) {
+                Reaction::Nothing => {}
+                Reaction::Close => cancel = true,
+                Reaction::Do(act) => action = Some(act),
+            },
             Dialog::Foundry(joining) => match foundry_view::sheet(app, ui, look, joining) {
                 Reaction::Nothing => {}
                 Reaction::Close => cancel = true,
@@ -1705,6 +1716,8 @@ fn dialog(app: &mut App, ctx: &Context) {
         app.leave_github();
     } else if matches!(dialog, Dialog::Foundry(_)) {
         app.leave_foundry();
+    } else if matches!(dialog, Dialog::Models(_)) {
+        app.leave_models();
     } else if let Dialog::SaveThere { id, .. } = dialog {
         app.save_no_more(id);
         app.activate(id);

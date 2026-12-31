@@ -8,6 +8,7 @@ use crate::deploy_view::{Reaction, body, copyable, heading, small};
 use crate::errand_view;
 use crate::explorer::name_of;
 use crate::foundry;
+use crate::models_view;
 use crate::integrations::{Integration, Kind, Reach, Setup, is_plain, usage};
 use crate::memory::same_path;
 use crate::memory_view::plural;
@@ -183,8 +184,11 @@ fn services(app: &App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) {
     if service_line(ui, look, "Agent on a Server", "Gets tasks from the board, and speaks A2A", "Add") {
         actions.push(Box::new(|app, _| app.meet_agent()));
     }
+    if models_view::way_in(app, ui, look, service_line) {
+        actions.push(Box::new(|app, _| app.offer_models()));
+    }
     let end = app.settings.foundry.as_ref().map_or("Connect", |f| &f.resource);
-    if service_line(ui, look, foundry::NAME, "Models for the agents in this window", end) {
+    if service_line(ui, look, foundry::NAME, "Models for Claude Code and GitHub Copilot in this window", end) {
         actions.push(Box::new(|app, _| app.offer_foundry()));
     }
     let end = match app.settings.hubs.as_slice() {
@@ -357,7 +361,7 @@ fn fields(app: &mut App, ui: &mut Ui, look: &Look, setup: &mut Setup, kind: Kind
                 ui.add_space(4.0);
             }
         }
-        let keeper = if cfg!(windows) { "Windows keeps the keys in its Credential Manager, not in a file." } else { web::KEEPER };
+        let keeper = web::KEEPER.replace("the key ", "the keys ");
         small(ui, &format!("{keeper} Agents get neither the keys nor their names."), look.soft);
         if let Some(trouble) = &setup.trouble {
             ui.add_space(6.0);

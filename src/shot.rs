@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use eframe::egui::{Context, Id, vec2};
 
-use crate::agent::{Agent, Message};
+use crate::agent::{self, Agent, Message, Planned};
 use crate::app::{App, Command, Dialog, Palette, Pick};
 use crate::terminal::Terminal;
 use crate::board::Idea;
@@ -848,7 +848,77 @@ const SCENES: &[(&str, Step, f64)] = &[
         ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(720.0, 460.0)));
         app.offer_foundry();
     }, 0.9),
+    ("EM1-models", |app, ctx| {
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1360.0, 860.0)));
+        let model = |service, at: &str, name: &str| crate::models::Model { service, at: at.into(), name: name.into(), version: 1 };
+        app.settings.models = vec![
+            model(crate::models::Service::Foundry, "flu-models", "claude-opus-5-6"),
+            model(crate::models::Service::Bedrock, "us-east-1", "anthropic.claude-opus-5-5"),
+        ];
+        app.settings.inside = Agent::ALL.to_vec();
+        app.offer_models();
+    }, 0.9),
+    ("EM2-connect-model", |app, _| {
+        app.dialog = Some(Dialog::Models(crate::models::Joining {
+            service: Some(crate::models::Service::Foundry),
+            at: "flu-models".into(),
+            name: "claude-opus-5-6".into(),
+            key: "not a real key at all".into(),
+            ..Default::default()
+        }));
+    }, 0.6),
+    ("EM3-model-refuses", |app, ctx| {
+        app.run(ctx, Command::DarkAppearance);
+        if let Some(Dialog::Models(joining)) = &mut app.dialog {
+            joining.trouble = Some("Microsoft Foundry (flu-models) has no model with the name “claude-opus-5-6”. Look at “Connect a Model…”.\n\nThe API deployment for this resource does not exist.".into());
+        }
+    }, 0.8),
+    ("EM4-agents-with-models", |app, _| app.dialog = Some(Dialog::Agents), 0.6),
+    ("EM5-models-in-a-small-window", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(720.0, 460.0)));
+        app.offer_models();
+    }, 0.9),
+    ("EM6-ollama-in-a-small-window", |app, _| {
+        app.dialog = Some(Dialog::Models(crate::models::Joining { service: Some(crate::models::Service::Ollama), ..Default::default() }));
+    }, 0.6),
+    ("EM7-own-agent-plans", |app, ctx| {
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1360.0, 860.0)));
+        app.dialog = None;
+        app.integrations.shown = false;
+        app.agents = Default::default();
+        app.agents.connected = Agent::ALL.to_vec();
+        app.agents.chosen = 2;
+        app.agents.plan_first = true;
+        app.open(ctx, join(&in_demo("Apps/Flu Report"), "R/plot_weeks.R"));
+        app.agents.draft = "Show the weeks with the most visits in the report".into();
+        app.run(ctx, Command::AskAgent);
+    }, 0.9),
+    ("EM8-own-agent-works", |app, ctx| {
+        app.ask(ctx);
+        app.agents.plan_first = false;
+        let steps = |states: [agent::Progress; 3]| {
+            let texts = ["Read how the report is made", "Find the busiest weeks", "Add them to the report as a table"];
+            Message::Steps(texts.into_iter().zip(states).map(|(text, state)| Planned { text: text.into(), state }).collect())
+        };
+        app.hear(ctx, 1, Message::Step("Uses claude-opus-5-6 in Microsoft Foundry (flu-models)".into()));
+        app.hear(ctx, 1, Message::Say("I'll look at the report first.".into()));
+        app.hear(ctx, 1, Message::Step("Read reports/weekly.qmd".into()));
+        app.hear(ctx, 1, Message::Step("Searched the files for “visits”".into()));
+        app.hear(ctx, 1, steps([agent::Progress::Done, agent::Progress::Doing, agent::Progress::Waiting]));
+    }, 0.9),
+    ("EM9-dark-own-agent-works", |app, ctx| app.run(ctx, Command::DarkAppearance), 0.8),
+    ("EMA-small-own-agent", |app, ctx| {
+        app.settings.model = 1;
+        app.settings.use_memory = true;
+        app.settings.notes = Some(in_demo("Notes"));
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(720.0, 460.0)));
+    }, 0.9),
     ("E9-dark-integrations", |app, ctx| {
+        app.agents = Default::default();
+        app.settings.models.clear();
+        (app.settings.model, app.settings.notes) = (0, None);
+        app.show_integrations();
         app.settings.foundry = None;
         app.settings.inside.clear();
         app.outside.links.clear();
