@@ -29,6 +29,8 @@ mod lsp;
 #[cfg(target_os = "macos")]
 mod mac;
 mod folder;
+mod foundry;
+mod foundry_view;
 mod guide;
 mod guide_view;
 mod handover;

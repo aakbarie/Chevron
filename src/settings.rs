@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::a2a::Contact;
 use crate::agent::Agent;
 use crate::explorer::moved;
+use crate::foundry::Foundry;
 use crate::hub::Hub;
 use crate::integrations::{self, Integration};
 use crate::history::History;
@@ -62,6 +63,8 @@ pub struct Settings {
     pub steady: Vec<String>,
     /// Servers with repositories that know the SSH key of this computer.
     pub hubs: Vec<Hub>,
+    /// Where agents in the window get their models, if that is not the user's own account.
+    pub foundry: Option<Foundry>,
     pub font_size: f32,
     pub animations: bool,
     /// Open projects with the files that were open the last time.
@@ -134,6 +137,7 @@ impl Default for Settings {
             servers: Vec::new(),
             steady: Vec::new(),
             hubs: Vec::new(),
+            foundry: None,
             font_size: 14.0,
             animations: true,
             reopen: true,

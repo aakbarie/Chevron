@@ -22,6 +22,7 @@ use crate::services_view;
 use crate::connect_view;
 use crate::planner_view;
 use crate::flow_view;
+use crate::foundry_view;
 use crate::git::Repository;
 use crate::git_view;
 use crate::chain_view;
@@ -1242,7 +1243,7 @@ fn dialog(app: &mut App, ctx: &Context) {
     let frame = Frame::NONE.fill(look.card).stroke(Stroke::new(1.0, look.line)).corner_radius(16.0).inner_margin(24.0).shadow(shadow);
     let dimmed = Color32::from_black_alpha(if ctx.theme() == egui::Theme::Dark { 130 } else { 60 });
     let response = Modal::new(Id::unique("dialog")).frame(frame).backdrop_color(dimmed).show(ctx, |ui| {
-        let width = if matches!(dialog, Dialog::Project(_) | Dialog::Share(_) | Dialog::Deploy | Dialog::Left(_) | Dialog::Agents | Dialog::Servers | Dialog::Github(_) | Dialog::AskWho { .. } | Dialog::Wish(_) | Dialog::Card(_) | Dialog::Push(_) | Dialog::Upload(_) | Dialog::Adding(_) | Dialog::Sending(_) | Dialog::Integration(_) | Dialog::Packing(_) | Dialog::Picture(_) | Dialog::CodeHelp { .. }) { 560.0f32 } else { 440.0 };
+        let width = if matches!(dialog, Dialog::Project(_) | Dialog::Share(_) | Dialog::Deploy | Dialog::Left(_) | Dialog::Agents | Dialog::Servers | Dialog::Github(_) | Dialog::Foundry(_) | Dialog::AskWho { .. } | Dialog::Wish(_) | Dialog::Card(_) | Dialog::Push(_) | Dialog::Upload(_) | Dialog::Adding(_) | Dialog::Sending(_) | Dialog::Integration(_) | Dialog::Packing(_) | Dialog::Picture(_) | Dialog::CodeHelp { .. }) { 560.0f32 } else { 440.0 };
         ui.set_width(width.min(ctx.content_rect().width() - 80.0).max(0.0));
         let heading = |ui: &mut Ui, title: &str, text: &str| {
             ui.label(RichText::new(title).font(theme::strong(17.0)));
@@ -1542,6 +1543,11 @@ fn dialog(app: &mut App, ctx: &Context) {
                 Reaction::Close => cancel = true,
                 Reaction::Do(act) => action = Some(act),
             },
+            Dialog::Foundry(joining) => match foundry_view::sheet(app, ui, look, joining) {
+                Reaction::Nothing => {}
+                Reaction::Close => cancel = true,
+                Reaction::Do(act) => action = Some(act),
+            },
             Dialog::SaveThere { id, path } => match server_view::save_there(app, ui, look, *id, path) {
                 Reaction::Nothing => {}
                 Reaction::Close => cancel = true,
@@ -1669,6 +1675,8 @@ fn dialog(app: &mut App, ctx: &Context) {
         app.stop_connecting();
     } else if matches!(dialog, Dialog::Github(_)) {
         app.leave_github();
+    } else if matches!(dialog, Dialog::Foundry(_)) {
+        app.leave_foundry();
     } else if let Dialog::SaveThere { id, .. } = dialog {
         app.save_no_more(id);
         app.activate(id);

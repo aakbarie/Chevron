@@ -1099,6 +1099,7 @@ Some keys have names here: Period is the full stop, Equals is `=`, Minus is `-`,
 |---|---|---|
 | Connect Servers… | – | – |
 | Connect GitHub… | – | – |
+| Connect Microsoft Foundry… | – | – |
 
 ### Panes and terminals
 

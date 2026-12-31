@@ -156,6 +156,7 @@ pub fn keys(settings: &Settings) -> Vec<String> {
     out.extend(settings.accounts.iter().filter_map(|a| last(a.service.name(), &a.server)));
     out.extend(settings.connect.iter().filter_map(|c| last(web::CONNECT, &c.0)));
     out.extend(settings.elsewhere.iter().filter_map(|c| c.key()));
+    out.extend(settings.foundry.iter().filter_map(|f| f.key().ok()?));
     out
 }
 

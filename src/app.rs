@@ -17,6 +17,7 @@ use crate::connect::{Client, Link};
 use crate::git::Outgoing;
 use crate::guide::{self, Guide, Picturing};
 use crate::help::{self, Help, Renaming, Tongue};
+use crate::foundry;
 use crate::hub::{self, Hubs, Joining};
 use crate::history::{self, Past};
 use crate::lsp::Question;
@@ -100,6 +101,7 @@ pub struct App {
     pub integrations: Integrations,
     pub servers: Servers,
     pub hubs: Hubs,
+    pub foundry: foundry::Asking,
     pub repo: Repo,
     pub transfers: Transfers,
     /// The task whose changes are on show in place of a document.
@@ -284,6 +286,8 @@ pub enum Dialog {
     Servers,
     /// Servers with repositories, which know the SSH key of this computer.
     Github(Joining),
+    /// Models from Microsoft Foundry for the agents.
+    Foundry(foundry::Joining),
     /// Where to save on the server that the folder is on.
     SaveThere { id: u64, path: String },
     /// When to pause at a breakpoint.
@@ -407,6 +411,7 @@ pub enum Event {
     Errand(errand::Happened),
     Server(server::Happened),
     Hub(hub::Happened),
+    Foundry(foundry::Answered),
     Transfer(transfer::Happened),
     Git(Happened),
     Search(search::Happened),
@@ -430,7 +435,7 @@ impl Event {
             Self::Places(_) | Self::Browsed { .. } | Self::Previewed { .. } | Self::Worked { .. } | Self::Team { .. } | Self::Past(_) | Self::WrittenDown(_) | Self::Mail(_)
                 | Self::Opened { .. } | Self::Checked(_) | Self::Links(_) | Self::Linked { .. } | Self::BoardTouched(_) | Self::Boards { .. } | Self::BoardsTouched | Self::RulesFound(_)
                 | Self::RulesChosen(_) | Self::RequestsRead(_) | Self::RequestsTouched | Self::Requested { .. } | Self::Delivered { .. } | Self::Moved(_)
-                | Self::Services(_) | Self::Keys(_) | Self::Errand(_) | Self::Server(_) | Self::Hub(_) | Self::Transfer(_) | Self::Learned { .. } | Self::Projects(_) | Self::Searched { .. }
+                | Self::Services(_) | Self::Keys(_) | Self::Errand(_) | Self::Server(_) | Self::Hub(_) | Self::Foundry(_) | Self::Transfer(_) | Self::Learned { .. } | Self::Projects(_) | Self::Searched { .. }
         )
     }
 }
@@ -551,6 +556,7 @@ commands! {
     WhatLeft "What Left This Computer…" None;
     ShowHistory "Show or Hide History" None;
     ConnectAgents "Connect Agents…" None;
+    ConnectFoundry "Connect Microsoft Foundry…" None;
     AgentsHere "Let Agents Use This Project: On or Off" None;
     ConnectServers "Connect Servers…" None;
     ConnectGithub "Connect GitHub…" None;
@@ -620,6 +626,7 @@ impl App {
             integrations: Integrations::default(),
             servers: Servers::default(),
             hubs: Hubs::default(),
+            foundry: foundry::Asking::default(),
             repo: Repo::default(),
             transfers: Transfers::default(),
             review: None,
@@ -819,6 +826,7 @@ impl App {
             Event::Chain(what) => self.chain_happened(ctx, what),
             Event::Server(what) => self.server_happened(ctx, what),
             Event::Hub(what) => self.hub_happened(ctx, what),
+            Event::Foundry(answered) => self.foundry_answered(ctx, answered),
             Event::Transfer(what) => self.on_transfer(ctx, what),
             Event::BoardSaved(result) => self.finish_saving_board(ctx, result),
             Event::PlannerDone { task, letters } => self.finish_planner(ctx, task, letters),
@@ -1667,6 +1675,7 @@ impl App {
             Command::ConnectAgents => self.offer_agents(ctx),
             Command::ConnectServers => self.offer_servers(),
             Command::ConnectGithub => self.offer_github(),
+            Command::ConnectFoundry => self.offer_foundry(),
             Command::ShowIntegrations if self.integrations.shown => self.back(),
             Command::ShowIntegrations => self.show_integrations(),
             Command::ShowOverview if self.overview.shown => self.back(),

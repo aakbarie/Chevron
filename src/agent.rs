@@ -458,6 +458,9 @@ impl App {
     /// Send what is in the outbox, and take in what agents in the window say.
     pub fn follow_agents(&mut self, ctx: &Context) {
         if self.agents.start.is_some() {
+            if !self.agents.outbox.is_empty() {
+                self.let_go_of_outdated();
+            }
             for request in std::mem::take(&mut self.agents.outbox) {
                 match request {
                     Request::Stop { task } => {
@@ -547,7 +550,14 @@ impl App {
             let worker = start(self, ctx, agent, &folder, &token);
             self.agents.start = Some(start);
             self.make_room();
-            self.agents.workers.insert(id, worker?);
+            let worker = worker?;
+            if let (Some(foundry), Some(task)) = (&worker.foundry, self.agents.task(id)) {
+                let step = format!("Uses {} in {}", foundry.for_agent(agent).unwrap_or_default(), crate::foundry::NAME);
+                if !task.entries.iter().any(|e| matches!(e, Entry::Step(s) if *s == step)) {
+                    task.entries.push(Entry::Step(step));
+                }
+            }
+            self.agents.workers.insert(id, worker);
         }
         let mut parts = Vec::new();
         for part in [primer, earlier.filter(|_| !known), context, looking, text].into_iter().flatten() {
@@ -557,6 +567,12 @@ impl App {
             worker.ask(parts.join("\n\n"));
         }
         Ok(())
+    }
+
+    /// An agent only hears at its start where its models are. The next question starts those anew that are not up to date.
+    fn let_go_of_outdated(&mut self) {
+        let now = |agent| self.settings.foundry.as_ref().filter(|f| f.for_agent(agent).is_some());
+        self.agents.workers.retain(|_, w| w.is_busy() || w.foundry.as_ref() == now(w.agent()));
     }
 
     /// Each program takes memory. Those that rested longest go first, and start again when they are needed.
@@ -771,8 +787,12 @@ pub fn start(folder: PathBuf) -> Start {
         let (others, root) = (computer.servers(agent.client()), place.key());
         let order = Order { agent, program: &program, desk: &folder, chevron: &computer.chevron, root: &root, token, others: &others };
         let again = ctx.clone();
-        let mut worker = Worker::start(order.command(), agent, order.tongue(), move || again.request_repaint());
-        worker.door = door;
+        let (mut command, foundry) = (order.command(), app.foundry_for(agent).cloned());
+        if let Some(foundry) = &foundry {
+            foundry.prepare(&mut command, agent, foundry.key()?.as_deref(), &foundry.places());
+        }
+        let mut worker = Worker::start(command, agent, order.tongue(), move || again.request_repaint());
+        (worker.door, worker.foundry) = (door, foundry);
         Ok(worker)
     })
 }

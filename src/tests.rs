@@ -7203,6 +7203,129 @@ fn github_is_connected_with_the_key_of_this_computer() {
 }
 
 #[test]
+fn agents_use_models_from_foundry() {
+    use crate::foundry::{Joining, NAME};
+    let mut ui = Ui::with_worker(|_, _, _| {});
+    let ctx = ui.ctx.clone();
+    ui.app.foundry.pretend = Some(|f, key| match key {
+        Some("right") | None => Ok(()),
+        Some(_) => Err(format!("{} does not accept this key.", f.resource)),
+    });
+    ui.app.run(&ctx, Command::ShowIntegrations);
+    ui.settle();
+    ui.click(NAME);
+    let fill = |ui: &mut Ui, change: &dyn Fn(&mut Joining)| {
+        let Some(Dialog::Foundry(joining)) = &mut ui.app.dialog else { panic!("{:?}", ui.nodes) };
+        change(joining);
+        ui.settle();
+        ui.click("Connect");
+    };
+    let wrong: [(&dyn Fn(&mut Joining), &str); 4] = [
+        (&|j| (j.resource, j.claude) = ("https://models.example.org".into(), "flu-claude".into()), "Enter the name of the resource, or its address, such as https://my-resource.services.ai.azure.com."),
+        (&|j| (j.resource, j.claude) = ("https://flu-models.services.ai.azure.com/api/projects/flu".into(), "--help".into()), "“--help” is no name for a deployment. It has only letters, digits, hyphens, dots and underscores."),
+        (&|j| (j.claude, j.copilot) = (String::new(), "team-gpt".into()), "GitHub Copilot needs a key. Only Claude Code can use your Microsoft account."),
+        (&|j| (j.claude, j.key) = ("flu-claude".into(), "wrong".into()), "flu-models does not accept this key."),
+    ];
+    for (change, says) in wrong {
+        fill(&mut ui, change);
+        assert!(ui.sees(says), "{says}: {:?}", ui.nodes);
+        assert!(ui.app.settings.foundry.is_none());
+    }
+    ui.app.settings.inside = vec![Agent::Claude];
+    fill(&mut ui, &|j| (j.key, j.copilot) = ("right".into(), String::new()));
+    assert_eq!(ui.message(), "Claude Code uses Microsoft Foundry from now on");
+    let foundry = ui.app.settings.foundry.clone().unwrap();
+    assert_eq!((foundry.resource.as_str(), foundry.key(), foundry.by_account), ("flu-models", Ok(Some("right".into())), false));
+    assert!(!serde_json::to_string(&ui.app.settings).unwrap().contains("right"), "the settings are a file, and the key is not in there");
+    assert!(crate::integrations::keys(&ui.app.settings).contains(&"right".to_owned()), "nothing with this key leaves");
+    assert!(ui.app.foundry_for(Agent::Claude).is_some() && ui.app.foundry_for(Agent::Copilot).is_none());
+
+    // The key stays where it is unless somebody types another one, and only for this resource.
+    ui.app.run(&ctx, Command::ConnectFoundry);
+    ui.settle();
+    let Some(Dialog::Foundry(joining)) = &mut ui.app.dialog else { panic!() };
+    assert!(joining.has_key() && joining.key.is_empty());
+    joining.small = "flu-quick".into();
+    ui.settle();
+    ui.click("Save");
+    let next = ui.app.settings.foundry.clone().unwrap();
+    assert_eq!((next.version, next.small.as_str(), next.key()), (foundry.version + 1, "flu-quick", Ok(Some("right".into()))));
+    ui.app.run(&ctx, Command::ConnectFoundry);
+    let Some(Dialog::Foundry(joining)) = &mut ui.app.dialog else { panic!() };
+    joining.resource = "other-models".into();
+    assert!(!joining.has_key());
+    ui.settle();
+    ui.click("Save");
+    let next = ui.app.settings.foundry.clone().unwrap();
+    assert!(next.by_account && next.key() == Ok(None) && crate::web::key_for(NAME, "flu-models").is_none(), "the old key is gone");
+
+    // Agents that are on show where their models are.
+    ui.app.outside.links = vec![crate::connect::Link { client: crate::connect::Client::Claude, program: Some("claude".into()), state: crate::connect::State::Off }];
+    ui.app.dialog = Some(Dialog::Agents);
+    ui.settle();
+    assert!(ui.sees("Uses flu-claude in Microsoft Foundry, not your own account"), "{:?}", ui.nodes);
+    ui.click(NAME);
+    ui.click("Disconnect");
+    assert_eq!(ui.message(), "Agents use your own accounts again");
+    assert!(ui.app.settings.foundry.is_none() && crate::web::key_for(NAME, "other-models").is_none());
+}
+
+#[test]
+fn an_agent_starts_again_when_its_models_move() {
+    let mut ui = Ui::with_worker(|_, _, _| {});
+    // Each start asks where the models are, as the real one does.
+    let start = ui.app.agents.start.take().unwrap();
+    let count = std::rc::Rc::new(std::cell::Cell::new(0));
+    let counted = count.clone();
+    ui.app.agents.start = Some(Box::new(move |app, ctx, agent, place, token| {
+        counted.set(counted.get() + 1);
+        let mut worker = start(app, ctx, agent, place, token)?;
+        worker.foundry = app.foundry_for(agent).cloned();
+        Ok(worker)
+    }));
+    ui.ask("One");
+    ui.wait_for(|ui| !ui.app.agents.working());
+    ui.ask("Two");
+    ui.wait_for(|ui| !ui.app.agents.working());
+    assert_eq!(count.get(), 1, "it only rested");
+    let mut foundry = crate::foundry::Foundry { resource: "flu-models".into(), by_account: true, claude: "flu-claude".into(), ..Default::default() };
+    for (question, starts) in [("Three", 2), ("Four", 2)] {
+        ui.app.settings.foundry = Some(foundry.clone());
+        ui.ask(question);
+        ui.wait_for(|ui| !ui.app.agents.working());
+        assert_eq!(count.get(), starts, "{question}");
+    }
+    assert!(ui.sees("Uses flu-claude in Microsoft Foundry"), "{:?}", ui.nodes);
+    foundry.version += 1;
+    ui.app.settings.foundry = Some(foundry);
+    ui.ask("Five");
+    ui.wait_for(|ui| !ui.app.agents.working());
+    ui.app.settings.foundry = None;
+    ui.ask("Six");
+    ui.wait_for(|ui| !ui.app.agents.working());
+    assert_eq!(count.get(), 4, "another key, and then none of it");
+}
+
+#[test]
+fn smoke_foundry_at_every_size() {
+    let mut ui = Ui::new();
+    let long = "x".repeat(300);
+    for size in [vec2(1400.0, 900.0), vec2(720.0, 460.0), vec2(300.0, 200.0), vec2(80.0, 60.0), vec2(3840.0, 2160.0)] {
+        ui.size = size;
+        for there in [false, true] {
+            ui.app.settings.foundry = there.then(|| crate::foundry::Foundry { resource: long.clone(), claude: long.clone(), copilot: long.clone(), ..Default::default() });
+            for (busy, trouble) in [(false, None), (true, None), (false, Some("word ".repeat(200) + "\n\n" + &long))] {
+                ui.app.dialog = Some(Dialog::Foundry(crate::foundry::Joining { resource: long.clone(), claude: long.clone(), copilot: long.clone(), busy, trouble, ..Default::default() }));
+                ui.settle();
+            }
+            ui.app.dialog = Some(Dialog::Agents);
+            ui.settle();
+        }
+        ui.app.dialog = None;
+    }
+}
+
+#[test]
 fn smoke_connecting_servers_and_github_at_every_size() {
     use crate::steady::State;
     let Some(mut ui) = Ui::with_a_server() else { return };

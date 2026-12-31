@@ -7,6 +7,7 @@ use crate::board_view::segments;
 use crate::deploy_view::{Reaction, body, copyable, heading, small};
 use crate::errand_view;
 use crate::explorer::name_of;
+use crate::foundry;
 use crate::integrations::{Integration, Kind, Reach, Setup, is_plain, usage};
 use crate::memory::same_path;
 use crate::memory_view::plural;
@@ -181,6 +182,10 @@ fn services(app: &App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) {
     }
     if service_line(ui, look, "Agent on a Server", "Gets tasks from the board, and speaks A2A", "Add") {
         actions.push(Box::new(|app, _| app.meet_agent()));
+    }
+    let end = app.settings.foundry.as_ref().map_or("Connect", |f| &f.resource);
+    if service_line(ui, look, foundry::NAME, "Models for the agents in this window", end) {
+        actions.push(Box::new(|app, _| app.offer_foundry()));
     }
     let end = match app.settings.hubs.as_slice() {
         [] => "Connect".to_owned(),

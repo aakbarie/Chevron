@@ -7,6 +7,7 @@ use crate::app::{App, Dialog};
 use crate::connect::{Client, Link, State};
 use crate::deploy_view::{Reaction, body, buttons, copyable, heading, small};
 use crate::errand_view;
+use crate::foundry;
 use crate::planner::Wish;
 use crate::services_view::choice;
 use crate::theme::{self, Kind, Look, button, describe};
@@ -37,6 +38,10 @@ pub fn sheet(app: &App, ui: &mut Ui, look: &Look) -> Reaction {
             if let Some(action) = inside(app, ui, look, agent) {
                 out = Reaction::Do(action);
             }
+        }
+        let end = app.settings.foundry.as_ref().map_or("Connect", |f| &f.resource);
+        if choice(ui, look, foundry::NAME, "Models from your organisation's own resource, for the agents above", end) {
+            out = Reaction::Do(Box::new(|app, _| app.offer_foundry()));
         }
         let (end, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
         ui.painter().hline(end.x_range(), end.top(), Stroke::new(1.0, look.line));
@@ -129,7 +134,10 @@ fn inside(app: &App, ui: &mut Ui, look: &Look, agent: Agent) -> Option<Action> {
     program?;
     let on = app.settings.inside.contains(&agent);
     let clicked = theme::switch(ui, pos2(line.right() - 19.0, line.center().y), on, &format!("Use {} in this window", agent.name())).clicked();
-    if on && agent == Agent::Copilot {
+    if let Some(foundry) = app.foundry_for(agent) {
+        small(ui, &format!("Uses {} in {}, not your own account", foundry.for_agent(agent).unwrap_or_default(), foundry::NAME), look.soft);
+        ui.add_space(12.0);
+    } else if on && agent == Agent::Copilot {
         small(ui, POLICIES, look.soft);
         ui.add_space(12.0);
     }
