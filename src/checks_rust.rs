@@ -120,9 +120,7 @@ pub fn runs_in_build(name: &str, text_of: &dyn Fn(&str) -> Option<String>) -> bo
     if chooses_packages(name) || name.split('/').any(|part| part == ".cargo") {
         return true;
     }
-    if !name.ends_with(".rs") {
-        return false;
-    }
+    let is_code = name.ends_with(".rs");
     let mut folder = name;
     while !folder.is_empty() {
         folder = folder.rsplit_once('/').map_or("", |f| f.0);
@@ -140,10 +138,10 @@ pub fn runs_in_build(name: &str, text_of: &dyn Fn(&str) -> Option<String>) -> bo
             let script = script.trim_start_matches("./");
             // What is beside it belongs to it, unless that is where all of the code is.
             let beside = script.rsplit_once('/').map(|f| f.0).filter(|f| *f != "src");
-            inside == script || beside.is_some_and(|f| inside.strip_prefix(f).is_some_and(|rest| rest.starts_with('/')))
+            inside == script || is_code && beside.is_some_and(|f| inside.strip_prefix(f).is_some_and(|rest| rest.starts_with('/')))
         };
         let is_macro = manifest.get("lib").is_some_and(|lib| ["proc-macro", "proc_macro"].iter().any(|k| lib.get(k).and_then(toml::Value::as_bool) == Some(true)));
-        return is_macro && !is_test(name) || scripts.into_iter().any(is_script);
+        return is_macro && is_code && !is_test(name) || scripts.into_iter().any(is_script);
     }
     // Nobody can say which package it belongs to, so its name has to do.
     crate::document::file_name(name) == "build.rs"

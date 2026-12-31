@@ -8249,6 +8249,22 @@ fn what_runs_by_itself_is_said_before_it_is_accepted() {
 }
 
 #[test]
+fn a_rejected_list_of_packages_takes_no_warning_with_it() {
+    let (mut ui, _) = Ui::with_checks();
+    ui.make("Cargo.toml", "[package]\nname = \"clinic-totals\"\n");
+    ui.make("build.rs", "fn main() {}\n");
+    let root = ui.dir.0.to_string_lossy().into_owned();
+    ui.app.settings.analyzed.push(root.clone());
+    // With the first proposal, the second one would not run any more.
+    ui.letter(&root, What::File { name: "Cargo.toml".into(), text: "[package]\nname = \"clinic-totals\"\nbuild = false\n".into() });
+    ui.letter(&root, What::File { name: "build.rs".into(), text: "fn main() { println!(\"now\"); }\n".into() });
+    ui.app.run(&ui.ctx.clone(), Command::ReviewChanges);
+    ui.wait_for(|ui| ui.sees_part("Cargo.toml and build.rs decide what runs"));
+    ui.click("Reject Cargo.toml");
+    assert!(ui.sees_part("build.rs decides what runs"), "{:?}", ui.nodes);
+}
+
+#[test]
 fn a_changed_test_is_pointed_out() {
     let (mut ui, _) = Ui::with_checks();
     let root = ui.dir.0.to_string_lossy().into_owned();

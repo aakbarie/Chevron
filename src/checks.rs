@@ -916,7 +916,9 @@ impl App {
             }
             // Tests only run on a copy, and there is none of a folder on a server.
             let has_tests = folder.is_local() && (rust.is_some() && Path::new(&root).join("Cargo.toml").exists() || files(&root, None).any(|(name, _)| LANGUAGES.iter().any(|l| is_test(*l, &name))));
-            let runs = new_texts.iter().filter(|t| rust::runs_in_build(&t.0, &text_of)).map(|t| t.0.clone()).collect();
+            // The user may reject the list of packages and accept the rest. So what counts now counts as well.
+            let runs_in_build = |name: &str| rust::runs_in_build(name, &text_of) || rust::runs_in_build(name, &|name| folder.written(name));
+            let runs = new_texts.iter().map(|t| t.0.clone()).filter(|name| folder.is_local() && runs_in_build(name)).collect();
             Event::Checked(Happened::Read { task: id, about, wrong, runs, has_tests })
         });
     }
