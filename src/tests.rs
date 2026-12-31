@@ -6168,7 +6168,8 @@ fn without_rust_the_sheet_leads_to_it() {
 #[test]
 fn rust_is_checked_when_it_is_saved() {
     let mut ui = with_rust_help("fn totals() {\n    oops();\n}\n");
-    assert_eq!(ui.app.marks_of(ui.app.active).len(), 1, "a file that was just opened is as good as saved");
+    // A file that was just opened is as good as saved.
+    ui.wait_for(|ui| ui.app.marks_of(ui.app.active).len() == 1);
     ui.go(0);
     ui.typing("// Counts");
     ui.press(Modifiers::NONE, Key::Enter);
@@ -6179,8 +6180,8 @@ fn rust_is_checked_when_it_is_saved() {
     ui.press(Modifiers::NONE, Key::Enter);
     assert_eq!(ui.app.marks_of(ui.app.active).len(), 1, "a new mistake shows after saving");
     ui.app.run(&ui.ctx.clone(), Command::Save);
-    ui.settle();
-    assert_eq!(ui.app.marks_of(ui.app.active)[0].line, 0, "and the small server only looks for the first one");
+    // The small server only looks for the first one.
+    ui.wait_for(|ui| ui.app.marks_of(ui.app.active).first().is_some_and(|m| m.line == 0));
 }
 
 #[test]

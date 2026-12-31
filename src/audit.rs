@@ -547,6 +547,11 @@ impl Book {
         };
         make().map_err(|e| e.to_string())?;
         let base = Database::open(&self.file, Open::Create)?;
+        // Making sure of it is a write like any other, and keeps other windows waiting. So look first.
+        let parts = base.number("SELECT count(*) FROM sqlite_master WHERE name IN ('entry', 'no_update', 'no_delete', 'by_sort', 'by_project')", &[])?;
+        if parts == Some(5) && base.number("PRAGMA user_version", &[])? == Some(FORM) {
+            return Ok(base);
+        }
         base.together(|| {
             let form = base.number("PRAGMA user_version", &[])?.unwrap_or_default();
             if form > FORM {

@@ -21,13 +21,24 @@ const FULL_MUTEX: c_int = 0x1_0000;
 /// The kinds of values in a column that are not text.
 const NUMBER: c_int = 1;
 
-/// How long to wait while another window writes.
-const PATIENCE: c_int = 5_000;
+/// How long to wait while another window writes, and how long until the next look. Both in thousandths of a second.
+const PATIENCE: c_int = 30_000;
+const STEP: c_int = 5;
 
 type Raw = *mut c_void;
 type Forget = isize;
 /// SQLite makes a copy of a text, because ours is gone before it is written.
 const COPY: Forget = -1;
+
+/// What SQLite asks while somebody else has the file, together with how often it has asked before.
+type Wait = unsafe extern "system" fn(*mut c_void, c_int) -> c_int;
+
+/// Wait for whoever else has the file. SQLite's own way looks only every tenth of a second in the end. If several
+/// windows write at once and the drive is slow, one of them never finds a gap like that, and gives up.
+unsafe extern "system" fn wait_a_little(_: *mut c_void, times: c_int) -> c_int {
+    std::thread::sleep(std::time::Duration::from_millis(u64::from(times.clamp(1, STEP).unsigned_abs())));
+    c_int::from(times < PATIENCE / STEP)
+}
 
 macro_rules! functions {
     ($($name:ident: fn($($kind:ty),*) $(-> $out:ty)?;)*) => {
@@ -54,7 +65,7 @@ macro_rules! functions {
 functions! {
     open_v2: fn(*const c_char, *mut Raw, c_int, *const c_char) -> c_int;
     close_v2: fn(Raw) -> c_int;
-    busy_timeout: fn(Raw, c_int) -> c_int;
+    busy_handler: fn(Raw, Wait, *mut c_void) -> c_int;
     errmsg: fn(Raw) -> *const c_char;
     extended_errcode: fn(Raw) -> c_int;
     prepare_v2: fn(Raw, *const c_char, c_int, *mut Raw, *mut *const c_char) -> c_int;
@@ -135,7 +146,7 @@ impl Database {
             return Err(out.trouble());
         }
         // SAFETY: The database is open.
-        unsafe { (library.busy_timeout)(raw, PATIENCE) };
+        unsafe { (library.busy_handler)(raw, wait_a_little, null_mut()) };
         // SQLite has a mode for reading only. But if one thread uses it while another one writes, the SQLite of macOS 27
         // now and then loses its lock on the file, and then nothing can be written. So this one just promises it.
         if how == Open::Read {
@@ -340,6 +351,26 @@ mod tests {
             done.store(true, Ordering::Relaxed);
             assert!(trouble.is_empty(), "{} {trouble:?}", trouble.len());
         });
+    }
+
+    #[test]
+    fn nobody_waits_in_vain_on_a_slow_drive() {
+        let dir = TempDir::new();
+        let file = dir.0.join("a.sqlite");
+        Database::open(&file, Open::Create).unwrap().run("CREATE TABLE thing (n INTEGER)", &[]).unwrap();
+        let write = || {
+            let base = Database::open(&file, Open::Write)?;
+            base.together(|| {
+                // Each keeps the others out for most of the time, as if saving took that long.
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                base.run("INSERT INTO thing VALUES (1)", &[])
+            })
+        };
+        let trouble: Vec<String> = std::thread::scope(|scope| {
+            let all: Vec<_> = (0..4).map(|_| scope.spawn(|| (0..25).filter_map(|_| write().err()).collect::<Vec<_>>())).collect();
+            all.into_iter().flat_map(|writer| writer.join().unwrap()).collect()
+        });
+        assert!(trouble.is_empty(), "{trouble:?}");
     }
 
     #[test]
