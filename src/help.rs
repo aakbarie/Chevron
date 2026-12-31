@@ -685,14 +685,17 @@ impl App {
         let target = self.own_name(&place.path);
         // The way back starts in the project that the name leads to.
         let room = self.room_for(&Machine::Local, &target).unwrap_or(self.rooms.here());
-        self.within(room, |app| {
-            app.help.trail.push((path, here));
-            let extra = app.help.trail.len().saturating_sub(TRAIL);
-            app.help.trail.drain(..extra);
-        });
+        self.within(room, |app| app.leave_trail(path, here));
         let open = self.all_docs().find(|d| d.path.as_ref() == Some(&target));
         let col = open.and_then(|d| d.text.split('\n').nth(place.from.line)).map_or(place.from.col, |l| place.from.col_in(l));
         self.open_there(ctx, Machine::Local, target, place.from.line, col..col);
+    }
+
+    /// Remember a place to come back to.
+    pub fn leave_trail(&mut self, path: String, at: usize) {
+        self.help.trail.push((path, at));
+        let extra = self.help.trail.len().saturating_sub(TRAIL);
+        self.help.trail.drain(..extra);
     }
 
     /// Back to where the last jump started.

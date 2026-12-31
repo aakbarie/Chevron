@@ -48,6 +48,8 @@ D1-all-projects all-projects
 E4-api-key add-key
 F2-replace-in-file replace
 F5-two-pages two-pages
+46a-page-read reader
+46f-page-write-and-read write-and-read
 G4-explained code-help
 I6-report report
 J0-terminal terminal

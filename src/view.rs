@@ -47,6 +47,7 @@ use crate::search_view;
 use crate::table_view;
 use crate::session::Language;
 use crate::team::{Sharing, together};
+use crate::reader_view;
 use crate::theme::{self, Icon, Kind, Look, button, describe, icon_button};
 use crate::transfer_view;
 
@@ -340,6 +341,7 @@ fn top(app: &mut App, ui: &mut Ui, files_shown: bool, agents_shown: bool) {
                 Some(Command::SaveAs),
                 Some(Command::Find),
                 Some(Command::SearchProject),
+                Some(Command::ReadOrWrite),
                 Some(Command::Beside),
                 Some(Command::SplitScreen),
                 None,
@@ -365,6 +367,7 @@ fn top(app: &mut App, ui: &mut Ui, files_shown: bool, agents_shown: bool) {
                 match command {
                     None => _ = ui.separator(),
                     Some(Command::ShowApp) if app.chain.seen.is_none() => {}
+                    Some(Command::ReadOrWrite) if !app.page_shown() || !app.active_doc().is_some_and(|d| editor::is_prose(d)) => {}
                     Some(c) => {
                         if menu_item(ui, c) {
                             run = Some(c);
@@ -614,7 +617,8 @@ fn status(app: &mut App, ui: &mut Ui) {
         let mut right = row(ui, area, Layout::right_to_left(Align::Center));
         let shown = app.page_shown();
         let mut go_to_line = false;
-        if let Some(doc) = app.active_doc().filter(|_| shown) {
+        // A finished page has no lines and no endings of lines.
+        if let Some(doc) = app.active_doc().filter(|d| shown && !d.is_read()) {
             let (line, col) = editing::line_col(&doc.text, doc.cursor.end);
             let endings = if doc.crlf { "CRLF" } else { "LF" };
             if quiet(&mut right, look, endings).on_hover_text("Line endings used when saving. Click to switch.").clicked() {
@@ -1074,6 +1078,22 @@ fn page(app: &mut App, ui: &mut Ui, active: bool) {
     let pane = if active { Pane::Active } else if app.beside == app.active { Pane::Mirror } else { Pane::Other };
     let detail = app.docs.iter().find(|d| Some(d.id) == shown).map(|d| detail(app, d)).unwrap_or_default();
     let size = app.settings.font_size;
+    if let Some(doc) = app.docs.iter().find(|d| Some(d.id) == shown).filter(|d| editor::is_prose(d)) {
+        let look = theme::look(ui.ctx());
+        let view = doc.second != (pane == Pane::Mirror);
+        let (id, title, reading) = (doc.id, doc.title(), doc.reading[usize::from(view)]);
+        let text = size * editor::PROSE;
+        if let Some(reading) = reader_view::bar(ui, look, &title, &detail, reading, reader_view::measure(text, ui.available_width())) {
+            if !active {
+                app.swap();
+            }
+            app.set_reading(id, reading);
+            return ui.ctx().request_repaint();
+        }
+        if reading {
+            return reader_view::page(app, ui, id, pane, text);
+        }
+    }
     let path = app.docs.iter().find(|d| Some(d.id) == shown).filter(|d| d.machine.is_local()).and_then(|d| d.path.clone());
     let from = path.map_or(Vec::new(), |path| app.linked_from(&path).to_vec());
     if active {

@@ -42,6 +42,7 @@ use crate::planning::{Card, Planning};
 use crate::repo::{self, Happened, Repo};
 use crate::project::{Draft, app_folder};
 use crate::recall::{Asked, Memory};
+use crate::reader::Shown;
 use crate::rooms::Rooms;
 use crate::running::{Results, Starting};
 use crate::session::{Language, Session, Step};
@@ -81,6 +82,8 @@ pub struct App {
     pub past: Past,
     pub help: Help,
     pub caches: HashMap<u64, Cache>,
+    /// Markdown files as finished pages.
+    pub shown: HashMap<u64, Shown>,
     pub find: Option<Find>,
     pub palette: Option<Palette>,
     pub dialog: Option<Dialog>,
@@ -113,6 +116,10 @@ pub struct App {
     pub projects: Vec<String>,
     /// A file to open, and the line to go to once it is there.
     pub arrive: Option<(String, usize, Range<usize>)>,
+    /// The same for a page that a link leads to: its file, and the part of it.
+    pub part_next: Option<(String, String)>,
+    /// A page that opens to write on it.
+    pub write_next: Option<String>,
     /// R and Python, once they have been used in this folder.
     pub sessions: Vec<Session>,
     pub terminals: Vec<Terminal>,
@@ -336,6 +343,8 @@ pub enum Event {
     Listed { machine: Machine, dir: String, result: Result<Vec<Entry>, String> },
     Indexed { machine: Machine, root: String, files: Vec<String> },
     Read { machine: Machine, path: String, result: Result<(Vec<u8>, Stamp), String>, purpose: Purpose },
+    /// A picture of a page that is open to be read.
+    Hung { doc: u64, file: String, result: Result<(std::sync::Arc<eframe::egui::ColorImage>, Stamp), String> },
     Saved { id: u64, machine: Machine, path: String, text: String, crlf: bool, both: Option<String>, result: Result<Stamp, Fault> },
     Created { path: String, folder: bool, result: Result<(), Fault> },
     Places(Vec<Place>),
@@ -492,6 +501,7 @@ commands! {
     CopyProject "New Project from GitHub…" None;
     Pull "Pull from GitHub" None;
     Push "Push to GitHub" None;
+    ReadOrWrite "Read or Write This Page" key(CTRL_SHIFT, Key::E);
     ShowExplorer "Show or Hide Explorer" key(CTRL, Key::E);
     OpenFolder "Open Folder…" key(CTRL_SHIFT, Key::O);
     OpenServer "Open Folder on a Server…" None;
@@ -588,6 +598,7 @@ commands! {
     SystemAppearance "Match the System Appearance" None;
     ToggleAnimations "Turn Animations On or Off" None;
     ToggleReopening "Reopen Files with Their Project: On or Off" None;
+    ToggleReading "Open Markdown as a Finished Page: On or Off" None;
 }
 
 impl App {
@@ -608,6 +619,7 @@ impl App {
             past: Past::default(),
             help: Help::default(),
             caches: HashMap::new(),
+            shown: HashMap::new(),
             find: None,
             palette: None,
             dialog: None,
@@ -634,6 +646,8 @@ impl App {
             notes_folder: app_folder().join("Notes").to_string_lossy().into_owned(),
             projects: Vec::new(),
             arrive: None,
+            part_next: None,
+            write_next: None,
             sessions: Vec::new(),
             terminals: Vec::new(),
             may_end: false,
@@ -850,6 +864,7 @@ impl App {
                 Ok(image) => self.enlarge(ctx, image),
                 Err(e) => self.fail(ctx, format!("Could not show {}: {e}", crate::document::file_name(&path))),
             },
+            Event::Hung { doc, file, result } => self.finish_hanging(ctx, doc, file, result),
             Event::Learned { index, map, network } => self.finish_learning(ctx, index, map, network),
             Event::Projects(found) => self.finish_looking_for_projects(ctx, found),
             Event::Started { draft, result } => self.finish_project(ctx, draft, result),
@@ -1036,6 +1051,7 @@ impl App {
     }
 
     fn add(&mut self, mut doc: Document) {
+        self.begin_page(&mut doc);
         doc.number = self.free_number();
         doc.jump = Some(0..0);
         doc.focus = true;
@@ -1044,6 +1060,7 @@ impl App {
         self.front();
         self.docs.push(doc);
         self.land();
+        self.go_to_part();
     }
 
     pub fn new_id(&mut self) -> u64 {
@@ -1063,7 +1080,7 @@ impl App {
     }
 
     /// Tables, maps and pictures are not opened as text, unless somebody wants a certain line of them.
-    fn open_on(&mut self, ctx: &Context, machine: Machine, path: String) {
+    pub fn open_on(&mut self, ctx: &Context, machine: Machine, path: String) {
         // Whoever goes to a certain place in it has gone to its project already.
         if self.arrive.is_none() {
             self.go_where(ctx, &machine, &path);
@@ -1075,10 +1092,10 @@ impl App {
             if table::is_table(&path) {
                 return self.open_table(ctx, path);
             }
-            if path.to_lowercase().ends_with(".png") {
+            if crate::reader::is_picture(&path) {
                 return self.job(ctx, move || {
                     let bytes = std::fs::read(&path).map_err(|e| e.to_string());
-                    let result = bytes.and_then(|b| crate::session::decode(&b).map_err(|_| "it is not a picture that Chevron can read".into()));
+                    let result = bytes.and_then(|b| crate::reader::decode(&b));
                     Event::Picture { path, result }
                 });
             }
@@ -1222,9 +1239,9 @@ impl App {
         let loaded = result.and_then(|(bytes, stamp)| Document::load(id, machine, path.clone(), bytes, stamp));
         match (loaded, self.doc(id)) {
             (Ok(new), Some(old)) => {
-                let (cursor, version) = (old.cursor.clone(), old.version + 1);
+                let (cursor, version, second, reading) = (old.cursor.clone(), old.version + 1, old.second, old.reading);
                 *old = new;
-                old.version = version;
+                (old.version, old.second, old.reading) = (version, second, reading);
                 old.jump = Some(cursor);
                 self.tell(ctx, "Loaded the version on disk");
             }
@@ -1245,6 +1262,7 @@ impl App {
             self.read(ctx, machine, path, Purpose::Refresh(id));
         }
         self.refresh(ctx);
+        self.look_at_pictures();
         self.check_tables();
         self.check_maps();
         if self.exploring && self.explorer.renaming.is_none() {
@@ -1436,6 +1454,7 @@ impl App {
         let Some(at) = self.docs.iter().position(|d| d.id == id) else { return };
         self.docs.remove(at);
         self.caches.remove(&id);
+        self.shown.remove(&id);
         // The page beside it takes all the room.
         let beside = self.beside.take_if(|b| *b == id || self.active == Some(id)).filter(|b| *b != id);
         if self.beside.is_none() {
@@ -1634,6 +1653,8 @@ impl App {
                 self.back();
             }
             Command::ToggleReopening => self.toggle_reopening(ctx),
+            Command::ReadOrWrite => self.read_or_write(ctx),
+            Command::ToggleReading => self.toggle_reading_first(ctx),
             Command::OfferNames => self.ask_at_cursor(ctx, Question::Names),
             Command::Explain => self.ask_at_cursor(ctx, Question::Explain),
             Command::Definition => self.ask_at_cursor(ctx, Question::Definition),

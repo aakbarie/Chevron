@@ -27,6 +27,7 @@ use crate::planning::Planning;
 use crate::repo::Repo;
 use crate::running::{Results, Starting};
 use crate::search::Search;
+use crate::reader::Shown;
 use crate::server::Spot;
 use crate::session::Session;
 use crate::table::Viewer;
@@ -79,6 +80,7 @@ room! {
     right: bool = false;
     share: f32 = 0.5;
     caches: HashMap<u64, Cache> = HashMap::new();
+    shown: HashMap<u64, Shown> = HashMap::new();
     find: Option<Find> = None;
     search: Search = Search::default();
     help: Help = Help::default();
@@ -88,6 +90,8 @@ room! {
     repo: Repo = Repo::default();
     review: Option<u64> = None;
     arrive: Option<(String, usize, Range<usize>)> = None;
+    part_next: Option<(String, String)> = None;
+    write_next: Option<String> = None;
     sessions: Vec<Session> = Vec::new();
     terminals: Vec<Terminal> = Vec::new();
     results: Results = Results::default();

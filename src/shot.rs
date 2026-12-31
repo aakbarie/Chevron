@@ -227,7 +227,80 @@ const SCENES: &[(&str, Step, f64)] = &[
         doc.focus = true;
         crate::editor::offer_names(ctx, doc);
     }, 0.5),
+    // Markdown as a finished page.
+    ("46a-page-read", |app, ctx| {
+        app.settings.show_agents = false;
+        let page = in_demo("Rain Forecast/docs/How the forecast works.md");
+        let picture = in_demo("Rain Forecast/docs/rain by hour.png");
+        let write = |path: &str, bytes: &[u8]| std::fs::create_dir_all(std::path::Path::new(path).parent().expect("a folder")).and_then(|()| std::fs::write(path, bytes));
+        write(&picture, include_bytes!("../assets/run/samples/plot.png")).expect("the demo can be written");
+        write(&page, PAGE.as_bytes()).expect("the demo can be written");
+        app.open_at(ctx, page, None);
+    }, 1.6),
+    ("46b-page-further-down", |app, _| {
+        let doc = app.active_doc().unwrap();
+        let at = doc.text[..doc.text.find("## What the parts mean").unwrap()].chars().count();
+        let id = doc.id;
+        doc.jump = Some(at..at);
+        app.shown.get_mut(&id).unwrap().goal = [Some((app.shown[&id].blocks.iter().position(|b| b.name.as_deref() == Some("what-the-parts-mean")).unwrap(), false)); 2];
+    }, 1.2),
+    ("46c-page-end", |app, _| {
+        let id = app.active.unwrap();
+        let last = app.shown[&id].blocks.len() - 1;
+        app.shown.get_mut(&id).unwrap().goal = [Some((last, false)); 2];
+    }, 1.2),
+    ("46d-dark-page", |app, ctx| {
+        app.run(ctx, Command::DarkAppearance);
+        let id = app.active.unwrap();
+        app.shown.get_mut(&id).unwrap().goal = [Some((9, false)); 2];
+    }, 1.2),
+    ("46e-page-write", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        let id = app.active.unwrap();
+        app.shown.get_mut(&id).unwrap().goal = [Some((0, false)); 2];
+        app.run(ctx, Command::ReadOrWrite);
+    }, 1.0),
+    ("46f-page-write-and-read", |app, ctx| {
+        app.run(ctx, Command::Beside);
+        let doc = app.active_doc().unwrap();
+        let at = doc.text[..doc.text.find("The forecast looks at").unwrap()].chars().count();
+        doc.jump = Some(at..at);
+    }, 1.2),
+    ("46g-page-find", |app, ctx| {
+        app.run(ctx, Command::Beside);
+        app.run(ctx, Command::ReadOrWrite);
+        app.run(ctx, Command::Find);
+        app.find.as_mut().unwrap().query.text = "station".into();
+        app.find_step(true);
+        app.find_step(true);
+    }, 1.0),
+    ("46h-page-in-a-small-window", |app, ctx| {
+        app.find = None;
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(560.0, 620.0)));
+    }, 1.2),
+    ("46i-page-in-the-explorer", |app, ctx| {
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1360.0, 860.0)));
+        app.show_explorer(ctx);
+        app.browse(ctx, Which::Page, in_demo("Rain Forecast/docs"));
+    }, 1.2),
+    ("46i-page-in-the-explorer-selected", |app, _| {
+        let row = (0..app.explorer.rows.len()).find(|r| app.explorer.item(*r).is_some_and(|i| i.name.ends_with(".md"))).unwrap_or(0);
+        app.explorer.select(row, false, false);
+        app.explorer.previewing = true;
+    }, 1.4),
+    ("46j-answer-of-an-agent", |app, ctx| {
+        app.explorer.previewing = false;
+        app.front();
+        app.settings.show_agents = true;
+        app.agents.connected = Agent::ALL.to_vec();
+        app.agents.draft = "Why does the forecast leave out some stations?".into();
+        app.ask(ctx);
+        let task = app.agents.tasks.last_mut().unwrap();
+        task.entries.push(crate::agent::Entry::Agent(ANSWER.into()));
+    }, 1.4),
     ("47-memory-agent", |app, ctx| {
+        app.agents.tasks.pop();
+        app.agents.current = None;
         app.open(ctx, join(&in_demo("Rain Forecast"), "forecast.py"));
         app.agents.connected = Agent::ALL.to_vec();
         app.settings.show_agents = true;
@@ -2591,6 +2664,81 @@ fn in_demo(name: &str) -> String {
 }
 
 /// Writes the made-up projects. Everything in them is invented.
+/// A page with everything that a page can have.
+const PAGE: &str = "# How the forecast works
+
+The model reads **twelve stations** every hour and says how likely rain is in the next six. It is described in [the plan](../README.md), and its code is in `forecast.py`.
+
+> [!NOTE]
+> All numbers on this page are made up. They show what the page looks like, and nothing else.
+
+## What happens every hour
+
+1. The readings of the last day are loaded.
+2. Stations that report twice are counted once.
+   - The later reading stays.
+   - A station that is silent for ~~two~~ three hours is left out.
+3. The model is fitted again[^fit].
+
+![Rain in the last day, by hour](<rain by hour.png>)
+
+## What the parts mean
+
+| Part | Unit | Weight |
+|:-----|:----:|-------:|
+| Pressure | hPa | 0.42 |
+| Humidity | % | 0.31 |
+| Wind from the west | m/s | 0.18 |
+
+The chance of rain follows from all of them:
+
+$$\\log\\left(\\frac{p}{1-p}\\right) = \\beta_0 + \\sum_{i=1}^{n} \\beta_i x_i$$
+
+Here $x_i$ is the reading of a station, and $\\beta_i$ its weight.
+
+```python
+def chance(readings, weights):
+    \"\"\"How likely rain is in the next six hours.\"\"\"
+    score = sum(w * r for w, r in zip(weights, readings))
+    return 1 / (1 + math.exp(-score))  # between 0 and 1
+```
+
+## What is still open
+
+- [x] Drop the duplicates
+- [x] Compare with last winter
+- [ ] Ask the harbour for its readings
+- [ ] Write about it on https://example.org/rain
+
+### Words
+
+The forecast looks at a *region*, which is a group of stations that are no more than 40 km apart.
+
+[^fit]: Not from the start. It goes on from the weights of the hour before.
+";
+
+const ANSWER: &str = "## Three stations are left out
+
+They were silent for more than **three hours**, and `drop_silent` in [forecast.py](forecast.py#L12) removes them before the model sees anything.
+
+1. **Harbour**: no readings since 04:00
+2. **North Pier**: sends the same value every hour
+
+| Station | Last reading |
+|:--|--:|
+| Harbour | 04:00 |
+| North Pier | 06:00 |
+
+To keep them, raise the limit:
+
+```python
+readings = drop_silent(readings, hours=6)
+```
+
+- [x] Looked at the readings
+- [ ] Ask who looks after them
+";
+
 fn demo() {
     // Made by scene 54 of an earlier run.
     _ = std::fs::remove_dir_all(in_demo("Flu Season"));

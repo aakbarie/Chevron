@@ -536,8 +536,11 @@ fn see(root: String) -> Seen {
     for (page, blocks) in [GUIDE, README].iter().zip(&pages) {
         for block in blocks.iter().flatten() {
             let markdown::Block::Picture { file, .. } = &block.block else { continue };
+            if markdown::is_web(file) {
+                continue;
+            }
             let Some(file) = markdown::file_of(page, file).filter(|f| !pictures.iter().any(|p| p.0 == *f)) else { continue };
-            if let Some(image) = Machine::Local.read(&Machine::Local.join(&root, &file)).ok().and_then(|(bytes, _)| decode(&bytes).ok()) {
+            if let Some(image) = Machine::Local.read(&Machine::Local.join(&root, &file)).ok().and_then(|(bytes, _)| crate::reader::decode(&bytes).ok()) {
                 pictures.push((file, Arc::new(image)));
             }
         }
@@ -713,6 +716,13 @@ impl App {
         }
     }
 
+    /// Show a picture of the guide as large as it is.
+    pub fn show_guide_picture(&mut self, ctx: &Context, file: String) {
+        let Some(root) = self.local_root() else { return };
+        let path = Machine::Local.join(&root, &file);
+        self.job(ctx, move || Event::Picture { result: Machine::Local.read(&path).and_then(|(bytes, _)| crate::reader::decode(&bytes)), path });
+    }
+
     /// Ask whether this picture may go into the guide.
     pub fn offer_picture(&mut self, file: String, about: String, image: Arc<ColorImage>) {
         let replaces = self.guide.pictures.contains_key(&file);
@@ -816,7 +826,7 @@ mod tests {
         let code: String = fs::read_dir(Path::new(root).join("src")).unwrap().flatten().filter(|f| f.file_name() != "tests.rs" && f.file_name() != "guide.rs").filter_map(|f| fs::read_to_string(f.path()).ok()).collect();
         let guide = read(GUIDE).unwrap();
         let (steps, _) = guide.split_once("## What the words mean").unwrap();
-        for name in steps.split("**").skip(1).step_by(2).filter(|n| !["Start R", "Start Python"].contains(n)) {
+        for name in steps.split("**").skip(1).step_by(2).filter(|n| !["Start R", "Start Python", "important"].contains(n)) {
             assert!(code.contains(&format!("\"{name}\"")), "nothing on the screen is called {name:?}");
         }
     }

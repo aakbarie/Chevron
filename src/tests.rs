@@ -195,10 +195,13 @@ impl Ui {
 
     /// Wait until the page has stopped gliding.
     fn rest(&mut self) {
+        let mut still = 0;
         for _ in 0..200 {
             let before: Vec<_> = self.nodes.iter().map(|n| n.1).collect();
             self.frame(vec![]);
-            if self.nodes.iter().map(|n| n.1).eq(before) {
+            // It begins so slowly that nothing seems to move at first.
+            still = if self.nodes.iter().map(|n| n.1).eq(before) { still + 1 } else { 0 };
+            if still == 4 {
                 return;
             }
         }
@@ -1262,6 +1265,7 @@ fn markdown_wraps_and_is_edited_like_any_other_file() {
     let long = "word ".repeat(200);
     ui.write("page.md", &format!("# Title\n\n{long}\nlast **bold** line\n"));
     ui.open("page.md");
+    ui.click("Write in the text of the page (Ctrl+Shift+E)");
     assert!(ui.nodes.iter().any(|(l, _)| l.contains("Markdown") && l.contains("205 words")));
     ui.ctrl(Key::F);
     ui.typing("last");
@@ -2758,6 +2762,7 @@ fn ctrl_click_opens_a_link() {
     let mut ui = Ui::with_memory();
     ui.make("notes/A.md", "[[B]]\n\nthe end");
     ui.make("notes/B.md", "This is B. #tagged");
+    ui.app.settings.read_first = false;
     ui.app.open_at(&ui.ctx.clone(), ui.at("notes/A.md"), None);
     ui.app.learn(&ui.ctx.clone(), None);
     ui.settle();
@@ -2860,6 +2865,8 @@ fn smoke_the_second_memory_at_every_size() {
         ui.app.dialog = None;
         ui.app.open_at(&ui.ctx.clone(), ui.at("notes/Note 1.md"), None);
         ui.settle();
+        assert!(ui.sees_part("Linked from") || ui.sees("Note 7"), "{:?}", ui.nodes);
+        ui.keys_of(Command::ReadOrWrite);
         ui.typing("[[");
         ui.press(Modifiers::NONE, Key::ArrowDown);
         ui.press(Modifiers::NONE, Key::Tab);
@@ -2953,6 +2960,9 @@ fn a_new_project_has_a_guide_and_its_agents_know_that() {
     ui.app.check_files(&ui.ctx.clone());
     ui.wait_for(|ui| ui.front_doc().is_some_and(|d| d.text.contains("| `app.R` | Shows the visits of each clinic. |")));
     // While somebody writes in it, Chevron leaves it alone.
+    ui.typing("Mine. ");
+    assert!(ui.message().starts_with("This page is open for reading.") && !ui.text().contains("Mine"), "{}", ui.message());
+    ui.keys_of(Command::ReadOrWrite);
     ui.typing("Mine. ");
     ui.make("Projects/Flu Season/b.R", "# Another one.\n");
     ui.app.check_files(&ui.ctx.clone());
@@ -9882,6 +9892,368 @@ fn a_map_file_goes_through_the_installed_r_onto_the_page() {
     }
     ui.drawn();
     assert_eq!(ui.app.map().unwrap().count(), (0, 0), "{:?}", ui.nodes);
+}
+
+// ---- Markdown to read
+
+impl Ui {
+    /// A page with this text, open in the project.
+    fn page(&mut self, name: &str, text: &str) {
+        self.write(name, text);
+        self.open(name);
+    }
+
+    /// Whether something with this name can be seen, and does not only exist further up or down.
+    fn on_show(&self, label: &str) -> bool {
+        let page = Rect::from_min_max(pos2(0.0, 100.0), pos2(self.size.x, self.size.y - 34.0));
+        self.nodes.iter().any(|(l, r)| l == label && page.contains(r.center()))
+    }
+}
+
+fn long_page() -> String {
+    let parts: String = (1..=60).map(|n| format!("## Part {n}\n\nWhat part {n} says.\n\n")).collect();
+    format!("# A long page\n\n{parts}")
+}
+
+#[test]
+fn the_finished_page_follows_what_is_written_beside_it() {
+    let mut ui = Ui::new();
+    ui.page("long.md", &long_page());
+    ui.app.run(&ui.ctx.clone(), Command::Beside);
+    ui.settle();
+    let at = ui.text().find("What part 40 says").unwrap();
+    ui.go(at);
+    ui.rest();
+    assert!(ui.on_show("What part 40 says."), "{:?}", ui.nodes.iter().filter(|n| n.0.starts_with("What part 40")).collect::<Vec<_>>());
+    ui.typing("Now: ");
+    ui.rest();
+    assert!(ui.on_show("Now: What part 40 says."));
+}
+
+const PLAN: &str = "# The plan\n\nSee [the end](#the-end), [the code](src/lib.rs#L1), [another page](other.md#second-part) and [the web](https://example.org/a).\n\n- [ ] Write it\n- [x] Think\n\n```r\nx <- 1\n```\n\n## Middle\n\nMore words, and an alpha.\n\n## The end\n\nLast alpha.\n";
+
+#[test]
+fn a_markdown_file_opens_as_a_finished_page_and_is_changed_after_a_click() {
+    let mut ui = Ui::new();
+    ui.page("plan.md", PLAN);
+    assert!(ui.sees("The plan") && ui.sees("More words, and an alpha."), "{:?}", ui.nodes);
+    assert!(!ui.sees_part("# The plan") && !ui.sees_part("Column"), "a finished page has no signs and no lines");
+    ui.typing("x");
+    assert_eq!(ui.text(), PLAN, "it cannot be changed by accident");
+    assert!(ui.message().starts_with("This page is open for reading."), "{}", ui.message());
+
+    ui.click("Write in the text of the page (Ctrl+Shift+E)");
+    assert!(ui.sees_part("# The plan") && ui.sees_part("Line 1, Column 1"), "{:?}", ui.nodes);
+    ui.typing("x");
+    assert_eq!(ui.text(), format!("x{PLAN}"));
+    ui.press(CTRL_SHIFT, Key::E);
+    assert!(ui.sees("Middle") && !ui.sees_part("## Middle"), "what was written is on the page before it is saved: {:?}", ui.nodes);
+    assert_eq!(ui.disk("plan.md"), PLAN);
+
+    // Whatever is empty or not Markdown is there to be written.
+    ui.page("empty.md", "");
+    assert!(!ui.app.active_doc().unwrap().is_read());
+    ui.open("main.rs");
+    ui.press(CTRL_SHIFT, Key::E);
+    assert_eq!(ui.message(), "Only Markdown files, reports and notebooks can be read as a finished page");
+}
+
+#[test]
+fn markdown_can_always_open_as_text() {
+    let mut ui = Ui::new();
+    ui.app.run(&ui.ctx.clone(), Command::ToggleReading);
+    assert_eq!(ui.message(), "Markdown files open as text to write in");
+    ui.page("plan.md", PLAN);
+    assert!(ui.sees_part("# The plan"));
+    ui.click("Read the finished page (Ctrl+Shift+E)");
+    assert!(ui.sees("The plan"));
+}
+
+#[test]
+fn points_are_ticked_off_on_the_finished_page() {
+    let mut ui = Ui::new();
+    ui.page("plan.md", PLAN);
+    ui.click("Done: Write it");
+    assert_eq!(ui.text(), PLAN.replace("[ ] Write", "[x] Write"));
+    ui.click("Done: Think");
+    assert_eq!(ui.text(), PLAN.replace("[ ] Write", "[x] Write").replace("[x] Think", "[ ] Think"));
+    assert!(ui.app.active_doc().unwrap().dirty && ui.disk("plan.md") == PLAN, "it is saved like any other change");
+    ui.ctrl(Key::S);
+    assert_eq!(ui.disk("plan.md"), PLAN.replace("[ ] Write", "[x] Write").replace("[x] Think", "[ ] Think"));
+    ui.ctrl(Key::Z);
+    assert_eq!(ui.text(), PLAN.replace("[ ] Write", "[x] Write"), "and taken back like any other");
+    ui.ctrl(Key::Z);
+    assert_eq!(ui.text(), PLAN);
+    ui.ctrl(Key::Z);
+    assert_eq!(ui.text(), PLAN, "there is nothing before that");
+    ui.press(CTRL_SHIFT, Key::Z);
+    assert_eq!(ui.text(), PLAN.replace("[ ] Write", "[x] Write"));
+}
+
+#[test]
+fn links_on_a_page_lead_where_they_say() {
+    let mut ui = Ui::new();
+    let middle = "Some words that take up room.\n\n".repeat(80);
+    ui.write("other.md", &format!("# Other\n\n{middle}## Second part\n\nHere it is.\n\n{middle}"));
+    ui.page("plan.md", &PLAN.replace("More words", &format!("{middle}More words")));
+    assert!(!ui.on_show("The end"));
+    ui.click("the end");
+    ui.rest();
+    assert!(ui.on_show("The end") && ui.titles() == ["plan.md"], "{:?}", ui.nodes);
+
+    ui.press(Modifiers::NONE, Key::Home);
+    ui.rest();
+    ui.click("the web");
+    assert_eq!(ui.opened, ["https://example.org/a"]);
+    ui.click("another page");
+    ui.rest();
+    assert_eq!(ui.titles(), ["plan.md", "other.md"]);
+    assert!(ui.on_show("Second part") && ui.on_show("Here it is."), "it opens at the part that was meant");
+    ui.keys_of(Command::GoBack);
+    assert_eq!(ui.front_doc().unwrap().title(), "plan.md");
+    ui.rest();
+    assert!(ui.on_show("The plan"), "and back to where the link was");
+    ui.click("the code");
+    assert_eq!(ui.text(), "pub fn lib() {}\n");
+
+    // A key counts from where the page is, even while it glides somewhere else.
+    ui.click("plan.md");
+    ui.click("the end");
+    ui.press(Modifiers::NONE, Key::Home);
+    ui.rest();
+    assert!(ui.on_show("The plan"));
+
+    // Nothing leads out of the places that belong to the page.
+    ui.page("bad.md", "[a](file:///c:/x) [b](//server/share) [c](#nowhere) [d](missing.md)\n");
+    ui.click("a");
+    assert!(ui.message().starts_with("Chevron opens web pages, and files that are near this one."), "{}", ui.message());
+    ui.click("c");
+    assert_eq!(ui.message(), "There is no place called “nowhere” on this page");
+    ui.click("d");
+    assert!(ui.message().starts_with("Could not open missing.md"), "{}", ui.message());
+    assert_eq!(ui.opened.len(), 1);
+}
+
+#[test]
+fn links_and_points_can_be_reached_with_the_keyboard() {
+    let mut ui = Ui::new();
+    ui.page("plan.md", PLAN);
+    let named = |ui: &Ui| ui.ctx.memory(|m| m.focused()).and_then(|id| ui.ctx.read_response(id)).map(|r| r.rect);
+    let place = |ui: &Ui, name: &str| ui.nodes.iter().rfind(|n| n.0 == name).unwrap().1;
+    let mut met = Vec::new();
+    for _ in 0..40 {
+        ui.press(Modifiers::NONE, Key::Tab);
+        let Some(here) = named(&ui) else { continue };
+        for name in ["the end", "the web", "Done: Write it", "Copy Code"] {
+            if place(&ui, name).contains(here.center()) && !met.contains(&name) {
+                met.push(name);
+                if name == "the web" || name == "Done: Write it" {
+                    ui.press(Modifiers::NONE, Key::Enter);
+                }
+            }
+        }
+    }
+    met.sort_unstable();
+    assert_eq!(met, ["Copy Code", "Done: Write it", "the end", "the web"]);
+    assert_eq!(ui.opened, ["https://example.org/a"]);
+    assert!(ui.text().contains("[x] Write it"));
+}
+
+#[test]
+fn a_page_moves_with_the_keys() {
+    let mut ui = Ui::new();
+    ui.page("long.md", &long_page());
+    ui.click("A long page");
+    for (key, there) in [(Key::End, "What part 60 says."), (Key::Home, "A long page")] {
+        ui.press(Modifiers::NONE, key);
+        ui.rest();
+        assert!(ui.on_show(there), "{key:?}");
+    }
+    let top = |ui: &Ui| ui.nodes.iter().find(|n| n.0 == "What part 5 says.").unwrap().1.top();
+    let before = top(&ui);
+    ui.press(Modifiers::NONE, Key::ArrowDown);
+    ui.rest();
+    assert!((before - top(&ui) - 60.0).abs() < 2.0, "{before} {}", top(&ui));
+    ui.press(Modifiers::NONE, Key::Space);
+    ui.rest();
+    assert!(before - top(&ui) > 400.0);
+    ui.press(Modifiers::SHIFT, Key::Space);
+    ui.press(Modifiers::NONE, Key::ArrowUp);
+    ui.rest();
+    assert!((before - top(&ui)).abs() < 2.0, "{before} {}", top(&ui));
+}
+
+#[test]
+fn writing_begins_where_somebody_was_reading() {
+    let mut ui = Ui::new();
+    ui.page("long.md", &long_page());
+    let middle = pos2(ui.size.x / 2.0, ui.size.y / 2.0);
+    ui.frame(vec![Event::PointerMoved(middle)]);
+    for _ in 0..40 {
+        ui.frame(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -100.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Modifiers::NONE }]);
+    }
+    ui.rest();
+    let first = (1..=60).find(|n| ui.on_show(&format!("What part {n} says."))).unwrap();
+    assert!(first > 10, "{first}");
+    ui.press(CTRL_SHIFT, Key::E);
+    let at = ui.cursor().start;
+    let line = ui.text()[..at].matches("## Part").count();
+    assert!(line.abs_diff(first) <= 1, "read {first}, and writes in {line}");
+    // And back to the same place.
+    ui.press(CTRL_SHIFT, Key::E);
+    ui.rest();
+    assert!(ui.on_show(&format!("What part {} says.", first + 1)));
+}
+
+#[test]
+fn headings_beside_a_long_page_lead_to_its_parts() {
+    let mut ui = Ui::new();
+    ui.size = vec2(1700.0, 900.0);
+    ui.app.settings.show_agents = false;
+    ui.page("long.md", &long_page());
+    ui.click("Go to Part 20");
+    ui.rest();
+    assert!(ui.on_show("What part 20 says."));
+    ui.size = vec2(900.0, 700.0);
+    ui.settle();
+    assert!(!ui.sees("Go to Part 20"), "a narrow window has no room for them");
+}
+
+#[test]
+fn a_search_marks_what_it_finds_on_the_finished_page() {
+    let mut ui = Ui::new();
+    ui.page("long.md", &long_page());
+    ui.ctrl(Key::F);
+    ui.typing("part 41 says");
+    ui.press(Modifiers::NONE, Key::Enter);
+    ui.rest();
+    assert!(ui.sees("1 of 1") && ui.on_show("What part 41 says."), "{:?}", ui.nodes);
+    let spot = ui.app.shown.values().next().unwrap().chosen(ui.front_doc().unwrap()).unwrap();
+    assert_eq!((spot.1.as_str(), spot.2), ("part 41 says", 0));
+}
+
+#[test]
+fn code_on_a_page_is_copied_with_a_click() {
+    let mut ui = Ui::new();
+    ui.page("plan.md", PLAN);
+    ui.click("Copy Code");
+    assert_eq!(ui.copied, "x <- 1");
+}
+
+#[test]
+fn pictures_hang_on_the_page_and_none_comes_from_elsewhere() {
+    let mut ui = Ui::new();
+    fs::create_dir(ui.dir.0.join("images")).unwrap();
+    fs::write(ui.dir.0.join("images/a b.png"), include_bytes!("../assets/run/samples/plot.png")).unwrap();
+    ui.write("images/drawing.svg", "<svg></svg>");
+    ui.page("p.md", "![A plot](<images/a b.png>)\n\n![Gone](images/gone.png)\n\n![Drawn](images/drawing.svg)\n\n![Far](https://example.org/a.png)\n\n![Out](../../../out.png)\n");
+    ui.wait_for(|ui| ui.sees("A plot"));
+    ui.wait_for(|ui| ui.sees("Picture: Gone (it is not there)"));
+    ui.wait_for(|ui| ui.sees("Picture: Drawn (it can only be seen outside of Chevron)"));
+    assert!(ui.sees("Picture elsewhere: Far") && ui.sees_part("Picture: Out ("), "{:?}", ui.nodes);
+    assert!(ui.opened.is_empty());
+
+    // Another program makes the one that was missing.
+    fs::copy(ui.dir.0.join("images/a b.png"), ui.dir.0.join("images/gone.png")).unwrap();
+    ui.app.look_at_pictures();
+    ui.wait_for(|ui| ui.sees("Gone"));
+    assert!(ui.sees("A plot"));
+}
+
+#[test]
+fn a_part_stays_in_view_while_pictures_arrive_above_it() {
+    let mut ui = Ui::new();
+    fs::write(ui.dir.0.join("a.png"), include_bytes!("../assets/run/samples/plot.png")).unwrap();
+    let words = "Words.\n\n".repeat(60);
+    ui.write("p.md", &format!("# P\n\n![A plot](a.png)\n\n![A plot](a.png)\n\n## Here\n\nThis is it.\n\n{words}"));
+    ui.page("start.md", "[go](p.md#here) there\n");
+    ui.click("go");
+    ui.wait_for(|ui| ui.sees("A plot"));
+    ui.rest();
+    assert!(ui.on_show("This is it."), "{:?}", ui.nodes.iter().filter(|n| n.0.starts_with("This is")).collect::<Vec<_>>());
+}
+
+#[test]
+fn answers_of_agents_are_set_like_pages_and_their_links_lead_to_files() {
+    let mut ui = Ui::new();
+    ui.ask("Which file?");
+    ui.hear(Message::Say("Look at **both**:\n\n| File | Lines |\n|---|--:|\n| lib | 1 |\n\n1. [the library](src/lib.rs#L1)\n2. [outside](../../../etc/passwd) of it\n\n```rust\nfn main() {}\n```\n".into()));
+    ui.hear(Message::Done);
+    assert!(ui.sees("Look at both:") && ui.sees("Lines") && !ui.sees_part("|---|"), "{:?}", ui.nodes);
+    ui.click("Copy Code");
+    assert_eq!(ui.copied, "fn main() {}");
+    ui.click("the library");
+    assert_eq!(ui.titles(), ["lib.rs"]);
+    ui.click("outside");
+    assert_eq!(ui.message(), "This link leads out of the project");
+    assert_eq!(ui.titles(), ["lib.rs"]);
+}
+
+#[test]
+fn the_explorer_shows_markdown_as_a_page_before_it_is_opened() {
+    let mut ui = exploring();
+    ui.write("plan.md", PLAN);
+    fs::write(ui.dir.0.join("photo.webp"), {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(8, 4).write_to(&mut bytes, image::ImageFormat::WebP).unwrap();
+        bytes.into_inner()
+    }).unwrap();
+    ui.press(Modifiers::NONE, Key::F5);
+    ui.click("plan.md");
+    ui.press(Modifiers::NONE, Key::Space);
+    assert!(ui.sees("The plan") && ui.sees("Middle") && ui.titles().is_empty(), "{:?}", ui.nodes);
+    ui.click("photo.webp");
+    assert!(matches!(&ui.app.explorer.preview, Some((_, Preview::Picture(..)))));
+    ui.click("plan.md");
+    ui.click("the code");
+    assert_eq!(ui.titles(), ["lib.rs"]);
+    assert_eq!(ui.text(), "pub fn lib() {}\n");
+}
+
+#[test]
+fn a_page_on_a_server_is_read_like_any_other() {
+    let Some(mut ui) = Ui::on_a_server() else { return };
+    ui.make("trial/notes/plan.md", "# On the server\n\n[ideas](ideas.md)\n\n![A plot](a.png)\n");
+    fs::write(ui.dir.0.join("trial/notes/a.png"), include_bytes!("../assets/run/samples/plot.png")).unwrap();
+    let (machine, path) = (ui.app.workspace.as_ref().unwrap().machine.clone(), ui.there("trial/notes/plan.md"));
+    ui.app.open_on(&ui.ctx.clone(), machine, path);
+    ui.settle();
+    assert!(ui.sees("On the server"), "{:?} {}", ui.nodes, ui.message());
+    ui.wait_for(|ui| ui.sees("A plot"));
+    ui.click("ideas");
+    assert_eq!(ui.titles(), ["plan.md", "ideas.md"]);
+    assert!(ui.sees("Harbour and HARBOUR and é"));
+}
+
+#[test]
+fn smoke_finished_pages_at_every_size() {
+    let long = "word ".repeat(120);
+    let wide = "w".repeat(400);
+    let row = |n: usize| format!("| {n} | {long} | {wide} |\n");
+    let strange = format!(
+        "---\ntitle: \"{long}\"\n---\n\n# {long}\n\n{wide} `{wide}` [{long}](https://example.org) [](x.md) <b>{wide}</b>\n\n> [!WARNING]\n> {long}\n>\n> > 1. {long}\n> >    - [ ] {wide}\n\n- {long}\n  - {long}\n    - {wide}\n      - [x] `{wide}`\n\n![{long}](a.png)\n![](b.png)\n\n| {long} | b | {wide} |\n|---|:-:|--:|\n{}\n```python\n{wide}\n```\n\n```\n```\n\n$$\\frac{{{wide}}}{{2}}$$\n\n---\n\n## \n\n{long}[^1]\n\n[^1]: {long}\n\n<table><tr><td>{wide}</td></tr></table>\n\n| |\n|-|\n| |\n",
+        (0..30).map(row).collect::<String>());
+    for (name, text) in [("strange.md", strange), ("many.md", "- [ ] a **b** [c](#d)\n\n".repeat(2_000)), ("open.md", "```\n[a](\n**b\n| c\n$$x\n[^2]\n".into()), ("arabic.md", "# مرحبا\n\n日本語 **テスト** 🙂\n".into())] {
+        let mut ui = Ui::new();
+        fs::write(ui.dir.0.join("a.png"), include_bytes!("../assets/run/samples/plot.png")).unwrap();
+        ui.write("b.png", "broken");
+        ui.page(name, &text);
+        for size in [vec2(1400.0, 900.0), vec2(720.0, 460.0), vec2(300.0, 200.0), vec2(80.0, 60.0), vec2(3840.0, 2160.0)] {
+            ui.size = size;
+            ui.settle();
+            ui.press(Modifiers::NONE, Key::End);
+            ui.press(Modifiers::NONE, Key::Home);
+            ui.app.run(&ui.ctx.clone(), Command::Beside);
+            ui.settle();
+            ui.app.run(&ui.ctx.clone(), Command::Beside);
+            ui.app.run(&ui.ctx.clone(), Command::ReadOrWrite);
+            ui.settle();
+            if !ui.app.active_doc().unwrap().is_read() {
+                ui.app.run(&ui.ctx.clone(), Command::ReadOrWrite);
+            }
+        }
+        assert_eq!(ui.text(), text, "looking at {name} changes nothing");
+    }
 }
 
 #[test]

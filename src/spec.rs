@@ -139,6 +139,9 @@ impl App {
             return self.fail(ctx, format!("The specification could not be created: {why}"));
         }
         self.look_at_board(ctx);
+        if line.is_some() {
+            self.write_next = Some(path.clone());
+        }
         self.open_at(ctx, path, line);
     }
 

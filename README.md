@@ -6,7 +6,7 @@ A code editor written in Rust, designed for working with AI agents. Files are on
 
 The [user guide](docs/user-guide.md) explains every page, step by step and with pictures, for people who don't write software for a living. Agents in Chevron can look things up in it. This page has the details.
 
-Type does most of the work: Garamond for titles and prose, Inter for the interface, Geist Mono for code. Keywords are set in a heavier weight instead of a colour, and Markdown is set like a page. Light and dark follow the system.
+Type does most of the work: Garamond for titles and prose, Inter for the interface, Geist Mono for code. Keywords are set in a heavier weight instead of a colour, and [Markdown](#markdown) is set like a page. Light and dark follow the system.
 
 Four details come from television. A ring dials when you open a folder, a [cloud](#the-cloud) drifts in that ring while an agent talks, a red light glides along the top edge while something is working, and an amber dot means that something is waiting for you.
 
@@ -68,6 +68,7 @@ The keys on Windows and Linux:
 | Ctrl+H | Replace in the file |
 | Ctrl+Shift+F, Ctrl+Shift+H | Search in the project or in all projects, replace in the project |
 | Ctrl+\, Ctrl+Shift+\ | Show one or two pages, go to the other page |
+| Ctrl+Shift+E | Read a Markdown file as a finished page, or write in its text. [More](#markdown) |
 | Ctrl+Space, F1 | Offer names, explain the name at the cursor |
 | F12, Shift+F12, Alt+Left | Go to the definition, find all uses, go back |
 | F2 | Rename everywhere |
@@ -159,6 +160,21 @@ Ctrl+Shift+J, or the button with three panes at the top right of the page, gives
 - **A project opens the way you left it.** To turn that off, use "Reopen Files with Their Project: On or Off" in the list of commands.
 - **Work that you haven't saved survives a crash.** Chevron keeps a copy of it in its own folder (`%APPDATA%\Chevron\Unsaved` on Windows, `~/.config/chevron/Unsaved` on a Mac and on Linux) until you save the file or close it without saving. The next start brings it back.
 - **Screen readers** get the names of all buttons, lists and fields.
+
+## Markdown
+
+A file that ends in `.md` opens as a finished page. **Read** and **Write** above it, or Ctrl+Shift+E, change between the page and its text. The user guide, the answers of agents and the preview in the Explorer look the same.
+
+- **Everything GitHub shows** is there: tables, lists of things to do, footnotes, notes such as `> [!NOTE]`, code in its colours, and the few HTML tags that READMEs use. Links between notes (`[[Name]]`) and formulas work too.
+- **Side by side.** Ctrl+\ shows the text on the left and the page on the right, which follows the cursor.
+- **It is more than a picture of the text.** Links lead to files, headings and lines. A click ticks off a point, and is saved and taken back like any other change. Words can be selected and searched, and the keyboard reaches every link.
+- **It opens where you were.** After reading, **Write** starts at the place that was on the screen.
+- **Notebooks and reports** open as text with their chunks, and **Read** shows them without the signs.
+- To open Markdown as text every time, use “Open Markdown as a Finished Page: On or Off” in the list of commands.
+
+**Nothing is loaded from the network to show a page.** A picture from the web is a link. A page in a project shows only pictures from that project, and links can't reach other computers or start programs.
+
+**What is missing:** drawings (`.svg`), diagrams that are written as code, and large formulas, such as a matrix. They stay as they were written. Other HTML loses its tags and keeps its words. Results of chunks are not shown.
 
 ## Code help
 

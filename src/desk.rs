@@ -15,6 +15,7 @@ use crate::app::{App, Event};
 use crate::debug::Breakpoint;
 use crate::document::Document;
 use crate::editing;
+use crate::editor;
 use crate::explorer::{moved, natural};
 use crate::machine::{Machine, Stamp};
 use crate::memory::same_path;
@@ -323,6 +324,7 @@ impl App {
     /// Add a document without showing it, unless there is none yet.
     fn put_back(&mut self, mut doc: Document) {
         let id = doc.id;
+        self.begin_page(&mut doc);
         doc.number = self.free_number();
         self.docs.push(doc);
         if self.active.is_none() {
@@ -417,6 +419,7 @@ impl App {
         if self.beside.take().is_some() {
             self.right = false;
             if let Some(doc) = self.active_doc().filter(|d| d.second) {
+                doc.reading[0] = doc.reading[1];
                 doc.second = false;
                 doc.jump = Some(doc.cursor.clone());
                 doc.focus = true;
@@ -425,9 +428,14 @@ impl App {
         }
         // The same file at first, to see two places of it. Any other one can take its place.
         self.beside = self.active;
-        self.right = self.active.is_some();
+        // Markdown is written on the left, and the finished page is beside it.
+        let page = self.active_doc().is_some_and(|d| editor::is_prose(d));
+        self.right = self.active.is_some() && !page;
         if let Some(doc) = self.active_doc() {
-            doc.second = true;
+            doc.second = !page;
+            if page {
+                doc.reading = [false, true];
+            }
             doc.jump = Some(doc.cursor.clone());
             doc.focus = true;
         }

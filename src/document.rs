@@ -35,6 +35,8 @@ pub struct Document {
     pub gentle: bool,
     /// It is on show twice, and the keyboard is in the second one.
     pub second: bool,
+    /// Which of its two views show Markdown as a finished page.
+    pub reading: [bool; 2],
 }
 
 impl Document {
@@ -60,6 +62,7 @@ impl Document {
             focus: false,
             gentle: false,
             second: false,
+            reading: [false; 2],
         }
     }
 
@@ -144,6 +147,11 @@ impl Document {
     /// Whether this is anything but the insides of a notebook, which some of them have to be shown as.
     fn is_page(&self) -> bool {
         !self.text.trim_start().starts_with('{')
+    }
+
+    /// Whether the view that commands are about is a finished page.
+    pub fn is_read(&self) -> bool {
+        self.reading[usize::from(self.second)]
     }
 
     pub fn is_notebook(&self) -> bool {

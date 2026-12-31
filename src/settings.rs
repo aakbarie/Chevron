@@ -69,6 +69,8 @@ pub struct Settings {
     pub animations: bool,
     /// Open projects with the files that were open the last time.
     pub reopen: bool,
+    /// Markdown files open as finished pages.
+    pub read_first: bool,
     /// Names, mistakes and explanations from a language server.
     pub code_help: bool,
     pub show_files: bool,
@@ -141,6 +143,7 @@ impl Default for Settings {
             font_size: 14.0,
             animations: true,
             reopen: true,
+            read_first: true,
             code_help: true,
             show_files: true,
             show_agents: true,

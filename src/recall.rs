@@ -360,6 +360,7 @@ impl App {
                 self.noticed(ctx, &path);
                 self.refresh(ctx);
                 // Ready to write on, below what is there.
+                self.write_next = Some(path.clone());
                 self.open_at(ctx, path, Some(usize::MAX));
             }
             Err(fault) => {

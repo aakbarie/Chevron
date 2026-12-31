@@ -1,8 +1,7 @@
 //! The user guide and the README as people read them, with a place for every picture that is still missing.
 
 use eframe::egui::{
-    Align, CornerRadius, Frame, Image, Key, Label, Layout, Rect, Response, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextFormat, Ui, UiBuilder,
-    Role, WidgetInfo, pos2, text::LayoutJob, vec2,
+    Align, CornerRadius, Image, Key, Label, Layout, Rect, RichText, Role, ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo, pos2, vec2,
 };
 
 use crate::app::{App, Pick};
@@ -10,15 +9,14 @@ use crate::board_view::segments;
 use crate::deploy_view::{Reaction, body, buttons, heading};
 use crate::guide::{self, Picturing, Which};
 use crate::machine::Machine;
-use crate::markdown::{self, Block, Mark, Placed, Span};
+use crate::markdown::{self, Placed};
+use crate::reader_view::{self, Click, Set};
 use crate::rooms_view;
 use crate::theme::{self, Kind, Look, button};
 use crate::view::{Action, quiet, row};
 
 /// Lines longer than this are hard to follow.
 const WIDTH: f32 = 680.0;
-/// How far each list stands in from the one around it.
-const STEP: f32 = 30.0;
 
 pub fn page(app: &mut App, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
@@ -75,7 +73,7 @@ fn top(app: &App, ui: &mut Ui, look: &Look, left: f32, width: f32, actions: &mut
     if quiet(&mut right, look, "Edit").on_hover_text(file).clicked() {
         actions.push(Box::new(move |app, ctx| {
             let Some(root) = app.local_root() else { return };
-            app.open_at(ctx, Machine::Local.join(&root, file), None);
+            app.open_to_write(ctx, Machine::Local, Machine::Local.join(&root, file));
         }));
     }
     if width > 420.0 && quiet(&mut right, look, "Save as Web Page…").on_hover_text("One file with all pictures, for people who don't have the project").clicked() {
@@ -108,7 +106,8 @@ fn news(app: &App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) {
         (false, _) => Some(report.remarks.iter().filter(|r| r.contains(guide::README)).take(2).cloned().collect::<Vec<_>>().join(" ")).filter(|t| !t.is_empty()),
     };
     let Some(text) = text else { return };
-    said(ui, look, &[Span { text, ..Default::default() }], theme::body(13.0), look.soft, 20.0, ui.available_width(), actions);
+    let mut clicks = Vec::new();
+    reader_view::no_picture(ui, &Set::new(look, &app.syntaxes, 18.5), text, None, &mut clicks);
     let only_pictures = on_guide && report.newer.is_empty() && report.remarks.is_empty() && !report.unwritten;
     if !only_pictures {
         ui.add_space(8.0);
@@ -148,146 +147,46 @@ fn ask(app: &App, ui: &mut Ui, look: &Look, report: &guide::Report, on_guide: bo
 }
 
 fn draw(app: &App, ui: &mut Ui, look: &Look, blocks: &[Placed], actions: &mut Vec<Action>) {
-    let file = app.guide.which.file();
-    let mut first = true;
-    for (i, placed) in blocks.iter().enumerate() {
-        let left = placed.depth as f32 * STEP + if placed.quoted { 18.0 } else { 0.0 };
-        let width = (ui.available_width() - left).max(20.0);
-        let start = ui.cursor().top();
-        let before = match &placed.block {
-            _ if first => 0.0,
-            Block::Heading(1 | 2, _) => 30.0,
-            Block::Heading(..) => 18.0,
-            _ => 0.0,
-        };
-        first = false;
-        ui.add_space(before);
-        let at = ui.cursor().top();
-        let place = Rect::from_min_size(pos2(ui.cursor().left() + left, at), vec2(width, 0.0));
-        ui.scope_builder(UiBuilder::new().id_salt(("block", i)).max_rect(place).layout(Layout::top_down(Align::Min)), |ui| {
-            ui.set_width(width);
-            match &placed.block {
-                Block::Heading(level, spans) => {
-                    let (font, height) = match level {
-                        1 => (theme::title(36.0), 42.0),
-                        2 => (theme::title(25.0), 32.0),
-                        _ => (theme::strong(16.0), 23.0),
-                    };
-                    // A heading without anything below it is a question that nobody has answered.
-                    let below = blocks.get(i + 1).map(|b| &b.block);
-                    let empty = *level > 1 && match below { None => true, Some(Block::Heading(next, _)) => next <= level, _ => false };
-                    let response = said(ui, look, spans, font, if empty { look.faint } else { look.text }, height, width, actions);
-                    if app.guide.goal.as_ref().is_some_and(|goal| *goal == markdown::anchor(&markdown::plain(spans))) {
-                        ui.scroll_to_rect(response.rect.expand2(vec2(0.0, 12.0)), Some(Align::Min));
-                    }
-                    ui.add_space(if *level < 3 { 10.0 } else { 6.0 });
-                }
-                Block::Text(spans) => {
-                    let response = said(ui, look, spans, theme::prose(18.5), if placed.quoted { look.soft } else { look.text }, 27.0, width, actions);
-                    let next = blocks.get(i + 1);
-                    let close = placed.depth > 0 && next.is_some_and(|n| n.depth > 0 && n.mark.is_some());
-                    ui.add_space(if close { 6.0 } else { 12.0 });
-                    if placed.quoted {
-                        ui.painter().vline(response.rect.left() - 16.0, response.rect.y_range(), Stroke::new(2.0, look.line));
-                    }
-                }
-                Block::Code(code) => {
-                    Frame::NONE.fill(look.side).corner_radius(10.0).inner_margin(12.0).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.add(Label::new(RichText::new(code).font(theme::code(12.5)).line_height(Some(20.0))).wrap());
-                    });
-                    ui.add_space(14.0);
-                }
-                Block::Picture { file: name, about } => {
-                    picture(app, ui, look, file, name, about, width, actions);
-                    ui.add_space(16.0);
-                }
-                Block::Table(rows) => {
-                    table(ui, look, rows, width, actions);
-                    ui.add_space(16.0);
-                }
-                Block::Rule => {
-                    ui.add_space(12.0);
-                    ui.painter().hline(place.x_range(), ui.cursor().top(), Stroke::new(1.0, look.line));
-                    ui.add_space(24.0);
-                }
-            }
-        });
-        if ui.is_rect_visible(Rect::from_min_max(pos2(place.left(), start), pos2(place.right(), ui.cursor().top()))) {
-            match placed.mark {
-                Some(Mark::Number(n)) => {
-                    let galley = theme::set(ui.painter(), &n.to_string(), theme::strong(14.0), look.soft, f32::INFINITY);
-                    ui.painter().galley(pos2(place.left() - 13.0 - galley.size().x, at + 13.5 - galley.size().y / 2.0), galley, look.soft);
-                }
-                Some(Mark::Dot) => _ = ui.painter().circle_filled(pos2(place.left() - 15.0, at + 14.5), 2.0, look.soft),
-                None => {}
-            }
-        }
-    }
+    let page = app.guide.which.file();
+    let goal = app.guide.goal.as_ref().and_then(|goal| blocks.iter().position(|b| b.name.as_ref() == Some(goal)));
+    let set = Set { goal, ..Set::new(look, &app.syntaxes, 18.5) };
+    let mut clicks = Vec::new();
+    let mut hang = |ui: &mut Ui, shown: (&str, &str, Option<&str>), width: f32, clicks: &mut Vec<Click>| picture(app, ui, &set, page, shown, width, clicks, actions);
+    reader_view::draw(ui, &set, blocks, None, &mut hang, &mut clicks);
+    follow(clicks, actions);
 }
 
-/// Words with everything in them that looks different. Links can be clicked.
-#[allow(clippy::too_many_arguments)]
-fn said(ui: &mut Ui, look: &Look, spans: &[Span], font: eframe::egui::FontId, colour: eframe::egui::Color32, height: f32, width: f32, actions: &mut Vec<Action>) -> Response {
-    let mut job = LayoutJob::default();
-    job.wrap.max_width = width;
-    for span in spans {
-        let prose = font.family == theme::prose(1.0).family;
-        let mut format = TextFormat { font_id: font.clone(), color: colour, line_height: Some(height), italics: span.slanted, extra_letter_spacing: if font.size > 20.0 { theme::tracking(font.size) } else { 0.0 }, ..Default::default() };
-        if span.strong {
-            format.font_id = if prose { theme::prose_strong(font.size) } else { theme::strong(font.size) };
-        }
-        if span.code {
-            format.font_id = theme::code(font.size * 0.76);
-            format.background = look.side;
-        }
-        if span.link.is_some() {
-            format.color = look.accent;
-        }
-        job.append(&span.text, 0.0, format);
-    }
-    let galley = ui.painter().layout_job(job);
-    let links = spans.iter().any(|s| s.link.is_some());
-    let (rect, response) = ui.allocate_exact_size(vec2(width, galley.size().y), if links { Sense::click() } else { Sense::hover() });
-    let words = markdown::plain(spans);
-    response.widget_info(|| WidgetInfo::labeled(if links { Role::Link } else { Role::Label }, true, &words));
-    if links {
-        let point = response.interact_pointer_pos().or(response.hover_pos());
-        let link = point.and_then(|p| {
-            let local = p - rect.min;
-            let index = galley.rows.iter().any(|r| r.rect().contains(local.to_pos2())).then(|| galley.cursor_from_pos(local))?.index;
-            let byte = words.char_indices().nth(index.0).map_or(words.len(), |c| c.0);
-            spans.iter().zip(markdown::ranges(spans)).find(|(_, r)| r.contains(&byte))?.0.link.clone()
-        });
-        if let Some(link) = link {
-            ui.ctx().set_cursor_icon(eframe::egui::CursorIcon::PointingHand);
-            if response.clicked() {
-                actions.push(Box::new(move |app, ctx| app.follow_guide(ctx, &link)));
-            } else {
-                response.clone().on_hover_text(link);
-            }
+fn follow(clicks: Vec<Click>, actions: &mut Vec<Action>) {
+    for click in clicks {
+        if let Click::Link { to, note } = click {
+            actions.push(Box::new(move |app, ctx| if note { app.follow(ctx, &to) } else { app.follow_guide(ctx, &to) }));
         }
     }
-    ui.painter().galley(rect.min, galley, colour);
-    response
 }
 
 /// A picture, or the place where one is missing.
-#[allow(clippy::too_many_arguments)]
-fn picture(app: &App, ui: &mut Ui, look: &Look, page: &str, link: &str, about: &str, width: f32, actions: &mut Vec<Action>) {
-    let Some(file) = markdown::file_of(page, link) else {
+#[expect(clippy::too_many_arguments)]
+fn picture(app: &App, ui: &mut Ui, set: &Set, page: &str, shown: (&str, &str, Option<&str>), width: f32, clicks: &mut Vec<Click>, actions: &mut Vec<Action>) {
+    let (address, about, link) = shown;
+    let look = set.look;
+    let Some(file) = markdown::file_of(page, address) else {
         // Nothing is loaded from elsewhere just because a page is on show.
-        let span = Span { text: format!("Picture elsewhere: {}", if about.is_empty() { link } else { about }), link: markdown::is_web(link).then(|| link.to_owned()), ..Default::default() };
-        said(ui, look, &[span], theme::body(13.0), look.soft, 20.0, width, actions);
-        return;
+        let words = if about.is_empty() { address } else { about };
+        let link = link.map(str::to_owned).or_else(|| markdown::is_web(address).then(|| address.to_owned()));
+        return reader_view::no_picture(ui, set, format!("Picture elsewhere: {words}"), link, clicks);
     };
     if let Some(texture) = app.guide.pictures.get(&file) {
-        let size = texture.resolution_vec2() / ui.ctx().pixels_per_point();
-        let size = size * (width / size.x).min(1.0);
-        let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
-        response.widget_info(|| WidgetInfo::labeled(Role::Image, true, about));
-        Image::from_texture(texture).corner_radius(10.0).paint_at(ui, rect);
-        ui.painter().rect_stroke(rect, 10.0, Stroke::new(1.0, look.line), StrokeKind::Outside);
+        let mut larger = Vec::new();
+        let rect = reader_view::picture(ui, look, texture, shown, width, &mut larger);
+        for click in larger {
+            match click {
+                Click::Picture(_) => {
+                    let file = file.clone();
+                    actions.push(Box::new(move |app, ctx| app.show_guide_picture(ctx, file)));
+                }
+                other => clicks.push(other),
+            }
+        }
         if ui.rect_contains_pointer(rect) {
             let foot = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 40.0), rect.max);
             ui.painter().rect_filled(foot, CornerRadius { sw: 10, se: 10, ..Default::default() }, look.card.gamma_multiply(0.94));
@@ -296,9 +195,7 @@ fn picture(app: &App, ui: &mut Ui, look: &Look, page: &str, link: &str, about: &
         return;
     }
     if app.guide.report.pictures.iter().any(|p| p.file == file && p.there) || !file.to_lowercase().ends_with(".png") {
-        let text = format!("{about} ({file} can only be seen outside of Chevron)");
-        said(ui, look, &[Span { text, ..Default::default() }], theme::body(13.0), look.soft, 20.0, width, actions);
-        return;
+        return reader_view::no_picture(ui, set, format!("{about} ({file} can only be seen outside of Chevron)"), None, clicks);
     }
     let text = if about.is_empty() { file.clone() } else { about.to_owned() };
     let galley = theme::set_whole(ui.painter(), &text, theme::prose(17.0), look.soft, width - 48.0);
@@ -326,41 +223,6 @@ fn ways(app: &App, ui: &mut Ui, look: &Look, place: Rect, file: &str, about: &st
     {
         let (file, about) = given();
         actions.push(Box::new(move |app, _| app.offer_picture(file, about, plot)));
-    }
-}
-
-fn table(ui: &mut Ui, look: &Look, rows: &[Vec<Vec<Span>>], width: f32, actions: &mut Vec<Action>) {
-    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
-    if columns == 0 {
-        return;
-    }
-    let font = theme::body(13.5);
-    let natural = |i: usize| rows.iter().filter_map(|r| r.get(i)).map(|c| theme::set(ui.painter(), &markdown::plain(c), font.clone(), look.text, f32::INFINITY).size().x + 26.0).fold(50.0, f32::max);
-    let mut widths: Vec<f32> = (0..columns).map(natural).collect();
-    let sum: f32 = widths.iter().sum();
-    if sum > width {
-        // Narrow columns keep what they need, and the others share the rest.
-        let fair = width / columns as f32;
-        let small: f32 = widths.iter().filter(|w| **w <= fair).sum();
-        let large: f32 = widths.iter().filter(|w| **w > fair).sum();
-        widths.iter_mut().filter(|w| **w > fair).for_each(|w| *w *= (width - small) / large);
-    }
-    for (n, cells) in rows.iter().enumerate() {
-        let (top, left) = (ui.cursor().top(), ui.cursor().left());
-        let mut bottom = top;
-        let mut x = left;
-        for (i, cell) in cells.iter().enumerate() {
-            let place = Rect::from_min_size(pos2(x, top + 8.0), vec2((widths[i] - 16.0).max(20.0), 0.0));
-            let mut child = ui.new_child(UiBuilder::new().id_salt(("cell", n, i)).max_rect(place).layout(Layout::top_down(Align::Min)));
-            if !cell.is_empty() {
-                let (font, colour) = if n == 0 { (theme::strong(12.5), look.soft) } else { (font.clone(), look.text) };
-                bottom = bottom.max(said(&mut child, look, cell, font, colour, 20.0, place.width(), actions).rect.bottom());
-            }
-            x += widths[i];
-        }
-        let line = Rect::from_min_max(pos2(left, top), pos2(left + width, bottom.max(top + 20.0) + 8.0));
-        ui.allocate_rect(line, Sense::hover());
-        ui.painter().hline(line.x_range(), line.bottom(), Stroke::new(1.0, look.line));
     }
 }
 

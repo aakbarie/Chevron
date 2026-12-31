@@ -90,7 +90,7 @@ pub fn id(doc: &Document) -> Id {
 }
 
 /// The same document can be on show twice.
-fn view(doc: u64, second: bool) -> Id {
+pub fn view(doc: u64, second: bool) -> Id {
     let id = Id::unique(("editor", doc));
     if second { id.with("second") } else { id }
 }
@@ -108,6 +108,25 @@ pub fn change(ctx: &eframe::egui::Context, doc: &mut Document, text: String, cur
     doc.jump = Some(cursor);
     doc.gentle = true;
     doc.touch();
+}
+
+/// Take back the last change of a page that is open for reading, or make it again. Whoever writes has the text box for that.
+pub fn take_back(ctx: &eframe::egui::Context, doc: &mut Document, again: bool) {
+    let id = id(doc);
+    let Some(mut state) = TextEditState::load(ctx, id) else { return };
+    let mut undoer = state.undoer();
+    let now = (CCursorRange::two(CCursor::new(doc.cursor.start), CCursor::new(doc.cursor.end)), doc.text.clone());
+    let before = if again { undoer.redo(&now) } else { undoer.undo(&now) }.cloned();
+    state.set_undoer(undoer);
+    state.store(ctx, id);
+    if let Some((cursor, text)) = before {
+        let cursor = cursor.as_sorted_char_range();
+        doc.text = text;
+        doc.cursor = usize::from(cursor.start)..usize::from(cursor.end);
+        doc.jump = Some(doc.cursor.clone());
+        doc.gentle = true;
+        doc.touch();
+    }
 }
 
 /// Whether to set this as a page of prose instead of code.
@@ -542,7 +561,7 @@ fn names(ui: &Ui, id: Id, at: Pos2, names: &[String], selected: usize, look: &Lo
 }
 
 /// Prose is larger than code at the same setting, because Garamond is a small, light face.
-const PROSE: f32 = 1.36;
+pub const PROSE: f32 = 1.36;
 const PROSE_LINE: f32 = 1.45;
 const CODE_LINE: f32 = 1.55;
 /// How long the pointer has to rest on a name before it is explained, in seconds.
@@ -600,29 +619,30 @@ fn page(cache: &Cache, look: &Look, size: f32) -> Vec<LayoutSection> {
 /// The file's name and details. They scroll away with the page, but not sideways.
 /// Returns a note that was clicked, if this page is linked from any.
 fn heading(ui: &mut Ui, doc: &Document, detail: &str, from: &[(String, String)], prose: bool, look: &Look) -> Option<Go> {
-    let height = if prose { 92.0 } else { 122.0 };
+    // The page brings its own title, and its name stands above it.
+    let height = match prose {
+        true if from.is_empty() => 22.0,
+        true => 48.0,
+        false => 122.0,
+    };
     let (rect, response) = ui.allocate_exact_size(vec2(1.0, height), Sense::hover());
-    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, detail));
     // Code can be scrolled sideways, so its heading holds on to the edge that is visible.
     let left = if prose { rect.left() } else { ui.clip_rect().left() };
     let width = ui.clip_rect().right() - left - 24.0;
     let p = ui.painter();
     if prose {
-        // The page brings its own title.
-        let y = rect.top() + 30.0;
-        let end = theme::write(p, pos2(left, y), &doc.title(), theme::strong(13.0), look.soft, width);
-        theme::write(p, pos2(end + 10.0, y), detail, theme::body(13.0), look.soft, width - (end - left) - 10.0);
         if !from.is_empty() {
-            return backlinks(ui, pos2(left, y + 24.0), from, look, left + width);
+            return backlinks(ui, pos2(left, rect.top() + 25.0), from, look, left + width);
         }
     } else {
+        response.widget_info(|| WidgetInfo::labeled(Role::Label, true, detail));
         theme::write(p, pos2(left, rect.top() + 46.0), &doc.title(), theme::title(38.0), look.text, width);
         theme::write(p, pos2(left, rect.top() + 81.0), detail, theme::body(13.0), look.soft, width);
     }
     None
 }
 
-fn backlinks(ui: &mut Ui, at: Pos2, from: &[(String, String)], look: &Look, right: f32) -> Option<Go> {
+pub fn backlinks(ui: &mut Ui, at: Pos2, from: &[(String, String)], look: &Look, right: f32) -> Option<Go> {
     let mut go = None;
     let mut x = theme::write(ui.painter(), at, "Linked from", theme::body(13.0), look.soft, right - at.x) + 8.0;
     for (title, path) in from {

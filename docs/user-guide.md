@@ -26,6 +26,7 @@ Agents can read this guide too, so you can ask an agent in Chevron how something
 ### Write and run code
 
 - [How to edit and save a file](#how-to-edit-and-save-a-file)
+- [How to read and write Markdown](#how-to-read-and-write-markdown)
 - [How to search and replace](#how-to-search-and-replace)
 - [How to run code](#how-to-run-code)
 - [How to look at a table](#how-to-look-at-a-table)
@@ -201,6 +202,52 @@ To rename, copy or delete files, select **Explorer** on the left. It works like 
 
 If Chevron or the computer stops before you saved, your text isn't lost. Chevron brings it back at the next start.
 
+## How to read and write Markdown
+
+Markdown is text with a few signs in it, such as `#` in front of a heading. READMEs, notes and guides are written in it, and agents answer in it. The names of these files end with `.md`. Chevron shows them as finished pages, without the signs.
+
+### Read a page
+
+1. In the list of files, select a file that ends with `.md`. It opens as a finished page.
+
+   ![A page with a heading, a note, a numbered list and a plot. Above it, Read is selected and Write is beside it](images/reader.png)
+
+2. To move through it, use the mouse, the arrow keys or the space bar. In a wide window, the headings of a long page stand on its right. Select one to go there.
+3. Select a link to follow it. Files open in Chevron, and pages from the web open in your browser. To come back, press Alt+Left (Ctrl+Minus on a Mac).
+4. To tick off something in a list of things to do, select the box in front of it. Then press Ctrl+S (Cmd+S) to save that.
+5. To copy a piece of code, move the pointer onto it and select **Copy**.
+
+To make the text larger, press Ctrl+= (Cmd+=).
+
+### Change a page
+
+1. Select **Write** at the top of the page, or press Ctrl+Shift+E (Shift+Cmd+E on a Mac). You see the text with all its signs.
+2. Type. This table has the signs that you need most:
+
+   | To get this | Write this |
+   |---|---|
+   | A large heading, a smaller one | `# Results`, `## First week` |
+   | A bold word, a slanted word | `**important**`, `*maybe*` |
+   | A point in a list, a numbered one | `- apples`, `1. Open the file` |
+   | Something to do | `- [ ] Ask the clinic` |
+   | A link to a file or a page | `[the plan](plan.md)` |
+   | A picture | `![Visits for each week](plot.png)` |
+
+3. Select **Read**, or press the same keys again, to see the finished page.
+4. Press Ctrl+S (Cmd+S) to save.
+
+To see both at once, press Ctrl+\ (Cmd+\\). You write on the left, and the finished page on the right goes along.
+
+![The text of a page on the left, and the same page finished on the right](images/write-and-read.png)
+
+If you would rather see the text first every time, use the command **Open Markdown as a Finished Page: On or Off**.
+
+### What a finished page can't show
+
+- Pictures from the web. You see a link instead, because opening a page should not tell a stranger that you read it. Put the picture into the project to see it.
+- Drawings. Files that end with `.svg` have to be opened in a browser. Diagrams that are written as code, such as Mermaid, stay code.
+- Large formulas. Simple ones look as they should. A matrix, for example, stays as somebody wrote it.
+
 ## How to search and replace
 
 ### Search in the file on the page
@@ -360,6 +407,8 @@ Reports are files that end with `.qmd` or `.Rmd`, and notebooks end with `.ipynb
 
 3. Look at the result below the page.
 4. To run all chunks, select **Run File** at the top.
+
+To read the report without its signs, select **Read** at the top of the page. Select **Write** to go on with it.
 
 Results appear below the page, and not under each chunk. Chevron doesn't make the finished document out of a report. To let others read it, [publish it](#how-to-publish-an-app-or-a-report).
 
@@ -996,6 +1045,7 @@ All of these are in the list of commands. Press Ctrl+Shift+P (Shift+Cmd+P on a M
 | Follow the setting of your computer | **Match the System Appearance** |
 | Stop everything from moving | **Turn Animations On or Off** |
 | Not open the files of last time with a project | **Reopen Files with Their Project: On or Off** |
+| See the text of a Markdown file first, and not the finished page | **Open Markdown as a Finished Page: On or Off** |
 | Stop the names and marks while you type | **Code Help: On or Off** |
 | Run your code with another version of R or Python | **Choose R or Python Version…** |
 | Choose which agents may work | **Connect Agents…** |
@@ -1016,6 +1066,7 @@ Some keys have names here: Period is the full stop, Equals is `=`, Minus is `-`,
 | Show Next Tab | Ctrl+Tab | Ctrl+Tab |
 | Show Previous Tab | Ctrl+Shift+Tab | Ctrl+Shift+Tab |
 | Close Tab | Ctrl+W | Cmd+W |
+| Read or Write This Page | Ctrl+Shift+E | Shift+Cmd+E |
 | Show One or Two Pages | Ctrl+Backslash | Cmd+Backslash |
 | Go to the Other Page | Ctrl+Shift+Backslash | Shift+Cmd+Backslash |
 | Go Back to Where I Was | Alt+Left | Ctrl+Minus |
@@ -1176,6 +1227,7 @@ Some keys have names here: Period is the full stop, Equals is `=`, Minus is `-`,
 | Match the System Appearance | – | – |
 | Turn Animations On or Off | – | – |
 | Reopen Files with Their Project: On or Off | – | – |
+| Open Markdown as a Finished Page: On or Off | – | – |
 
 Keys that work in some places only:
 
@@ -1183,6 +1235,8 @@ Keys that work in some places only:
 |---|---|---|---|
 | Everywhere | Ctrl+1 to Ctrl+9 | Cmd+1 to Cmd+9 | Go to an open project, by the place of its tab |
 | On a page | Ctrl+Z | Cmd+Z | Take back the last change |
+| On a finished page | Arrows, Space, Home and End | Arrows, Space, Home and End | Move through it |
+| On a finished page | Tab, then Enter | Tab, then Enter | Go to the next link, and follow it |
 | In code | Ctrl+/ | Cmd+/ | Turn lines into a comment, and back |
 | In code | Ctrl+click | Cmd+click | Go to where a name is written |
 | On **Board**, **Git** and other pages | Esc | Esc | Close the page |
@@ -1251,6 +1305,8 @@ Look for the message, or for what you see. If it isn't here, ask an agent in Che
 | A window says that a file “changed on disk” | Another program saved the file after you opened it. Select **Keep My Version** or **Use the One on Disk**. |
 | Chevron or the computer stopped before you saved | Start Chevron again. It brings your text back. |
 | The files or the agents are gone from the window | Press Ctrl+B (Cmd+B on a Mac) for the files, and Ctrl+J (Cmd+J) for the agents. |
+| You type in a README or a note, and nothing happens | It is open for reading. Select **Write** at the top of the page. |
+| “Picture: … (it is not there)” on a page | The picture was moved or renamed. Select **Write** and correct its name, or put the picture back. |
 | “Your account may not write there” during an upload | Choose another folder, or ask the people who look after the server. |
 | An upload or a download stopped in the middle | Start it again. Files that arrived are complete, and nothing half-finished stays. |
 
@@ -1299,6 +1355,7 @@ Look for the message, or for what you see. If it isn't here, ask an agent in Che
 - **Core**: the part of a scientific app that calculates, and nothing else
 - **Epic**: a part of a project that takes several tasks
 - **Layer**: one file or table on a map, such as the districts. Several lie on top of each other.
+- **Markdown**: a way to write text with headings, lists and links that every program can open
 - **Memory Alpha**: the search across all your projects and notes
 - **Milestone**: a result that people can use, often with a date
 - **Project**: a folder with everything that belongs together: code, data, results and texts

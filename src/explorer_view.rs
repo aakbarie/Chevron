@@ -11,6 +11,9 @@ use crate::explorer::{Explorer, Order, Preview, Which, Work, name_of, trail};
 use crate::memory::same_path;
 use crate::memory_view::plural;
 use crate::places::{BIN, Place, has_bin};
+use crate::document::ending;
+use crate::markdown::Taste;
+use crate::reader_view::{self, Click, Set};
 use crate::theme::{self, Icon, Kind, Look, button, describe, icon_button};
 use crate::view::{Action, context_menu, folder_name, menu, quiet, row};
 
@@ -807,6 +810,23 @@ fn preview(app: &mut App, ui: &mut Ui, look: &Look, area: Rect) {
                     ui.label(RichText::new("Empty").font(theme::body(12.5)).color(look.soft));
                 }
             });
+        }
+        // The same page that opens, only smaller.
+        Preview::Text(text) if matches!(ending(path).as_str(), "md" | "markdown") => {
+            let place = path.clone();
+            let salt = Id::unique(("page in preview", &*path));
+            let set = Set::small(look, &app.syntaxes, 15.5);
+            let mut clicks = Vec::new();
+            ScrollArea::vertical().id_salt(salt).auto_shrink(false).show(ui, |ui| {
+                ui.set_width((ui.available_width() - 8.0).max(20.0));
+                clicks = reader_view::aside(ui, &set, &place, text, Taste::default());
+                ui.add_space(20.0);
+            });
+            for click in clicks {
+                if let Click::Link { to, note } = click {
+                    app.follow_from(&ctx, &place, &to, note);
+                }
+            }
         }
         Preview::Text(text) => {
             let salt = Id::unique(("preview", &*path));

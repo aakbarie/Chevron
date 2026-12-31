@@ -399,8 +399,8 @@ fn look_inside(path: &str) -> Preview {
             Err(e) => Preview::Nothing(e),
         };
     }
-    if path.to_lowercase().ends_with(".png") && meta.len() <= PICTURE {
-        return match fs::read(path).ok().and_then(|bytes| crate::session::decode(&bytes).ok()) {
+    if crate::reader::is_picture(path) && meta.len() <= PICTURE {
+        return match fs::read(path).ok().and_then(|bytes| crate::reader::decode(&bytes).ok()) {
             Some(picture) => Preview::Picture(picture.into(), None),
             None => nothing("This picture cannot be shown"),
         };
@@ -649,7 +649,7 @@ impl App {
         let all: Vec<(String, bool)> = e.selected().map(|i| (e.path(&i.name), i.folder)).collect();
         match &all[..] {
             // Pictures are looked at here.
-            [(file, false)] if which == Which::Page && file.to_lowercase().ends_with(".png") => e.previewing = true,
+            [(file, false)] if which == Which::Page && crate::reader::is_picture(file) => e.previewing = true,
             [(folder, true)] => self.browse(ctx, which, folder.clone()),
             [] => {}
             _ if which == Which::Sheet => self.finish_picking(ctx),

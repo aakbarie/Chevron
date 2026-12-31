@@ -100,6 +100,23 @@ impl Syntaxes {
         }
     }
 
+    /// The colours of a piece of code in a language that goes by any of its names.
+    pub fn colour(&self, language: &str, dark: bool, text: &str) -> Vec<(Ink, Range<usize>)> {
+        let ext = match language {
+            "typescript" => "ts",
+            "python3" | "py3" => "py",
+            "shell" | "console" | "zsh" => "sh",
+            "jsonc" | "json5" => "json",
+            other => match self.set.find_syntax_by_token(other) {
+                Some(syntax) => syntax.file_extensions.first().map_or("", String::as_str),
+                None => other,
+            },
+        };
+        let mut cache = Cache::default();
+        self.update(&mut cache, ext, dark, text);
+        cache.spans
+    }
+
     /// Bring the cache up to date.
     pub fn update(&self, cache: &mut Cache, ext: &str, dark: bool, text: &str) {
         if cache.ext != ext || cache.dark != dark {
