@@ -43,7 +43,7 @@ pub fn meeting(app: &mut App, ui: &mut Ui, look: &Look, meeting: &mut Meeting) -
                 _ => "Your access token for this agent".into(),
             }, look.soft);
             ui.add_space(4.0);
-            let hint = if meeting.known && contact.key().is_some() { "Enter a new one to replace it" } else { "Those who run it give you one" };
+            let hint = if meeting.known && contact.has_key() { "Enter a new one to replace it" } else { "Those who run it give you one" };
             let id = Id::unique("key for agent");
             let field = input(ui, look, id, &mut meeting.key, hint, true, !meeting.busy);
             enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
@@ -237,7 +237,7 @@ fn files(app: &App, ui: &mut Ui, look: &Look, packing: &mut Packing) {
 pub fn list(app: &App, ui: &mut Ui, look: &Look, line: impl Fn(&mut Ui, &Look, &str, &str, &str) -> bool) -> Option<Contact> {
     let mut out = None;
     for contact in &app.settings.elsewhere {
-        let end = if contact.need != Need::Nothing && contact.key().is_none() { "Needs a key" } else { "Ready" };
+        let end = if contact.need != Need::Nothing && !contact.has_key() { "Needs a key" } else { "Ready" };
         if line(ui, look, &contact.name, &format!("Agent at {}", contact.host()), end) {
             out = Some(contact.clone());
         }

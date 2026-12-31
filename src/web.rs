@@ -444,6 +444,11 @@ pub fn key_for(service: &str, server: &str) -> Option<String> {
     keys::find(&target(service, server))
 }
 
+/// Whether there is a key, for drawing. On a Mac, this only knows what was read since the start, so it never waits.
+pub fn has_key(service: &str, server: &str) -> bool {
+    keys::has(&target(service, server))
+}
+
 pub fn forget_key(service: &str, server: &str) {
     keys::forget(&target(service, server));
 }
@@ -512,6 +517,10 @@ mod keys {
         super::find_in_parts(target, |target| KEYS.lock().unwrap().get(target).cloned())
     }
 
+    pub fn has(target: &str) -> bool {
+        find(target).is_some_and(|k| !k.is_empty())
+    }
+
     pub fn forget(target: &str) {
         (0..super::PARTS).take_while(|i| KEYS.lock().unwrap().remove(&super::part_of(target, *i)).is_some()).for_each(drop);
     }
@@ -566,6 +575,10 @@ mod credentials {
 
     pub fn find(target: &str) -> Option<String> {
         super::find_in_parts(target, read)
+    }
+
+    pub fn has(target: &str) -> bool {
+        find(target).is_some_and(|k| !k.is_empty())
     }
 
     pub fn forget(target: &str) {

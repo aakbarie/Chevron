@@ -917,7 +917,7 @@ The page then lists all your keys. The switch beside each one turns it on or off
 
 Agents see neither the key nor its name. Windows and a Mac keep the keys safely. On Linux, Chevron forgets them when you close it, and you type them again the next time.
 
-After an update of Chevron, a Mac may ask whether Chevron may use a key from your keychain. Type the password of your Mac, and select “Always Allow”.
+When you start Chevron after an update, a Mac may ask whether Chevron may use a key from your keychain. Type the password of your Mac, and select “Always Allow”.
 
 ## How to keep a history and use GitHub
 

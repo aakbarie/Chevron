@@ -10,7 +10,7 @@ use crate::agent::Agent;
 use crate::app::{App, Dialog, Event};
 use crate::foundry;
 use crate::settings::Settings;
-use crate::talk::{self, Fault, Line};
+use crate::talk::{Fault, Line};
 use crate::web::{self, Address};
 
 /// How long a model may take to answer the first question, in seconds. One on this computer may have to be loaded.
@@ -62,6 +62,11 @@ pub struct Model {
 }
 
 impl Model {
+    /// For drawing, see `web::has_key`.
+    fn has_key(&self) -> bool {
+        self.service.needs_key() && web::has_key(&self.service.keeper(), &self.at)
+    }
+
     pub fn key(&self) -> Option<String> {
         self.service.needs_key().then(|| web::key_for(&self.service.keeper(), &self.at)).flatten().filter(|k| !k.is_empty())
     }
@@ -139,14 +144,17 @@ impl Model {
 
     /// Ask the model a very short question. Only an answer shows that the place, the key and the name are all right.
     pub fn check(&self, key: Option<String>) -> Result<(), String> {
-        let line = self.with(key);
+        self.knock(&self.with(key))
+    }
+
+    fn knock(&self, line: &Line) -> Result<(), String> {
         let headers: Vec<(&str, &str)> = line.headers.iter().map(|(name, value)| (*name, value.as_str())).collect();
         let body = json!({ "model": line.model, "max_tokens": 16, "messages": [{ "role": "user", "content": "Say OK." }] }).to_string();
-        let reply = web::send("POST", &line.url, &headers, body.as_bytes(), PATIENCE).map_err(|e| self.explain(&Fault::Away(e)))?;
+        let reply = web::send("POST", &line.url, &headers, body.as_bytes(), PATIENCE).map_err(|e| line.hide_key(&self.explain(&Fault::Away(e))))?;
         if reply.status == 200 {
             return Ok(());
         }
-        let mut why = self.explain(&Fault::Refused { status: reply.status, later: None, said: talk::complaint(&reply.body) }).replace(LOOK, "");
+        let mut why = self.explain(&Fault::Refused { status: reply.status, later: None, said: line.complaint(&reply.body) }).replace(LOOK, "");
         if self.service == Service::Ollama && reply.status == 404 {
             let there = self.neighbours();
             if !there.is_empty() {
@@ -220,7 +228,7 @@ impl Joining {
     /// Whether the keeper has a key for the place that is typed in.
     pub fn has_key(&self) -> bool {
         let model = self.service.and_then(|s| Self { name: "any".into(), ..self.clone() }.read(s).ok());
-        model.is_some_and(|m| m.key().is_some())
+        model.is_some_and(|m| m.has_key())
     }
 }
 
@@ -258,11 +266,8 @@ impl App {
         self.leave_models();
         let Some(service) = joining.service else { return };
         let typed = Some(joining.key.trim().to_owned()).filter(|k| !k.is_empty() && service.needs_key());
-        let model = joining.read(service).and_then(|m| {
-            let key = typed.clone().or_else(|| m.key());
-            if service.needs_key() && key.is_none() { Err("Enter the key.".into()) } else { Ok((m, key)) }
-        });
-        let (model, key) = match model {
+        let model = joining.read(service).and_then(|m| if service.needs_key() && typed.is_none() && !m.has_key() { Err("Enter the key.".into()) } else { Ok(m) });
+        let model = match model {
             Ok(model) => model,
             Err(why) => {
                 joining.trouble = Some(why);
@@ -275,10 +280,10 @@ impl App {
         let ticket = self.models.ticket;
         #[cfg(any(test, feature = "shot"))]
         if let Some(pretend) = self.models.pretend {
-            return self.job(ctx, move || Event::Model(Answered { ticket, result: pretend(&model, key.as_deref()), model, key: typed }));
+            return self.job(ctx, move || Event::Model(Answered { ticket, result: pretend(&model, typed.clone().or_else(|| model.key()).as_deref()), model, key: typed }));
         }
         self.job(ctx, move || {
-            let result = if cfg!(test) { Err("Tests do not connect to servers.".into()) } else { model.check(key) };
+            let result = if cfg!(test) { Err("Tests do not connect to servers.".into()) } else { model.check(typed.clone().or_else(|| model.key())) };
             Event::Model(Answered { ticket, model, key: typed, result })
         });
     }
@@ -412,6 +417,22 @@ mod tests {
         assert_eq!(asked.lock().unwrap()[0].line, "POST /v1/messages");
         let nobody = Model { at: "http://127.0.0.1:9".into(), ..model("x") };
         assert!(nobody.check(None).unwrap_err().starts_with("Ollama does not answer on this computer. Start it"));
+    }
+
+    #[test]
+    fn a_key_does_not_come_back_in_an_error() {
+        let key = "only-tried-0123456789";
+        // Once in a short text, and once where the text is cut off in the middle of the key.
+        for before in ["No access with ".to_owned(), "x".repeat(390)] {
+            let (url, asked) = pretend(move |a| {
+                let sent = a.headers.iter().find_map(|h| h.to_lowercase().strip_prefix("api-key:").map(|k| k.trim().to_owned())).unwrap_or_default();
+                (401, json!({ "error": { "message": format!("{before}{sent}") } }).to_string())
+            });
+            let model = Model { service: Service::Foundry, at: "flu-models".into(), name: "opus".into(), version: 0 };
+            let why = model.knock(&Line { url, ..model.with(Some(key.into())) }).unwrap_err();
+            assert!(asked.lock().unwrap()[0].headers.iter().any(|h| h.contains(key)), "it was sent");
+            assert!(why.contains("did not let Chevron Agent in") && !why.contains("only-"), "{why}");
+        }
     }
 
     #[test]

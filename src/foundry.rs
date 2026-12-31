@@ -164,7 +164,9 @@ fn check(foundry: &Foundry, key: Option<&str>, places: &Places) -> Result<(), St
     let headers: Vec<(&str, &str)> = key.map(|k| ("api-key", k)).into_iter().collect();
     let reply = web::send("GET", &format!("{place}/openai/v1/models"), &headers, &[], PATIENCE)
         .map_err(|e| format!("{host} can't be reached. Look at the name of the resource. Some are open only in the network of their organisation.\n\n{e}"))?;
-    let said = serde_json::from_slice::<Value>(&reply.body).ok().and_then(|v| Some(v["error"]["message"].as_str()?.chars().take(400).collect::<String>())).unwrap_or_default();
+    // Some servers repeat what they were sent, and the key must not get onto the screen or into the audit log.
+    let without_key = |said: &str| key.filter(|k| !k.is_empty()).map_or(said.to_owned(), |k| said.replace(k, dataflow::LEFT_OUT));
+    let said = serde_json::from_slice::<Value>(&reply.body).ok().and_then(|v| Some(without_key(v["error"]["message"].as_str()?).chars().take(400).collect::<String>())).unwrap_or_default();
     let what = match reply.status {
         // Without a key, this is how it says that it is there.
         401 if key.is_none() => return Ok(()),
@@ -257,15 +259,20 @@ impl App {
             }
         };
         let typed = Some(joining.key.trim().to_owned()).filter(|k| !k.is_empty());
-        let key = if foundry.by_account { None } else { typed.or_else(|| web::key_for(NAME, &foundry.resource)) };
+        // A Mac may ask the user first, so this happens in the background.
+        let find = move |foundry: &Foundry| if foundry.by_account { None } else { typed.or_else(|| web::key_for(NAME, &foundry.resource)) };
         (joining.busy, joining.trouble) = (true, None);
         self.dialog = Some(Dialog::Foundry(joining));
         let ticket = self.foundry.ticket;
         #[cfg(any(test, feature = "shot"))]
         if let Some(pretend) = self.foundry.pretend {
-            return self.job(ctx, move || Event::Foundry(Answered { ticket, result: pretend(&foundry, key.as_deref()), foundry, key }));
+            return self.job(ctx, move || {
+                let key = find(&foundry);
+                Event::Foundry(Answered { ticket, result: pretend(&foundry, key.as_deref()), foundry, key })
+            });
         }
         self.job(ctx, move || {
+            let key = find(&foundry);
             let result = if cfg!(test) { Err("Tests do not connect to servers.".into()) } else { check(&foundry, key.as_deref(), &foundry.places()) };
             Event::Foundry(Answered { ticket, foundry, key, result })
         });
@@ -380,12 +387,14 @@ mod tests {
         let (url, asked) = pretend(|a| match a.headers.iter().find_map(|h| h.to_lowercase().strip_prefix("api-key:").map(|k| k.trim().to_owned())).as_deref() {
             Some("right") => (200, r#"{"data":[]}"#.into()),
             Some("elsewhere") => (403, r#"{"error":{"code":"AccessDenied","message":"Public access is disabled."}}"#.into()),
+            Some("repeat-this") => (401, r#"{"error":{"message":"No access with repeat-this."}}"#.into()),
             _ => (401, r#"{"error":{"code":"401","message":"Access denied due to invalid subscription key."}}"#.into()),
         });
         let places = Places { anthropic: url.clone(), openai: url };
         assert_eq!(check(&foundry(), Some("right"), &places), Ok(()));
         assert_eq!(check(&foundry(), None, &places), Ok(()), "it is there, and an account shows only later");
         assert!(check(&foundry(), Some("wrong"), &places).unwrap_err().starts_with("flu-models does not accept this key."));
+        assert!(!check(&foundry(), Some("repeat-this"), &places).unwrap_err().contains("repeat-this"), "it could get into the audit log");
         assert!(check(&foundry(), Some("elsewhere"), &places).unwrap_err().ends_with("Public access is disabled."));
         assert!(asked.lock().unwrap().iter().all(|a| a.line == "GET /openai/v1/models"));
         let nobody = Places { anthropic: "http://127.0.0.1:9".into(), openai: "http://127.0.0.1:9".into() };

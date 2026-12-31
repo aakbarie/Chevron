@@ -3,12 +3,13 @@
 //! macOS encrypts them with the user's password, and gives them only to the program that put them there. For
 //! others it asks the user first. After an update Chevron is another program in its eyes, so it asks once more.
 //! Somebody who answers “Allow” instead of “Always Allow” would be asked at every look. So Chevron remembers what
-//! it has read until the entry changes, and to see that needs no permission.
+//! it has read until the entry changes, and to see that needs no permission. While the question is open, whoever
+//! needs a key waits. So Chevron reads all of them in the background when it starts, and drawing only asks `has`.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 type Ref = *const c_void;
 
@@ -18,6 +19,9 @@ const NOT_FOUND: i32 = -25300;
 
 /// What was read, and when the entry had last changed. The key is missing if the user did not allow it.
 static READ: LazyLock<Mutex<HashMap<String, (f64, Option<String>)>>> = LazyLock::new(Default::default);
+
+/// Held while the user may be asked, so that two threads don't ask about the same key. `READ` is never held that long.
+static ASKING: Mutex<()> = Mutex::new(());
 
 #[repr(C)]
 struct Callbacks([usize; 6]);
@@ -90,8 +94,13 @@ fn with<T>(target: &str, more: &[(Ref, Ref)], act: impl FnOnce(Ref) -> T) -> T {
     act(list(&pairs).0)
 }
 
-fn unread(target: &str) {
-    READ.lock().unwrap_or_else(PoisonError::into_inner).remove(target);
+fn known() -> MutexGuard<'static, HashMap<String, (f64, Option<String>)>> {
+    READ.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What was read before, if the entry is still the same.
+fn as_before(target: &str, date: f64) -> Option<Option<String>> {
+    known().get(target).filter(|(then, _)| *then == date).map(|(_, key)| key.clone())
 }
 
 /// Ask for a part of the entry.
@@ -124,7 +133,7 @@ fn read(target: &str) -> Option<String> {
 }
 
 pub fn keep(target: &str, key: &str) -> Result<(), String> {
-    unread(target);
+    known().remove(target);
     let secret = data(key.as_bytes());
     // SAFETY: every object lives until the call returns, and nothing is handed back.
     let result = unsafe {
@@ -135,26 +144,40 @@ pub fn keep(target: &str, key: &str) -> Result<(), String> {
             other => other,
         }
     };
-    if result == 0 { Ok(()) } else { Err(format!("Your Mac could not keep the key in its keychain (error {result}).")) }
+    if result != 0 {
+        return Err(format!("Your Mac could not keep the key in its keychain (error {result})."));
+    }
+    if let Some(date) = changed(target) {
+        known().insert(target.to_owned(), (date, Some(key.to_owned())));
+    }
+    Ok(())
 }
 
 pub fn find(target: &str) -> Option<String> {
     let Some(date) = changed(target) else {
-        unread(target);
+        known().remove(target);
         return None;
     };
-    // Whoever comes second waits here, so that the user is not asked twice for the same key.
-    let mut all = READ.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((_, key)) = all.get(target).filter(|(then, _)| *then == date) {
-        return key.clone();
+    if let Some(key) = as_before(target, date) {
+        return key;
+    }
+    let _asking = ASKING.lock().unwrap_or_else(PoisonError::into_inner);
+    // Somebody else may have asked in the meantime.
+    if let Some(key) = as_before(target, date) {
+        return key;
     }
     let key = read(target);
-    all.insert(target.to_owned(), (date, key.clone()));
+    known().insert(target.to_owned(), (date, key.clone()));
     key
 }
 
+/// Whether there is a key that Chevron may use, as far as it has looked. This asks nobody and never waits.
+pub fn has(target: &str) -> bool {
+    known().get(target).is_some_and(|(_, key)| key.as_ref().is_some_and(|k| !k.is_empty()))
+}
+
 pub fn forget(target: &str) {
-    unread(target);
+    known().remove(target);
     // SAFETY: the entry lives until the call returns.
     with(target, &[], |entry| unsafe { SecItemDelete(entry) });
 }
@@ -165,17 +188,28 @@ pub fn forget(target: &str) {
 #[ignore = "uses the real keychain"]
 fn a_key_is_really_kept_and_forgotten() {
     let target = "Chevron: test";
+    assert!(!has(target));
     keep(target, "not a real key ü").unwrap();
+    assert!(has(target));
     assert_eq!(find(target).as_deref(), Some("not a real key ü"));
     let long = "not a real key ü ".repeat(400);
     keep(target, &long).unwrap();
     assert_eq!(find(target), Some(long.clone()), "a new key counts at once");
     // Another program changes it, for example Chevron in a second window.
-    READ.lock().unwrap().insert(target.into(), (1.0, Some("an old one".into())));
+    known().insert(target.into(), (1.0, Some("an old one".into())));
     assert_eq!(find(target), Some(long.clone()));
+    // The user has not answered yet, and the window still draws.
+    known().clear();
+    let open = ASKING.lock().unwrap();
+    let waits = std::thread::spawn(move || find(target));
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(!waits.is_finished() && !has(target));
+    drop(open);
+    assert_eq!(waits.join().unwrap(), Some(long.clone()));
+    assert!(has(target));
     let start = std::time::Instant::now();
     (0..100).for_each(|_| assert_eq!(find(target).as_ref(), Some(&long)));
     println!("a look takes {:?}", start.elapsed() / 100);
     forget(target);
-    assert_eq!(find(target), None);
+    assert_eq!((find(target), has(target)), (None, false));
 }

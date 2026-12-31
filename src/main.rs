@@ -316,6 +316,15 @@ fn main() -> eframe::Result {
             theme::install(&cc.egui_ctx, settings.appearance);
             #[cfg(target_os = "macos")]
             mac::ask_before_quitting();
+            // A Mac may ask the user about each key after an update. In the background, that doesn't stop the window.
+            #[cfg(all(target_os = "macos", not(feature = "shot")))]
+            {
+                let ctx = cc.egui_ctx.clone();
+                std::thread::spawn(move || {
+                    integrations::keys(&Settings::load());
+                    ctx.request_repaint();
+                });
+            }
             let mut app = App::new(settings);
             app.flow = settings::flow();
             if let Some(why) = app.flow.broken() {

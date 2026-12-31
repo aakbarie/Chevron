@@ -651,7 +651,7 @@ key = os.environ["REDCAP_API_KEY"]      # Python
 
 A change reaches R and Python with the next run, and they keep running.
 
-**Where the keys are.** Windows keeps them in the Credential Manager, and a Mac in the keychain, both under your account. Chevron's own settings hold only the names. On Linux, Chevron forgets the keys when you close it. After an update, a Mac may ask once for each key whether Chevron may use it, because Chevron isn't signed by a developer whom Apple knows.
+**Where the keys are.** Windows keeps them in the Credential Manager, and a Mac in the keychain, both under your account. Chevron's own settings hold only the names. On Linux, Chevron forgets the keys when you close it. When Chevron starts after an update, a Mac may ask once for each key whether Chevron may use it, because Chevron isn't signed by a developer whom Apple knows.
 
 **OAuth.** Register `http://localhost:17010/callback` with the provider, as a redirect for a desktop app. Chevron uses PKCE. It gets a new token before your code runs if the old one has run out or is about to. During a run the token stays the same. **Sign in as the app, and not as a person** is for scripts that run without a person, if the provider allows it.
 

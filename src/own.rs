@@ -301,11 +301,7 @@ impl<'a> Talk<'a> {
                 _ => None,
             };
             let Some(wait) = wait.filter(|_| attempt < TRIES) else {
-                let mut why = self.model.explain(&fault);
-                // Some servers repeat what they were sent.
-                for (_, key) in self.line.headers.iter().filter(|h| h.0.ends_with("api-key")) {
-                    why = why.replace(key.as_str(), dataflow::LEFT_OUT);
-                }
+                let why = self.line.hide_key(&self.model.explain(&fault));
                 return Err(match fault {
                     Fault::Refused { status: 400 | 413 | 422, .. } => End::Over(why),
                     _ => End::Later(why),

@@ -27,6 +27,20 @@ pub struct Line {
     pub ollama: bool,
 }
 
+impl Line {
+    /// Some servers repeat what they were sent. The key must not get onto the screen or into the audit log that way,
+    /// and the log can't know a key that is only being tried.
+    pub fn hide_key(&self, said: &str) -> String {
+        let keys = self.headers.iter().filter(|(name, key)| name.ends_with("api-key") && !key.is_empty());
+        keys.fold(said.to_owned(), |said, (_, key)| said.replace(key.as_str(), dataflow::LEFT_OUT))
+    }
+
+    /// What a server says about an error, short and without the key. It is made short last, or half a key could stay.
+    pub fn complaint(&self, body: &[u8]) -> String {
+        self.hide_key(&complaint(body)).chars().take(400).collect::<String>().trim().to_owned()
+    }
+}
+
 /// One part of a message.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Block {
@@ -87,7 +101,7 @@ pub fn ask(line: &Line, body: &str, stop: &Arc<AtomicBool>, say: &mut dyn FnMut(
     let mut stream = web::stream("POST", &line.url, &headers, body.as_bytes(), if line.ollama { SILENCE_OLLAMA } else { SILENCE }, stop)?;
     if stream.status != 200 {
         let (status, later) = (stream.status, stream.later);
-        return Err(Fault::Refused { status, later, said: complaint(&stream.rest()?) });
+        return Err(Fault::Refused { status, later, said: line.complaint(&stream.rest()?) });
     }
     let mut reader = Reader::default();
     let mut rest = Vec::new();
@@ -95,9 +109,12 @@ pub fn ask(line: &Line, body: &str, stop: &Arc<AtomicBool>, say: &mut dyn FnMut(
         rest.extend(more);
         // A letter may be cut in two, but never a line.
         while let Some(end) = rest.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = rest.drain(..=end).collect();
-            if let Some(event) = line.strip_prefix(b"data:").and_then(|l| serde_json::from_slice::<Value>(l).ok()) {
-                reader.hear(&event, say)?;
+            let text: Vec<u8> = rest.drain(..=end).collect();
+            if let Some(event) = text.strip_prefix(b"data:").and_then(|l| serde_json::from_slice::<Value>(l).ok()) {
+                if event["type"] == "error" {
+                    return Err(Fault::Refused { status: 0, later: None, said: line.complaint(event.to_string().as_bytes()) });
+                }
+                reader.hear(&event, say);
             }
         }
         if reader.finished {
@@ -110,12 +127,12 @@ pub fn ask(line: &Line, body: &str, stop: &Arc<AtomicBool>, say: &mut dyn FnMut(
     Ok(reader.answer)
 }
 
-/// What a server says about an error. Each has its own form for that.
-pub fn complaint(body: &[u8]) -> String {
+/// Each server has its own form for errors.
+fn complaint(body: &[u8]) -> String {
     let json: Value = serde_json::from_slice(body).unwrap_or_default();
     let said = [&json["error"]["message"], &json["message"], &json["Message"], &json["error"]].into_iter().find_map(Value::as_str);
     let said = said.map_or_else(|| if json.is_null() { String::from_utf8_lossy(body).into_owned() } else { String::new() }, str::to_owned);
-    said.chars().filter(|c| !c.is_control() || *c == '\n').take(400).collect::<String>().trim().to_owned()
+    said.chars().filter(|c| !c.is_control() || *c == '\n').collect()
 }
 
 /// Puts the pieces together.
@@ -132,7 +149,7 @@ struct Reader {
 }
 
 impl Reader {
-    fn hear(&mut self, event: &Value, say: &mut dyn FnMut(&str)) -> Result<(), Fault> {
+    fn hear(&mut self, event: &Value, say: &mut dyn FnMut(&str)) {
         match event["type"].as_str().unwrap_or("") {
             "message_start" => self.count(&event["message"]["usage"]),
             "content_block_start" => {
@@ -165,10 +182,8 @@ impl Reader {
                 }
             }
             "message_stop" => self.finished = true,
-            "error" => return Err(Fault::Refused { status: 0, later: None, said: complaint(event.to_string().as_bytes()) }),
             _ => {}
         }
-        Ok(())
     }
 
     fn add(&mut self, text: &str, say: &mut dyn FnMut(&str)) {
