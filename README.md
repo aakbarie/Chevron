@@ -670,7 +670,7 @@ A project on a server is in the log under the name of the server and its folder,
 
 - What other people or programs do on a server.
 - What you type in a terminal, and what a program there does.
-- What code prints, and which files it reads or writes by itself.
+- What code prints, and which files it reads or writes by itself. If code fails, the log says so, but not what the error said, because an error can quote data. The same goes for tests that can't run.
 - Passwords, keys and labelled personal numbers. They are taken out first, as for agents. Names of people in code, questions or answers are not recognised, and stay.
 - What other programs do with your files. Chevron only notices if a file is open.
 - The own tools of an agent that you start elsewhere.

@@ -26,7 +26,7 @@ use crate::mail::{Letter, What};
 use crate::machine::{Fault, Machine};
 use crate::repo::Act;
 use crate::requests::Work;
-use crate::session::{Output, Scope, State as RunState};
+use crate::session::{Output, STOPPED, Scope, State as RunState, gone};
 use crate::steady::State as LineState;
 use crate::{a2a, chain, checks, errand, guide, help, hub, integrations, maps, repo, search, server, services, source, transfer};
 
@@ -575,7 +575,8 @@ impl App {
             checks::State::Copying | checks::State::Running | checks::State::Comparing => return Vec::new(),
             checks::State::Done => Outcome::Done,
             checks::State::Stopped => Outcome::Refused("Stopped".into()),
-            checks::State::Failed(why) => Outcome::Failed(why.clone()),
+            // The reason is what the tests or a compiler printed, and that may hold data.
+            checks::State::Failed(_) => Outcome::Failed("The tests could not run.".into()),
         };
         let Some(task) = self.agents.tasks.iter().find(|t| t.id == id) else { return Vec::new() };
         let tests = task.checks.tests.as_ref().map(|t| t.all.as_slice()).unwrap_or_default();
@@ -628,14 +629,18 @@ impl App {
                     notes.push(about("Ran code").with("scope", scope).with("line", run.code.line + 1).text("code", &run.code.text).ended(Outcome::Started));
                 }
                 if run.state == RunState::Done && !run.begun {
-                    // Chevron says why, in place of what the code would have printed.
-                    let why = run.output.iter().rev().find_map(|o| if let Output::Note(t) | Output::Error(t) = o { Some(t.trim().to_owned()) } else { None });
+                    // Chevron says why, in place of what the code would have printed. Something that an earlier run
+                    // printed too late may follow.
+                    let why = run.output.iter().find_map(|o| if let Output::Note(t) | Output::Error(t) = o { Some(t.trim().to_owned()) } else { None });
                     notes.push(about("Did not run code").with("line", run.code.line + 1).text("code", &run.code.text).ended(Outcome::Refused(why.unwrap_or_default())));
                 } else if run.state == RunState::Done && !last[at + 1..].contains(&run.id()) {
                     let error = run.output.iter().rev().find_map(|o| if let Output::Error(e) = o { Some(e.trim().to_owned()) } else { None });
                     let pictures = run.output.iter().filter(|o| matches!(o, Output::Picture(_))).count();
                     notes.push(about("Finished code").with("plots", Some(pictures).filter(|n| *n > 0)).ended(match error {
-                        Some(error) => Outcome::Failed(error),
+                        // An error is what code prints, too: it may quote a row of a table. Only what Chevron says is kept.
+                        Some(error) if error == STOPPED => Outcome::Refused("It was stopped.".into()),
+                        Some(error) if error == gone(language) => Outcome::Failed(error),
+                        Some(_) => Outcome::Failed("The code ended with an error.".into()),
                         None if run.cut => Outcome::Refused("It was stopped.".into()),
                         None => Outcome::Done,
                     }));

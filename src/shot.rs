@@ -2200,7 +2200,7 @@ fn made_up_log() -> Vec<crate::audit::Note> {
         note(1_490, Sort::Program, "Opened a project", "Flu Report".into()),
         note(1_488, Sort::Files, "Opened a file", file("scripts/01-load.R")).sum(before.into()),
         note(1_475, Sort::Code, "Ran code", file("scripts/01-load.R")).text("code", "visits <- read.csv(\"data/visits.csv\")").ended(Outcome::Started),
-        note(1_475, Sort::Code, "Finished code", file("scripts/01-load.R")).ended(Outcome::Failed("cannot open file 'data/visits.csv': No such file or directory".into())),
+        note(1_475, Sort::Code, "Finished code", file("scripts/01-load.R")).ended(Outcome::Failed("The code ended with an error.".into())),
         note(1_460, Sort::Settings, "Changed a setting", "code help".into()).with("change", serde_json::json!({ "was": false, "is": true })),
         note(58, Sort::Agents, "Asked an agent", "Plot visits for every week".into()).with("agent", "Claude Code").text("question", "Draw one line for each clinic."),
         note(57, Sort::Left, "Sent to agents", "Claude Code".into()).with("what", serde_json::json!(["R/plot_weeks.R"])).with("bytes", 612),

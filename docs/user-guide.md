@@ -596,7 +596,7 @@ To prove that nobody has changed the log:
 
    ![The result of the check: nothing was changed, with the number and the seal of the last entry](images/audit-checked.png)
 
-The log also has your uploads and downloads, and what agents do in a project on a server. It doesn't have what you type in a terminal, what your code prints, what other people do on a server, or passwords and keys. The code that you run and the questions that you ask are in it, so don't put names of real people into them. The log stays on this computer.
+The log also has your uploads and downloads, and what agents do in a project on a server. It doesn't have what you type in a terminal, what your code prints (also in errors), what other people do on a server, or passwords and keys. The code that you run and the questions that you ask are in it, so don't put names of real people into them. The log stays on this computer.
 
 To stop, select **Turn Off**. The entries stay, and the log says when you turned it off. If you see **Your organisation keeps it on** instead, you can't turn it off.
 

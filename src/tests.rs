@@ -319,6 +319,8 @@ impl Ui {
                         }
                         write!(replies, "\u{1e}{kind} {}\n", crate::session::escape(&text))
                     }
+                    // An error that quotes data.
+                    [id, _, _, _, code] if code.contains("no_such_week") => write!(replies, "\u{1e}error Mira Holm has no such week\n\u{1e}done {id}\n"),
                     [id, kind, _, _, code] if code != "wait" => write!(replies, "\u{1e}out {kind} <{code}>\n\u{1e}done {id}\n"),
                     // Asked to stop what never answered.
                     [_] => write!(replies, "\u{1e}error Stopped\n\u{1e}done 1\n"),
@@ -2384,6 +2386,21 @@ fn the_audit_log_tells_what_ran_and_what_the_user_chose() {
     let changed: Vec<&str> = entries.iter().filter(|e| e.what == "Changed a setting").map(|e| e.about.as_str()).collect();
     assert_eq!(changed, ["code help"]);
     assert!(!entries.iter().any(|e| e.details.contains("<token")), "what code prints stays out");
+}
+
+#[test]
+fn the_audit_log_does_not_keep_what_an_error_says() {
+    let (mut ui, _place) = logging();
+    ui.app.turn_log(true);
+    ui.echo(Language::R, "weeks.R", "no_such_week(cases)\n");
+    ui.app.run(&ui.ctx.clone(), Command::RunFile);
+    ui.finish();
+    assert!(ui.printed().iter().any(|t| t.contains("Mira Holm")), "the page still says it");
+    assert_eq!(ui.logged("Code"), ["Ran code: weeks.R (Ana, Started)", "Finished code: weeks.R (Ana, Failed)"]);
+    let entries = ui.log();
+    let ended = entries.iter().find(|e| e.what == "Finished code").unwrap();
+    assert_eq!(ended.details()["why"], "The code ended with an error.");
+    assert!(!entries.iter().any(|e| format!("{} {}", e.about, e.details).contains("Mira")), "an error may quote data");
 }
 
 #[test]
@@ -7966,7 +7983,7 @@ impl Ui {
             while code.contains("forever") && !brake.is_pulled() {
                 std::thread::sleep(Duration::from_millis(2));
             }
-            Ok(())
+            if code.contains("breaks") { Err("ValueError: Mira Holm has no such week".into()) } else { Ok(()) }
         }));
         (ui, asked)
     }
@@ -8168,6 +8185,21 @@ fn running_tests_can_be_stopped() {
     ui.click("Stop");
     assert!(ui.sees("You stopped the tests.") && ui.sees("Run Again"));
     ui.wait_for(|ui| std::fs::read_dir(ui.dir.0.join("Copies")).unwrap().count() == 0);
+}
+
+#[test]
+fn the_audit_log_does_not_keep_why_tests_could_not_run() {
+    let (mut ui, _) = Ui::with_checks();
+    let _place = ui.keep_a_log();
+    ui.count_becomes("breaks\n");
+    ui.wait_for(|ui| ui.sees("Run Tests"));
+    ui.click("Run Tests");
+    ui.wait_for(|ui| ui.sees("The tests could not run."));
+    assert!(ui.sees_part("Mira Holm"), "the page still says it");
+    let entries = ui.log();
+    let tested = entries.iter().find(|e| e.what == "Tested what an agent proposed").unwrap();
+    assert_eq!(tested.details()["why"], "The tests could not run.");
+    assert!(!entries.iter().any(|e| e.details.contains("Mira")), "the reason may quote data");
 }
 
 #[test]
