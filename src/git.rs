@@ -301,6 +301,11 @@ impl Git {
 
     // ---- Looking
 
+    /// The number of the commit that the project is at. A new project has none.
+    pub fn head(&self, folder: &str) -> Option<String> {
+        self.text(folder, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok().filter(|id| !id.is_empty())
+    }
+
     /// How things are. Nothing on the server is asked.
     pub fn look(&self, folder: &str, flow: &Flow, trusted: &[String]) -> Result<Look, String> {
         let places = match self.text(folder, &["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-path", "hooks", "--git-path", "MERGE_HEAD"]) {

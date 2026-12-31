@@ -254,6 +254,7 @@ impl App {
     }
 
     fn write_down(&mut self, ctx: &Context, entry: Entry) {
+        self.witness_decision(&entry);
         let Some(history) = self.past.history.clone() else { return };
         if self.past.loaded {
             // What is on show stays in its place.

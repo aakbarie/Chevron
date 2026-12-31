@@ -30,6 +30,7 @@ regex = { version = "1.13.2", default-features = false, features = ["std", "unic
 alacritty_terminal = "0.26.0"
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
 arboard = { version = "3.7.0", default-features = false, features = ["image-data"] }
+libloading = "0.8.9"
 
 [features]
 shot = []

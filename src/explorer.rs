@@ -815,7 +815,7 @@ impl App {
         let open = self.workspace.as_ref().filter(|w| w.machine.is_local()).map(|w| w.root.clone());
         let home = places::home().to_string_lossy().into_owned();
         let start = match pick {
-            Pick::File | Pick::SaveAs(_) | Pick::WebPage => open,
+            Pick::File | Pick::SaveAs(_) | Pick::WebPage | Pick::AuditLog => open,
             // Windows saves what Windows+Shift+S takes in here.
             Pick::Picture => Some(places::home().join("Pictures").to_string_lossy().into_owned()),
             Pick::Folder | Pick::Projects | Pick::Home => Some(self.projects_folder()),
@@ -830,6 +830,7 @@ impl App {
                 if title.contains('.') { title } else { format!("{title}.txt") }
             }
             Pick::WebPage => format!("{}.html", safe_name(&format!("{} {}", self.local_root().as_deref().map_or("", name_of), if self.guide.which == guide::Which::Guide { "User Guide" } else { "README" }))),
+            Pick::AuditLog => self.log_file_name(),
             _ => String::new(),
         };
         // The folder may not exist yet, but one above it does.
@@ -882,7 +883,7 @@ impl App {
 impl Pick {
     /// The user types the name of a file that may not exist yet.
     pub fn names_a_file(self) -> bool {
-        matches!(self, Self::SaveAs(_) | Self::WebPage)
+        matches!(self, Self::SaveAs(_) | Self::WebPage | Self::AuditLog)
     }
 
     pub fn wants_folder(self) -> bool {
@@ -895,6 +896,7 @@ impl Pick {
             Self::Folder => "Open Folder".into(),
             Self::SaveAs(_) => "Save As".into(),
             Self::WebPage => "Save as Web Page".into(),
+            Self::AuditLog => "Export Audit Log".into(),
             Self::Picture => "Choose a PNG Picture".into(),
             Self::Program(language) => format!("Choose {}", language.name()),
             Self::Notes => "Choose a Folder for Your Notes".into(),

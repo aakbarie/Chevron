@@ -10,6 +10,9 @@ mod agent_view;
 mod agreed;
 mod agreed_view;
 mod app;
+mod audit;
+mod audited;
+mod audit_view;
 mod azure;
 mod board;
 mod board_view;
@@ -92,6 +95,7 @@ mod skip;
 mod source;
 mod spec;
 mod split;
+mod sqlite;
 mod ssh;
 mod statement;
 mod table;
@@ -145,6 +149,7 @@ impl eframe::App for Window {
         if self.0.may_quit || !self.0.has_unsaved() {
             self.0.clear_desk();
         }
+        self.0.end_log();
     }
 
     /// Pictures show the window in use, also while another one is in front.
@@ -235,7 +240,13 @@ fn main() -> eframe::Result {
         && !rest.is_empty()
     {
         join_terminal();
-        let code = deploy::without_window(rest, &Settings::load(), &settings::flow(), &|name| std::env::var(name).ok().filter(|v| !v.is_empty()), &|text| println!("{text}"));
+        let settings = Settings::load();
+        let (log, flow) = audited::without_window(settings::audit_log(), settings.my_name(), settings::flow());
+        let note = |outcome| audit::Note::new(audit::Sort::Program, "Deployed an app without a window").list("arguments", rest.to_vec()).ended(outcome);
+        log.add(note(audit::Outcome::Started));
+        let code = deploy::without_window(rest, &settings, &flow, &|name| std::env::var(name).ok().filter(|v| !v.is_empty()), &|text| println!("{text}"));
+        log.add(note(if code == 0 { audit::Outcome::Done } else { audit::Outcome::Failed(String::new()) }));
+        log.finish(std::time::Duration::from_secs(5));
         std::process::exit(code);
     }
     if let [first, rest @ ..] = arguments.as_slice()
@@ -244,7 +255,8 @@ fn main() -> eframe::Result {
     {
         // An agent started this. It reads and writes messages, and there is no window.
         let project = settings::mailbox().ok_or("Chevron's own folder was not found.".into()).and_then(|m| Ok((mcp::project(rest.first().map(String::as_str))?, m)));
-        mcp::Server::new(project, settings::flow(), Settings::load).with_history(settings::history()).for_task(std::env::var(worker::TASK).ok()).serve(std::io::stdin().lock(), std::io::stdout());
+        let (log, flow) = audited::without_window(settings::audit_log(), Settings::load().my_name(), settings::flow());
+        mcp::Server::new(project, flow, Settings::load).with_log(log).with_history(settings::history()).for_task(std::env::var(worker::TASK).ok()).serve(std::io::stdin().lock(), std::io::stdout());
         return Ok(());
     }
     #[cfg(target_os = "macos")]
@@ -284,6 +296,9 @@ fn main() -> eframe::Result {
             if !alone {
                 if let Some(mailbox) = settings::mailbox() {
                     app.watch_mail(&cc.egui_ctx, mailbox);
+                }
+                if let Some(book) = settings::audit_log() {
+                    app.keep_log(&cc.egui_ctx, book);
                 }
                 app.past.history = settings::history();
                 app.errands.folder = settings::errands();

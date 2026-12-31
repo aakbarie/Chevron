@@ -134,7 +134,7 @@ impl Ui {
     fn settle(&mut self) {
         let start = Instant::now();
         self.frame(vec![]);
-        while self.app.busy > 0 || self.app.dial.is_some() || self.app.memory.busy() || self.app.team_is_busy() || self.app.board_is_busy() || self.app.overview_is_busy() || self.app.services_are_busy() || self.app.git_is_busy() || self.app.search_is_busy() || self.app.chain_is_busy() || self.app.requests.busy() || self.app.help_is_busy() || self.app.errands.busy() || self.app.others_are_busy() || self.previewing() {
+        while self.app.busy > 0 || self.app.dial.is_some() || self.app.memory.busy() || self.app.team_is_busy() || self.app.board_is_busy() || self.app.overview_is_busy() || self.app.services_are_busy() || self.app.git_is_busy() || self.app.search_is_busy() || self.app.chain_is_busy() || self.app.requests.busy() || self.app.help_is_busy() || self.app.errands.busy() || self.app.others_are_busy() || self.app.log_is_busy() || self.previewing() {
             assert!(start.elapsed() < Duration::from_secs(60), "background work did not finish");
             // Each frame counts as a moment for messages that go away again, so long waits need longer pauses.
             std::thread::sleep(if start.elapsed() < Duration::from_millis(200) { Duration::from_millis(1) } else { Duration::from_millis(25) });
@@ -2204,6 +2204,248 @@ fn smoke_the_history_at_every_size() {
     }
 }
 
+// ---- The audit log
+
+/// An editor that keeps an audit log somewhere outside of the project.
+fn logging() -> (Ui, TempDir) {
+    let (mut ui, place) = (Ui::new(), TempDir::new());
+    ui.app.settings.name = Some("Ana".into());
+    ui.app.keep_log(&ui.ctx.clone(), crate::audit::tests::book_in(&place));
+    (ui, place)
+}
+
+impl Ui {
+    /// All entries from the first to the last, once everything is written.
+    fn log(&mut self) -> Vec<crate::audit::Entry> {
+        assert!(self.app.audit.log.finish(Duration::from_secs(20)), "{:?}", self.app.audit.log.trouble());
+        self.settle();
+        let mut entries = self.app.audit.log.book().unwrap().find(&Default::default(), 10_000).unwrap().entries;
+        entries.reverse();
+        entries
+    }
+
+    /// What was written down about this kind of thing: what, about what (without the project), by whom and how it ended.
+    fn logged(&mut self, sort: &str) -> Vec<String> {
+        let root = self.dir.0.to_string_lossy().into_owned();
+        let short = |e: crate::audit::Entry| format!("{}: {} ({}, {})", e.what, e.about.replace(&root, "").trim_start_matches(['/', '\\']), e.who, e.outcome);
+        self.log().into_iter().filter(|e| e.sort == sort).map(short).collect()
+    }
+}
+
+#[test]
+fn the_audit_log_is_off_until_the_user_turns_it_on() {
+    let (mut ui, _place) = logging();
+    ui.open("main.rs");
+    ui.app.run(&ui.ctx.clone(), Command::ShowAuditLog);
+    ui.settle();
+    assert!(ui.app.audit.shown && ui.log().is_empty() && !ui.sees("Audit log on"));
+    ui.click("Turn On Audit Log");
+    ui.log();
+    assert!(ui.nodes.iter().any(|(l, _)| l.starts_with("Turned on the audit log, ")), "{:?}", ui.nodes);
+    ui.press(Modifiers::NONE, Key::Escape);
+    assert!(!ui.app.audit.shown && ui.sees("Audit log on"));
+    // Nothing from before is in it.
+    assert_eq!(ui.log().first().map(|e| e.what.clone()).as_deref(), Some("Turned on the audit log"));
+    ui.click("Audit log on");
+    assert!(ui.app.audit.shown);
+    ui.click("Turn Off");
+    let before = ui.log().len();
+    assert!(ui.sees("Turn On Again"));
+    ui.open("notes.txt");
+    assert_eq!(ui.log().len(), before);
+    assert!(!ui.sees("Audit log on"));
+}
+
+#[test]
+fn the_audit_log_tells_what_happened_to_files() {
+    let (mut ui, _place) = logging();
+    ui.app.turn_log(true);
+    ui.open("main.rs");
+    ui.go(0);
+    ui.typing("// By Ana\n");
+    ui.ctrl(Key::S);
+    let text = ui.disk("main.rs");
+    assert!(text.starts_with("// By Ana"));
+    ui.write_elsewhere("main.rs", "fn main() {}\n");
+    let id = ui.app.active.unwrap();
+    ui.app.follow_disk(&ui.ctx.clone(), id);
+    ui.settle();
+    ui.app.open(&ui.ctx.clone(), ui.at("missing.rs"));
+    ui.settle();
+    ui.ctrl(Key::W);
+    let logged = ui.logged("Files");
+    let expected = ["Opened a file: main.rs (Ana, Done)", "Saved a file: main.rs (Ana, Done)", "Loaded a file that another program has changed: main.rs (Ana, Done)", "Opened a file: missing.rs (Ana, Failed)", "Closed a file: main.rs (Ana, Done)"];
+    assert_eq!(logged, expected);
+    let saved = ui.log().into_iter().find(|e| e.what == "Saved a file").unwrap();
+    let details = saved.details();
+    assert_eq!(details["sha256"], crate::audit::checksum(text.as_bytes()).as_str());
+    assert_eq!((&details["lines added"], &details["lines removed"], &details["bytes"]), (&1.into(), &1.into(), &text.len().into()));
+    assert_eq!(saved.project, ui.dir.0.to_string_lossy());
+}
+
+#[test]
+fn the_audit_log_tells_what_ran_and_what_the_user_chose() {
+    let (mut ui, _place) = logging();
+    ui.app.turn_log(true);
+    ui.echo(Language::R, "plot.R", "token <- 'ghp_abcdefghijklmnopqrstuvwxyz0123456789'\nplot(1)\n");
+    ui.app.run(&ui.ctx.clone(), Command::RunFile);
+    ui.finish();
+    ui.app.settings.code_help ^= true;
+    ui.app.save_settings(&ui.ctx.clone());
+    assert_eq!(ui.logged("Code"), ["Ran code: plot.R (Ana, Started)", "Finished code: plot.R (Ana, Done)"]);
+    let entries = ui.log();
+    let ran = entries.iter().find(|e| e.what == "Ran code").unwrap();
+    assert!(ran.details()["code"].as_str().unwrap().contains("plot(1)") && !ran.details.contains("ghp_abc"), "{}", ran.details);
+    assert!(entries.iter().any(|e| e.what == "Chose a command" && e.about == Command::RunFile.label()));
+    let changed: Vec<&str> = entries.iter().filter(|e| e.what == "Changed a setting").map(|e| e.about.as_str()).collect();
+    assert_eq!(changed, ["code help"]);
+    assert!(!entries.iter().any(|e| e.details.contains("<token")), "what code prints stays out");
+}
+
+#[test]
+fn the_audit_log_does_not_say_that_code_ran_if_it_did_not() {
+    let (mut ui, _place) = logging();
+    ui.app.turn_log(true);
+    ui.echo(Language::R, "slow.R", "wait");
+    ui.app.run(&ui.ctx.clone(), Command::RunFile);
+    ui.write("next.R", "plot(2)\n");
+    ui.open("next.R");
+    ui.app.run(&ui.ctx.clone(), Command::RunFile);
+    ui.settle();
+    assert_eq!(ui.logged("Code"), ["Ran code: slow.R (Ana, Started)"], "the other one waits");
+    ui.app.stop_code();
+    ui.settle();
+    assert_eq!(ui.logged("Code")[1..], ["Finished code: slow.R (Ana, Refused)", "Did not run code: next.R (Ana, Refused)"]);
+    let why: Vec<String> = ui.log().iter().filter(|e| e.outcome == "Refused").map(|e| e.details()["why"].as_str().unwrap().to_owned()).collect();
+    assert!(why[0] == "It was stopped." && why[1].starts_with("Skipped, because"), "{why:?}");
+}
+
+#[test]
+fn the_audit_log_tells_what_agents_did() {
+    let (mut ui, _place) = logging();
+    ui.app.turn_log(true);
+    ui.ask("Improve my notes");
+    ui.propose("notes.txt", "better\n");
+    ui.propose("main.rs", "fn main() {}\n");
+    ui.hear(Message::Step("Read notes.txt".into()));
+    ui.hear(Message::Say("Here ".into()));
+    ui.hear(Message::Say("you are.".into()));
+    ui.hear(Message::Done);
+    ui.click("Review 2 Changes");
+    ui.click("Reject main.rs");
+    ui.click("Accept notes.txt");
+    let agents = ui.logged("Agents");
+    let expected = [
+        "Asked an agent: Improve my notes (Ana, Done)", "Did a step: Read notes.txt (Claude Code, Done)", "Answered: Improve my notes (Claude Code, Done)",
+        "Rejected what an agent proposed: main.rs (Ana, Done)", "Accepted what an agent proposed: notes.txt (Ana, Done)",
+    ];
+    assert_eq!(agents, expected);
+    let entries = ui.log();
+    let answer = entries.iter().find(|e| e.what == "Answered").unwrap();
+    assert_eq!(answer.details()["answer"], "Here you are.");
+    let accepted = entries.iter().find(|e| e.what.starts_with("Accepted")).unwrap();
+    assert!(accepted.details()["changed lines"].as_str().unwrap().contains("+ better"), "{}", accepted.details);
+}
+
+#[test]
+fn the_audit_log_can_be_searched_checked_and_exported() {
+    let (mut ui, place) = logging();
+    ui.app.turn_log(true);
+    ui.open("main.rs");
+    ui.open("notes.txt");
+    ui.app.run(&ui.ctx.clone(), Command::ShowAuditLog);
+    ui.log();
+    let shows = |ui: &Ui, start: &str| ui.nodes.iter().any(|(l, _)| l.starts_with(start));
+    assert!(shows(&ui, "Opened a file, main.rs, , Ana, ") && shows(&ui, "Opened a file, notes.txt, "), "{:?}", ui.nodes);
+    ui.app.audit.focus = true;
+    ui.settle();
+    ui.typing("notes ana");
+    assert!(!shows(&ui, "Opened a file, main.rs") && shows(&ui, "Opened a file, notes.txt"));
+
+    // The details of one entry are there once it is opened.
+    let label = ui.nodes.iter().find(|(l, _)| l.starts_with("Opened a file, notes.txt")).unwrap().0.clone();
+    ui.click(&label);
+    let sum = crate::audit::checksum(b"alpha\nbeta\nAlpha beta\n");
+    assert!(ui.sees(&sum), "{:?}", ui.nodes);
+
+    // Only what the page shows goes into the table.
+    ui.click("Export…");
+    assert_eq!(ui.asked_for(), Some(Pick::AuditLog));
+    assert!(ui.app.picker.as_ref().unwrap().name.starts_with("Chevron Audit Log 2"));
+    ui.app.picker = None;
+    let table = ui.at("log.csv");
+    ui.app.use_pick(&ui.ctx.clone(), Pick::AuditLog, Some(table), false);
+    ui.settle();
+    let table = ui.disk("log.csv");
+    assert!(table.contains("notes.txt") && !table.contains("main.rs") && ui.message() == "Saved 1 entry in log.csv", "{} {table}", ui.message());
+
+    ui.click("Check for Changes");
+    let seal = ui.app.audit.checked.as_ref().and_then(|c| c.last.clone()).unwrap().1;
+    assert!(ui.nodes.iter().any(|(l, _)| l.starts_with("Nothing was changed. ")), "{:?}", ui.nodes);
+    ui.click("Copy Number and Seal");
+    assert!(ui.copied.ends_with(&seal));
+    let log = ui.logged("Log");
+    assert_eq!(&log[1..], ["Exported the audit log: log.csv (Ana, Done)", "Checked the audit log for changes:  (Ana, Done)"]);
+
+    // Somebody who gets around Chevron is found out.
+    let base = crate::sqlite::Database::open(&crate::audit::tests::book_in(&place).file, crate::sqlite::Open::Write).unwrap();
+    base.run("DROP TRIGGER no_update", &[]).unwrap();
+    base.run("UPDATE entry SET who = 'Ben' WHERE number = 2", &[]).unwrap();
+    ui.click("Check for Changes");
+    assert!(ui.sees("Entry 2 is not as it was written."), "{:?}", ui.nodes);
+}
+
+#[test]
+fn everything_an_organisation_wants_in_the_log_is_there() {
+    let (mut ui, place) = (Ui::new(), TempDir::new());
+    let book = crate::audit::Book { always: true, ..crate::audit::tests::book_in(&place) };
+    ui.app.keep_log(&ui.ctx.clone(), book);
+    ui.open("main.rs");
+    ui.app.run(&ui.ctx.clone(), Command::ShowAuditLog);
+    let whats: Vec<String> = ui.log().into_iter().map(|e| e.what).collect();
+    assert_eq!(whats[..3], ["Turned on the audit log", "Started Chevron", "Opened a file"]);
+    assert!(ui.sees("Your organisation keeps it on") && !ui.sees("Turn Off"));
+    ui.app.turn_log(false);
+    ui.open("notes.txt");
+    assert!(ui.log().iter().any(|e| e.what == "Opened a file" && e.about.ends_with("notes.txt")));
+    ui.app.end_log();
+    assert_eq!(ui.log().last().unwrap().what, "Closed Chevron");
+}
+
+#[test]
+fn smoke_the_audit_log_at_every_size() {
+    let (mut ui, _place) = logging();
+    let long = "word ".repeat(200);
+    for begun in [false, true] {
+        if begun {
+            ui.app.turn_log(true);
+            for i in 0..400 {
+                let note = crate::audit::Note::new(crate::audit::Sort::ALL[i % 9], long.clone()).about(long.clone()).by(long.clone()).text("text", long.repeat(3)).list("files", vec![long.clone(); 4]);
+                ui.app.record(note.of(if i % 2 == 0 { ui.dir.0.to_string_lossy().into_owned() } else { long.clone() }).ended(if i % 3 == 0 { crate::audit::Outcome::Failed(long.clone()) } else { Default::default() }));
+            }
+            ui.log();
+        }
+        for size in [vec2(1400.0, 900.0), vec2(720.0, 460.0), vec2(300.0, 200.0), vec2(80.0, 60.0), vec2(3840.0, 2160.0)] {
+            ui.size = size;
+            ui.app.show_log(&ui.ctx.clone());
+            ui.settle();
+            for open in 0..4 {
+                ui.app.audit.open = ui.app.audit.found.entries.get(open).map(|e| e.number);
+                ui.settle();
+            }
+            if begun {
+                ui.app.check_log(&ui.ctx.clone());
+                ui.settle();
+            }
+            ui.app.audit.only_here ^= true;
+            ui.settle();
+            assert!(ui.app.audit.shown);
+            ui.app.back();
+            ui.settle();
+        }
+    }
+}
+
 impl Ui {
     /// Add the agent at this address by its card, with this token.
     fn meet(&mut self, url: &str, token: &str) {
@@ -3524,6 +3766,10 @@ impl Ui {
 fn github_a_project_starts_from_a_repository() {
     use crate::board::State;
     let mut ui = Ui::with_server();
+    let place = TempDir::new();
+    ui.app.settings.name = Some("Ana".into());
+    ui.app.keep_log(&ui.ctx.clone(), crate::audit::tests::book_in(&place));
+    ui.app.turn_log(true);
     ui.app.run(&ui.ctx.clone(), Command::CopyProject);
     ui.settle();
     ui.typing("git.example.org/team/nowhere");
@@ -3567,6 +3813,19 @@ fn github_a_project_starts_from_a_repository() {
     assert_eq!(ui.message(), "Everything is on git.example.org/team/flu-watch");
     assert!(ui.sees("FW-2 Count to four, Sam") && ui.sees("Push"));
     assert_eq!(ui.app.planning.board.get("FW-2").unwrap().state, State::Doing);
+
+    // All of this is on record, with the number of the commit.
+    let git = ui.logged("Git");
+    let address = "https://git.example.org/team/flu-watch";
+    let expected = [
+        "Copied a project from a server: git.example.org/team/nowhere (Ana, Failed)".to_owned(), format!("Copied a project from a server: {address} (Ana, Done)"),
+        "Committed files: FW-2 Count to four (Ana, Done)".into(), "Pushed to the server: Everything is on git.example.org/team/flu-watch (Ana, Done)".into(),
+    ];
+    assert_eq!(git, expected);
+    let entries = ui.log();
+    let details = entries.iter().find(|e| e.what == "Committed files").unwrap().details();
+    assert!(details["commit"].as_str().unwrap().len() >= 40 && details["files"].as_array().unwrap().len() == 2, "{details:?}");
+    assert!(entries.iter().any(|e| e.sort == "Plans"), "{:?}", ui.logged("Plans"));
 }
 
 #[test]

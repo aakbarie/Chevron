@@ -10,6 +10,8 @@ use dataflow::Flow;
 use eframe::egui::{ColorImage, Context, Key, KeyboardShortcut, Modifiers, ViewportCommand};
 
 use crate::agent::{Agents, Change};
+use crate::audit::Sort;
+use crate::audited::{self, Audit};
 use crate::board::{Board, Kind};
 use crate::chain::{self, Chain};
 use crate::checks::{self, Checks};
@@ -75,6 +77,8 @@ pub struct App {
     pub keeper: Keeper,
     pub search: Search,
     pub past: Past,
+    /// What happens, for whoever has to account for it.
+    pub audit: Audit,
     pub help: Help,
     pub caches: HashMap<u64, Cache>,
     pub find: Option<Find>,
@@ -289,6 +293,8 @@ pub enum Pick {
     SaveAs(u64),
     /// Where the user guide goes as a web page.
     WebPage,
+    /// Where the audit log goes as a table.
+    AuditLog,
     /// A picture for the user guide.
     Picture,
     Program(Language),
@@ -309,7 +315,8 @@ pub enum Event {
     Listed { machine: Machine, dir: String, result: Result<Vec<Entry>, String> },
     Indexed { machine: Machine, root: String, files: Vec<String> },
     Read { machine: Machine, path: String, result: Result<(Vec<u8>, Stamp), String>, purpose: Purpose },
-    Saved { id: u64, machine: Machine, path: String, text: String, crlf: bool, both: Option<String>, result: Result<Stamp, Fault> },
+    /// `written` is what went to the disk, unless it is `both`: this text together with somebody else's.
+    Saved { id: u64, machine: Machine, path: String, text: String, crlf: bool, both: Option<String>, written: Vec<u8>, result: Result<Stamp, Fault> },
     Created { path: String, folder: bool, result: Result<(), Fault> },
     Places(Vec<Place>),
     /// A folder was read, or searched.
@@ -348,6 +355,7 @@ pub enum Event {
     /// What agents proposed so far, and what was decided. Newest first.
     Past(Vec<history::Entry>),
     WrittenDown(Result<(), String>),
+    Audit(audited::Happened),
     /// Everything that agents outside have sent, whenever that changes.
     Mail(Vec<Letter>),
     /// A letter turned into a change. `base` is the text it was applied to.
@@ -397,7 +405,7 @@ impl Event {
             Self::Places(_) | Self::Browsed { .. } | Self::Previewed { .. } | Self::Worked { .. } | Self::Team { .. } | Self::Past(_) | Self::WrittenDown(_) | Self::Mail(_)
                 | Self::Opened { .. } | Self::Checked(_) | Self::Links(_) | Self::Linked { .. } | Self::BoardTouched(_) | Self::Boards { .. } | Self::BoardsTouched | Self::RulesFound(_)
                 | Self::RulesChosen(_) | Self::RequestsRead(_) | Self::RequestsTouched | Self::Requested { .. } | Self::Delivered { .. } | Self::Moved(_)
-                | Self::Services(_) | Self::Keys(_) | Self::Errand(_) | Self::Server(_) | Self::Learned { .. } | Self::Projects(_) | Self::Searched { .. }
+                | Self::Services(_) | Self::Keys(_) | Self::Errand(_) | Self::Server(_) | Self::Learned { .. } | Self::Projects(_) | Self::Searched { .. } | Self::Audit(_)
         )
     }
 }
@@ -515,6 +523,7 @@ commands! {
     TeamFolder "Team Folder…" None;
     WhatLeft "What Left This Computer…" None;
     ShowHistory "Show or Hide History" None;
+    ShowAuditLog "Show or Hide Audit Log" None;
     ConnectAgents "Connect Agents…" None;
     ShowIntegrations "Show or Hide Integrations" key(CTRL_SHIFT, Key::I);
     AskAgent "Ask an Agent…" key(CTRL, Key::L);
@@ -561,6 +570,7 @@ impl App {
             keeper: Keeper::default(),
             search: Search::default(),
             past: Past::default(),
+            audit: Audit::default(),
             help: Help::default(),
             caches: HashMap::new(),
             find: None,
@@ -684,6 +694,7 @@ impl App {
         self.follow_errands(ctx);
         self.follow_checks(ctx);
         self.follow_requests(ctx);
+        self.follow_log(ctx);
         self.lay_split(ctx);
         self.follow_project(ctx);
         self.follow_others(ctx);
@@ -697,6 +708,7 @@ impl App {
                 ctx.request_repaint();
             }
         }
+        self.follow_runs();
         self.follow_debugging(ctx);
         self.follow_tables();
         self.follow_maps();
@@ -705,6 +717,7 @@ impl App {
     }
 
     fn handle(&mut self, ctx: &Context, event: Event) {
+        self.witness(&event);
         match event {
             Event::Folder { machine, result: Ok(root) } => self.enter(ctx, machine, root),
             Event::Folder { result: Err(e), .. } => {
@@ -722,7 +735,7 @@ impl App {
                 }
             }
             Event::Read { machine, path, result, purpose } => self.finish_read(ctx, machine, path, result, purpose),
-            Event::Saved { id, machine, path, text, crlf, both, result } => self.finish_save(ctx, id, machine, path, (text, crlf, both), result),
+            Event::Saved { id, machine, path, text, crlf, both, written: _, result } => self.finish_save(ctx, id, machine, path, (text, crlf, both), result),
             Event::Created { path, folder, result } => match result {
                 Ok(()) => {
                     self.refresh(ctx);
@@ -748,6 +761,7 @@ impl App {
             Event::Past(entries) => self.finish_looking_back(entries),
             Event::WrittenDown(Ok(())) => {}
             Event::WrittenDown(Err(e)) => self.fail(ctx, format!("Your decision counts, but it could not be added to the history: {e}")),
+            Event::Audit(what) => self.log_happened(ctx, what),
             Event::Mail(letters) => self.receive(ctx, letters),
             Event::Opened { letter, path, base, change } => self.finish_letter(ctx, letter, path, base, change),
             Event::Board { root, version, board } => self.finish_board(ctx, root, version, board),
@@ -822,6 +836,7 @@ impl App {
                 self.save_no_more(id);
             }
             (Pick::WebPage, Some(path)) => self.export_guide(ctx, path, replace),
+            (Pick::AuditLog, Some(path)) => self.export_log(ctx, path, replace),
             (Pick::Picture, path) => self.use_picture(ctx, path),
             (Pick::Notes, Some(path)) => self.notes_folder = path,
             (Pick::Projects, Some(path)) => self.add_projects(ctx, &path),
@@ -863,6 +878,7 @@ impl App {
         if let Err(e) = self.settings.save() {
             self.fail(ctx, e);
         }
+        self.witness_settings();
     }
 
     // ---- Folders
@@ -1054,7 +1070,7 @@ impl App {
 
     /// Whether documents are on show, and not something in place of them.
     pub fn page_shown(&self) -> bool {
-        self.review.is_none() && !self.memory.shown && !self.exploring && !self.planning.shown && !self.guide.shown && !self.chain.shown && !self.overview.shown && !self.requests.shown && !self.repo.shown && !self.integrations.shown && !self.search.shown && !self.past.shown && !self.data_shown()
+        self.review.is_none() && !self.memory.shown && !self.exploring && !self.planning.shown && !self.guide.shown && !self.chain.shown && !self.overview.shown && !self.requests.shown && !self.repo.shown && !self.integrations.shown && !self.search.shown && !self.past.shown && !self.audit.shown && !self.data_shown()
     }
 
     /// Whether a table or a map is on show. Results and terminals have their place under these, too.
@@ -1093,6 +1109,7 @@ impl App {
         self.hide_requests();
         self.integrations.shown = false;
         self.past.shown = false;
+        self.audit.shown = false;
     }
 
     /// Open a file from anywhere on this computer, at a line counted from 0.
@@ -1195,6 +1212,7 @@ impl App {
         self.look_for_projects(ctx);
         self.look_for_apps(ctx, false);
         self.learn_if_stale(ctx);
+        self.look_at_log();
     }
 
     /// Load this document again if the file is different and nothing was typed.
@@ -1257,7 +1275,7 @@ impl App {
                 },
                 result => (result, None),
             };
-            Event::Saved { id, machine, path, text, crlf, both, result }
+            Event::Saved { id, machine, path, text, crlf, both, written: bytes, result }
         });
     }
 
@@ -1277,7 +1295,7 @@ impl App {
                 let path = format!("{folder}{stem} ({me}{number}){ending}");
                 match Machine::Local.write(&path, &bytes, &Expect::New) {
                     Err(Fault::Exists) => {}
-                    result => return Event::Saved { id, machine: Machine::Local, path, text, crlf, both: None, result },
+                    result => return Event::Saved { id, machine: Machine::Local, path, text, crlf, both: None, written: bytes, result },
                 }
             }
             unreachable!("some number is free")
@@ -1372,7 +1390,8 @@ impl App {
     /// Close without asking.
     pub fn remove(&mut self, id: u64) {
         let Some(at) = self.docs.iter().position(|d| d.id == id) else { return };
-        self.docs.remove(at);
+        let doc = self.docs.remove(at);
+        self.record(self.note(Sort::Files, if doc.dirty { "Closed a file without saving it" } else { "Closed a file" }).about(doc.path.clone().unwrap_or_else(|| doc.title())));
         self.caches.remove(&id);
         // The page beside it takes all the room.
         let beside = self.beside.take_if(|b| *b == id || self.active == Some(id)).filter(|b| *b != id);
@@ -1496,6 +1515,7 @@ impl App {
     // ---- Commands
 
     pub fn run(&mut self, ctx: &Context, command: Command) {
+        self.witness_command(command);
         match command {
             Command::Commands => self.palette = Some(Palette::new(">")),
             Command::GoToFile => {
@@ -1635,6 +1655,8 @@ impl App {
             Command::ShowGit => self.show_git(ctx),
             Command::ShowHistory if self.past.shown => self.back(),
             Command::ShowHistory => self.show_history(ctx, None),
+            Command::ShowAuditLog if self.audit.shown => self.back(),
+            Command::ShowAuditLog => self.show_log(ctx),
             Command::CopyProject => self.dialog = Some(Dialog::Project(repo::draft_from_github())),
             Command::Pull | Command::Push if !self.repo.shown || self.status().is_none() => {
                 self.show_git(ctx);
