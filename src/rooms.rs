@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::Context;
 
 use crate::app::{App, Dialog, Find, Workspace};
+use crate::audit::Sort;
 use crate::chain::Chain;
 use crate::debug::Debugging;
 use crate::deploy::Deploy;
@@ -548,6 +549,11 @@ impl App {
         }
         // Code that waited for a sign-in has not started, and never will.
         self.within(id, Self::drop_held);
+        self.within(id, |app| {
+            app.sessions.iter_mut().for_each(crate::session::Session::restart);
+            app.follow_runs();
+            app.record(app.note(Sort::Program, "Closed a project"));
+        });
         let called = self.name_of_room(id);
         let mut rest = self.empty_room(id);
         let room = self.rooms.all.remove(at);
@@ -566,6 +572,7 @@ impl App {
     /// Close the only project. What is open in the window stays.
     fn close_folder(&mut self, ctx: &Context) {
         self.leave_desk();
+        self.record(self.note(Sort::Program, "Closed a project"));
         self.workspace = None;
         self.forget_passwords();
         self.look_at_board(ctx);

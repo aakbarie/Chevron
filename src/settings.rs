@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::a2a::Contact;
 use crate::agent::Agent;
+use crate::audit::Book;
 use crate::explorer::moved;
 use crate::foundry::Foundry;
 use crate::hub::Hub;
@@ -125,6 +126,8 @@ pub struct Settings {
     pub tested: Vec<String>,
     /// Projects whose tests get files with data as well.
     pub copied: Vec<String>,
+    /// Projects whose tests may use the network and every file, although this computer could keep them in.
+    pub unlocked: Vec<String>,
     /// Where to save. `None` keeps everything in memory, which tests rely on.
     #[serde(skip)]
     file: Option<PathBuf>,
@@ -171,6 +174,7 @@ impl Default for Settings {
             elsewhere: Vec::new(),
             tested: Vec::new(),
             copied: Vec::new(),
+            unlocked: Vec::new(),
             file: None,
         }
     }
@@ -215,7 +219,7 @@ impl Settings {
 
     /// Something was moved or renamed. Returns whether that changes anything here.
     pub fn follow_move(&mut self, from: &str, to: &str) -> bool {
-        let lists = [&mut self.recent, &mut self.projects, &mut self.closed, &mut self.automated, &mut self.tested, &mut self.copied, &mut self.analyzed].into_iter().flatten();
+        let lists = [&mut self.recent, &mut self.projects, &mut self.closed, &mut self.automated, &mut self.tested, &mut self.copied, &mut self.analyzed, &mut self.unlocked].into_iter().flatten();
         let single = [&mut self.home, &mut self.team, &mut self.notes, &mut self.requests].into_iter().flatten();
         let keys = self.integrations.iter_mut().flat_map(|i| &mut i.projects);
         let programs = self.programs.iter_mut().map(|p| &mut p.folder).chain(keys).chain(self.deployments.iter_mut().flat_map(|d| [&mut d.folder, &mut d.project]));
@@ -232,9 +236,14 @@ impl Settings {
         self.accounts.iter().find(|a| a.service == service)
     }
 
+    /// What the others in the team see.
+    pub fn my_name(&self) -> String {
+        self.name.clone().unwrap_or_else(crate::team::user)
+    }
+
     /// Every name that others know the user by.
     pub fn mine(&self) -> Vec<String> {
-        let names = std::iter::once(self.name.clone().unwrap_or_else(crate::team::user)).chain(self.accounts.iter().map(|a| a.user.clone()));
+        let names = std::iter::once(self.my_name()).chain(self.accounts.iter().map(|a| a.user.clone()));
         names.filter(|n| !n.is_empty()).collect()
     }
 
@@ -311,6 +320,20 @@ pub fn history() -> Option<History> {
     here().map(|f| History { folder: f.join("History") })
 }
 
+/// Where the audit log is. `{"audit": "always"}` in `defaults.json` turns it on for everyone.
+pub fn audit_log() -> Option<Book> {
+    let always = defaults().is_some_and(|text| always_logs(&text));
+    here().map(|f| Book { file: f.join("Audit Log").join("audit.sqlite"), always })
+}
+
+/// Whether the organisation wants the log. A file that cannot be read, or a word that nobody knows, may mean that it does.
+fn always_logs(text: &str) -> bool {
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(all) if all.is_object() => all.get("audit").is_some_and(|a| a != "optional"),
+        _ => true,
+    }
+}
+
 /// Tasks that agents elsewhere still work on.
 pub fn errands() -> Option<PathBuf> {
     here().map(|f| f.join("Tasks Elsewhere"))
@@ -384,6 +407,13 @@ mod tests {
         assert!(open("{}") && open(r#"{"team":{"windows":"x"},"flow":{"agents":"never"}}"#));
         for broken in ["", "[]", "{", r#"{"flow":{"agents":"nevr"}}"#, r#"{"flow":null}"#, "access denied"] {
             assert!(!open(broken) && rules_in(broken).broken.is_some(), "{broken}");
+        }
+    }
+
+    #[test]
+    fn an_organisation_can_keep_the_audit_log_on() {
+        for (text, always) in [("{}", false), (r#"{"flow":{}}"#, false), (r#"{"audit":"optional"}"#, false), (r#"{"audit":"always"}"#, true), (r#"{"audit":"alwys"}"#, true), ("{", true)] {
+            assert_eq!(always_logs(text), always, "{text}");
         }
     }
 

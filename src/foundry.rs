@@ -81,7 +81,7 @@ impl Foundry {
         Some(name.as_str()).filter(|n| !n.is_empty())
     }
 
-    fn agents(&self) -> Vec<&'static str> {
+    pub fn agents(&self) -> Vec<&'static str> {
         Agent::ALL.into_iter().filter(|a| self.for_agent(*a).is_some()).map(Agent::name).collect()
     }
 
@@ -284,6 +284,7 @@ impl App {
                 Ok(())
             }
         });
+        self.witness_foundry(&foundry, &result);
         if let Err(why) = result {
             if let Some(Dialog::Foundry(joining)) = &mut self.dialog {
                 (joining.busy, joining.trouble) = (false, Some(why));

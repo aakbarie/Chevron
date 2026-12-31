@@ -136,7 +136,7 @@ impl Ui {
     fn settle(&mut self) {
         let start = Instant::now();
         self.frame(vec![]);
-        while self.app.busy > 0 || self.app.dial.is_some() || self.app.memory.busy() || self.app.team_is_busy() || self.app.board_is_busy() || self.app.overview_is_busy() || self.app.services_are_busy() || self.app.git_is_busy() || self.app.search_is_busy() || self.app.chain_is_busy() || self.app.requests.busy() || self.app.help_is_busy() || self.app.errands.busy() || self.app.others_are_busy() || self.previewing() {
+        while self.app.busy > 0 || self.app.dial.is_some() || self.app.memory.busy() || self.app.team_is_busy() || self.app.board_is_busy() || self.app.overview_is_busy() || self.app.services_are_busy() || self.app.git_is_busy() || self.app.search_is_busy() || self.app.chain_is_busy() || self.app.requests.busy() || self.app.help_is_busy() || self.app.errands.busy() || self.app.others_are_busy() || self.previewing() || self.app.log_is_busy() {
             // Git on the pretend server takes many small steps, each with a shell of its own, and other tests run beside this one.
             assert!(start.elapsed() < Duration::from_secs(240), "background work did not finish");
             // Each frame counts as a moment for messages that go away again, so long waits need longer pauses.
@@ -1990,11 +1990,11 @@ impl Ui {
     fn let_work(&mut self, act: impl Fn(&str, &dyn Fn(&str, serde_json::Value) -> String, &mut dyn FnMut(serde_json::Value)) + Send + Sync + 'static) {
         use serde_json::{Value, json};
         let mailbox = Mailbox { folder: self.dir.0.join("Agents") };
-        self.app.watch_mail(&self.ctx.clone(), mailbox.clone());
+        self.app.watch_mail(&self.ctx.clone(), mailbox);
         self.app.agents.connected = vec![Agent::Claude];
         let act = std::sync::Arc::new(act);
-        self.app.agents.start = Some(Box::new(move |_, ctx, agent, root, token| {
-            let server = crate::mcp::Server::new(Ok((root.clone(), mailbox.clone())), Flow::default(), Settings::default).for_task(Some(token.to_owned()));
+        self.app.agents.start = Some(Box::new(move |app, ctx, agent, root, token| {
+            let server = crate::agent::answers(app, root, token, Settings::default)?();
             let (ctx, act) = (ctx.clone(), act.clone());
             Ok(crate::worker::pretend::agent(agent, move || ctx.request_repaint(), move |m, say| {
                 let Some(text) = crate::worker::pretend::question(m) else { return true };
@@ -2275,6 +2275,257 @@ fn smoke_the_history_at_every_size() {
             ui.settle();
             assert!(ui.app.past.shown);
             ui.app.back();
+        }
+    }
+}
+
+// ---- The audit log
+
+/// An editor that keeps an audit log somewhere outside of the project.
+fn logging() -> (Ui, TempDir) {
+    let (mut ui, place) = (Ui::new(), TempDir::new());
+    ui.app.settings.name = Some("Ana".into());
+    ui.app.keep_log(&ui.ctx.clone(), crate::audit::tests::book_in(&place));
+    (ui, place)
+}
+
+impl Ui {
+    /// Turn the log on for a window that is there already. It ends with the folder that this returns.
+    fn keep_a_log(&mut self) -> TempDir {
+        let place = TempDir::new();
+        self.app.settings.name = Some("Ana".into());
+        self.app.keep_log(&self.ctx.clone(), crate::audit::tests::book_in(&place));
+        self.app.turn_log(true);
+        place
+    }
+
+    /// All entries from the first to the last, once everything is written.
+    fn log(&mut self) -> Vec<crate::audit::Entry> {
+        assert!(self.app.audit.log.finish(Duration::from_secs(20)), "{:?}", self.app.audit.log.trouble());
+        self.settle();
+        let mut entries = self.app.audit.log.book().unwrap().find(&Default::default(), 10_000).unwrap().entries;
+        entries.reverse();
+        entries
+    }
+
+    /// What was written down about this kind of thing: what, about what (without the project), by whom and how it ended.
+    fn logged(&mut self, sort: &str) -> Vec<String> {
+        let root = self.dir.0.to_string_lossy().into_owned();
+        let short = |e: crate::audit::Entry| format!("{}: {} ({}, {})", e.what, e.about.replace(&root, "").trim_start_matches(['/', '\\']), e.who, e.outcome);
+        self.log().into_iter().filter(|e| e.sort == sort).map(short).collect()
+    }
+}
+
+#[test]
+fn the_audit_log_is_off_until_the_user_turns_it_on() {
+    let (mut ui, _place) = logging();
+    ui.open("main.rs");
+    ui.app.run(&ui.ctx.clone(), Command::ShowAuditLog);
+    ui.settle();
+    assert!(ui.app.audit.shown && ui.log().is_empty() && !ui.sees("Audit log on"));
+    ui.click("Turn On Audit Log");
+    ui.log();
+    assert!(ui.nodes.iter().any(|(l, _)| l.starts_with("Turned on the audit log, ")), "{:?}", ui.nodes);
+    ui.press(Modifiers::NONE, Key::Escape);
+    assert!(!ui.app.audit.shown && ui.sees("Audit log on"));
+    // Nothing from before is in it.
+    assert_eq!(ui.log().first().map(|e| e.what.clone()).as_deref(), Some("Turned on the audit log"));
+    ui.click("Audit log on");
+    assert!(ui.app.audit.shown);
+    ui.click("Turn Off");
+    let before = ui.log().len();
+    assert!(ui.sees("Turn On Again"));
+    ui.open("notes.txt");
+    assert_eq!(ui.log().len(), before);
+    assert!(!ui.sees("Audit log on"));
+}
+
+#[test]
+fn the_audit_log_tells_what_happened_to_files() {
+    let (mut ui, _place) = logging();
+    ui.app.turn_log(true);
+    ui.open("main.rs");
+    ui.go(0);
+    ui.typing("// By Ana\n");
+    ui.ctrl(Key::S);
+    let text = ui.disk("main.rs");
+    assert!(text.starts_with("// By Ana"));
+    ui.write_elsewhere("main.rs", "fn main() {}\n");
+    let id = ui.app.active.unwrap();
+    ui.app.follow_disk(&ui.ctx.clone(), id);
+    ui.settle();
+    ui.app.open(&ui.ctx.clone(), ui.at("missing.rs"));
+    ui.settle();
+    ui.ctrl(Key::W);
+    let logged = ui.logged("Files");
+    let expected = ["Opened a file: main.rs (Ana, Done)", "Saved a file: main.rs (Ana, Done)", "Loaded a file that another program has changed: main.rs (Ana, Done)", "Opened a file: missing.rs (Ana, Failed)", "Closed a file: main.rs (Ana, Done)"];
+    assert_eq!(logged, expected);
+    let saved = ui.log().into_iter().find(|e| e.what == "Saved a file").unwrap();
+    let details = saved.details();
+    assert_eq!(details["sha256"], crate::audit::checksum(text.as_bytes()).as_str());
+    assert_eq!((&details["lines added"], &details["lines removed"], &details["bytes"]), (&1.into(), &1.into(), &text.len().into()));
+    assert_eq!(saved.project, ui.dir.0.to_string_lossy());
+}
+
+#[test]
+fn the_audit_log_tells_what_ran_and_what_the_user_chose() {
+    let (mut ui, _place) = logging();
+    ui.app.turn_log(true);
+    ui.echo(Language::R, "plot.R", "token <- 'ghp_abcdefghijklmnopqrstuvwxyz0123456789'\nplot(1)\n");
+    ui.app.run(&ui.ctx.clone(), Command::RunFile);
+    ui.finish();
+    ui.app.settings.code_help ^= true;
+    ui.app.save_settings(&ui.ctx.clone());
+    assert_eq!(ui.logged("Code"), ["Ran code: plot.R (Ana, Started)", "Finished code: plot.R (Ana, Done)"]);
+    let entries = ui.log();
+    let ran = entries.iter().find(|e| e.what == "Ran code").unwrap();
+    assert!(ran.details()["code"].as_str().unwrap().contains("plot(1)") && !ran.details.contains("ghp_abc"), "{}", ran.details);
+    assert!(entries.iter().any(|e| e.what == "Chose a command" && e.about == Command::RunFile.label()));
+    let changed: Vec<&str> = entries.iter().filter(|e| e.what == "Changed a setting").map(|e| e.about.as_str()).collect();
+    assert_eq!(changed, ["code help"]);
+    assert!(!entries.iter().any(|e| e.details.contains("<token")), "what code prints stays out");
+}
+
+#[test]
+fn the_audit_log_does_not_say_that_code_ran_if_it_did_not() {
+    let (mut ui, _place) = logging();
+    ui.app.turn_log(true);
+    ui.echo(Language::R, "slow.R", "wait");
+    ui.app.run(&ui.ctx.clone(), Command::RunFile);
+    ui.write("next.R", "plot(2)\n");
+    ui.open("next.R");
+    ui.app.run(&ui.ctx.clone(), Command::RunFile);
+    ui.settle();
+    assert_eq!(ui.logged("Code"), ["Ran code: slow.R (Ana, Started)"], "the other one waits");
+    ui.app.stop_code();
+    ui.settle();
+    assert_eq!(ui.logged("Code")[1..], ["Finished code: slow.R (Ana, Refused)", "Did not run code: next.R (Ana, Refused)"]);
+    let why: Vec<String> = ui.log().iter().filter(|e| e.outcome == "Refused").map(|e| e.details()["why"].as_str().unwrap().to_owned()).collect();
+    assert!(why[0] == "It was stopped." && why[1].starts_with("Skipped, because"), "{why:?}");
+}
+
+#[test]
+fn the_audit_log_tells_what_agents_did() {
+    let (mut ui, _place) = logging();
+    ui.app.turn_log(true);
+    ui.ask("Improve my notes");
+    ui.propose("notes.txt", "better\n");
+    ui.propose("main.rs", "fn main() {}\n");
+    ui.hear(Message::Step("Read notes.txt".into()));
+    ui.hear(Message::Say("Here ".into()));
+    ui.hear(Message::Say("you are.".into()));
+    ui.hear(Message::Done);
+    ui.click("Review 2 Changes");
+    ui.click("Reject main.rs");
+    ui.click("Accept notes.txt");
+    let agents = ui.logged("Agents");
+    let expected = [
+        "Asked an agent: Improve my notes (Ana, Done)", "Did a step: Read notes.txt (Claude Code, Done)", "Answered: Improve my notes (Claude Code, Done)",
+        "Rejected what an agent proposed: main.rs (Ana, Done)", "Accepted what an agent proposed: notes.txt (Ana, Done)",
+    ];
+    assert_eq!(agents, expected);
+    let entries = ui.log();
+    let answer = entries.iter().find(|e| e.what == "Answered").unwrap();
+    assert_eq!(answer.details()["answer"], "Here you are.");
+    let accepted = entries.iter().find(|e| e.what.starts_with("Accepted")).unwrap();
+    assert!(accepted.details()["changed lines"].as_str().unwrap().contains("+ better"), "{}", accepted.details);
+}
+
+#[test]
+fn the_audit_log_can_be_searched_checked_and_exported() {
+    let (mut ui, place) = logging();
+    ui.app.turn_log(true);
+    ui.open("main.rs");
+    ui.open("notes.txt");
+    ui.app.run(&ui.ctx.clone(), Command::ShowAuditLog);
+    ui.log();
+    let shows = |ui: &Ui, start: &str| ui.nodes.iter().any(|(l, _)| l.starts_with(start));
+    assert!(shows(&ui, "Opened a file, main.rs, , Ana, ") && shows(&ui, "Opened a file, notes.txt, "), "{:?}", ui.nodes);
+    ui.app.audit.focus = true;
+    ui.settle();
+    ui.typing("notes ana");
+    assert!(!shows(&ui, "Opened a file, main.rs") && shows(&ui, "Opened a file, notes.txt"));
+
+    // The details of one entry are there once it is opened.
+    let label = ui.nodes.iter().find(|(l, _)| l.starts_with("Opened a file, notes.txt")).unwrap().0.clone();
+    ui.click(&label);
+    let sum = crate::audit::checksum(b"alpha\nbeta\nAlpha beta\n");
+    assert!(ui.sees(&sum), "{:?}", ui.nodes);
+
+    // Only what the page shows goes into the table.
+    ui.click("Export…");
+    assert_eq!(ui.asked_for(), Some(Pick::AuditLog));
+    assert!(ui.app.picker.as_ref().unwrap().name.starts_with("Chevron Audit Log 2"));
+    ui.app.picker = None;
+    let table = ui.at("log.csv");
+    ui.app.use_pick(&ui.ctx.clone(), Pick::AuditLog, Some(table), false);
+    ui.settle();
+    let table = ui.disk("log.csv");
+    assert!(table.contains("notes.txt") && !table.contains("main.rs") && ui.message() == "Saved 1 entry in log.csv", "{} {table}", ui.message());
+
+    ui.click("Check for Changes");
+    let seal = ui.app.audit.checked.as_ref().and_then(|c| c.last.clone()).unwrap().1;
+    assert!(ui.nodes.iter().any(|(l, _)| l.starts_with("Nothing was changed. ")), "{:?}", ui.nodes);
+    ui.click("Copy Number and Seal");
+    assert!(ui.copied.ends_with(&seal));
+    let log = ui.logged("Log");
+    assert_eq!(&log[1..], ["Exported the audit log: log.csv (Ana, Done)", "Checked the audit log for changes:  (Ana, Done)"]);
+
+    // Somebody who gets around Chevron is found out.
+    let base = crate::sqlite::Database::open(&crate::audit::tests::book_in(&place).file, crate::sqlite::Open::Write).unwrap();
+    base.run("DROP TRIGGER no_update", &[]).unwrap();
+    base.run("UPDATE entry SET who = 'Ben' WHERE number = 2", &[]).unwrap();
+    ui.click("Check for Changes");
+    assert!(ui.sees("Entry 2 is not as it was written."), "{:?}", ui.nodes);
+}
+
+#[test]
+fn everything_an_organisation_wants_in_the_log_is_there() {
+    let (mut ui, place) = (Ui::new(), TempDir::new());
+    let book = crate::audit::Book { always: true, ..crate::audit::tests::book_in(&place) };
+    ui.app.keep_log(&ui.ctx.clone(), book);
+    ui.open("main.rs");
+    ui.app.run(&ui.ctx.clone(), Command::ShowAuditLog);
+    let whats: Vec<String> = ui.log().into_iter().map(|e| e.what).collect();
+    assert_eq!(whats[..3], ["Turned on the audit log", "Started Chevron", "Opened a file"]);
+    assert!(ui.sees("Your organisation keeps it on") && !ui.sees("Turn Off"));
+    ui.app.turn_log(false);
+    ui.open("notes.txt");
+    assert!(ui.log().iter().any(|e| e.what == "Opened a file" && e.about.ends_with("notes.txt")));
+    ui.app.end_log();
+    assert_eq!(ui.log().last().unwrap().what, "Closed Chevron");
+}
+
+#[test]
+fn smoke_the_audit_log_at_every_size() {
+    let (mut ui, _place) = logging();
+    let long = "word ".repeat(200);
+    for begun in [false, true] {
+        if begun {
+            ui.app.turn_log(true);
+            for i in 0..400 {
+                let note = crate::audit::Note::new(crate::audit::Sort::ALL[i % 9], long.clone()).about(long.clone()).by(long.clone()).text("text", long.repeat(3)).list("files", vec![long.clone(); 4]);
+                ui.app.record(note.of(if i % 2 == 0 { ui.dir.0.to_string_lossy().into_owned() } else { long.clone() }).ended(if i % 3 == 0 { crate::audit::Outcome::Failed(long.clone()) } else { Default::default() }));
+            }
+            ui.log();
+        }
+        for size in [vec2(1400.0, 900.0), vec2(720.0, 460.0), vec2(300.0, 200.0), vec2(80.0, 60.0), vec2(3840.0, 2160.0)] {
+            ui.size = size;
+            ui.app.show_log(&ui.ctx.clone());
+            ui.settle();
+            for open in 0..4 {
+                ui.app.audit.open = ui.app.audit.found.entries.get(open).map(|e| e.number);
+                ui.settle();
+            }
+            if begun {
+                ui.app.check_log(&ui.ctx.clone());
+                ui.settle();
+            }
+            ui.app.audit.only_here ^= true;
+            ui.settle();
+            assert!(ui.app.audit.shown);
+            ui.app.back();
+            ui.settle();
         }
     }
 }
@@ -3478,6 +3729,7 @@ fn an_agent_that_asks_back_gets_an_answer_and_plans_again() {
             say(text("Is the report per week or per day?"));
         }
     });
+    let _place = ui.keep_a_log();
     for (name, text) in [("README.md", "# Flu Watch\n"), ("board/FW-1.md", "---\nkind: milestone\n---\n\n# Spring\n"), ("board/FW-2.md", "---\nkind: epic\npart of: FW-1\n---\n\n# Report\n")] {
         ui.make(&format!("Flu Watch/{name}"), text);
     }
@@ -3506,6 +3758,8 @@ fn an_agent_that_asks_back_gets_an_answer_and_plans_again() {
     assert!(!ui.sees("Add 2 to Board"));
     ui.click("Add 1 to Board");
     assert_eq!(ui.answers(), [Answer::Failed("Your newer plan took its place.".into()), Answer::Accepted]);
+    let decided: Vec<String> = ui.logged("Agents").into_iter().filter(|e| e.contains("what an agent proposed")).map(|e| e.split(':').next().unwrap().to_owned()).collect();
+    assert_eq!(decided, ["Did not take what an agent proposed", "Accepted what an agent proposed"]);
     assert_eq!(ui.item("FW-3").part_of.as_deref(), Some("FW-2"));
     assert!(!ui.sees("What has to be done for it?"));
 }
@@ -3781,6 +4035,10 @@ impl Ui {
 fn github_a_project_starts_from_a_repository() {
     use crate::board::State;
     let mut ui = Ui::with_server();
+    let place = TempDir::new();
+    ui.app.settings.name = Some("Ana".into());
+    ui.app.keep_log(&ui.ctx.clone(), crate::audit::tests::book_in(&place));
+    ui.app.turn_log(true);
     ui.app.run(&ui.ctx.clone(), Command::CopyProject);
     ui.settle();
     ui.typing("git.example.org/team/nowhere");
@@ -3824,6 +4082,19 @@ fn github_a_project_starts_from_a_repository() {
     assert_eq!(ui.message(), "Everything is on git.example.org/team/flu-watch");
     assert!(ui.sees("FW-2 Count to four, Sam") && ui.sees("Push"));
     assert_eq!(ui.app.planning.board.get("FW-2").unwrap().state, State::Doing);
+
+    // All of this is on record, with the number of the commit.
+    let git = ui.logged("Git");
+    let address = "https://git.example.org/team/flu-watch";
+    let expected = [
+        "Copied a project from a server: git.example.org/team/nowhere (Ana, Failed)".to_owned(), format!("Copied a project from a server: {address} (Ana, Done)"),
+        "Committed files: FW-2 Count to four (Ana, Done)".into(), "Pushed to the server: Everything is on git.example.org/team/flu-watch (Ana, Done)".into(),
+    ];
+    assert_eq!(git, expected);
+    let entries = ui.log();
+    let details = entries.iter().find(|e| e.what == "Committed files").unwrap().details();
+    assert!(details["commit"].as_str().unwrap().len() >= 40 && details["files"].as_array().unwrap().len() == 2, "{details:?}");
+    assert!(entries.iter().any(|e| e.sort == "Plans"), "{:?}", ui.logged("Plans"));
 }
 
 #[test]
@@ -6738,6 +7009,7 @@ fn a_project_on_a_server_has_a_board_and_agents() {
     use crate::worker::pretend::text;
     use serde_json::json;
     let Some(mut ui) = Ui::on_a_server() else { return };
+    let _place = ui.keep_a_log();
     ui.make("trial/board/TR-1.md", "---\nkind: task\nstate: to do\norder: 1\n---\n\n# Plot them\n\n## Done when\n\n- [ ] It has a title\n");
     ui.app.run(&ui.ctx.clone(), Command::ShowBoard);
     ui.wait_for(|ui| ui.sees_part("Plot them"));
@@ -6768,12 +7040,26 @@ fn a_project_on_a_server_has_a_board_and_agents() {
     ui.wait_for(|ui| task(ui).is_some_and(|t| t.1.as_deref() == Some("Claude Code")));
     assert_eq!(task(&ui).unwrap().0, crate::board::State::Doing);
 
+    let of_agents: Vec<_> = ui.log().into_iter().filter(|e| e.sort == "Agents" && !e.what.starts_with("Did a step")).collect();
+    let short: Vec<String> = of_agents.iter().map(|e| format!("{}: {} ({})", e.what, e.about, e.who)).collect();
+    let expected = [
+        "Asked an agent: Use two (Ana)", "Used the tool take_task: TR-1 (Claude Code)", "Used the tool propose_edit: plot.R (Claude Code)",
+        "Answered: Use two (Claude Code)", "Accepted what an agent proposed: plot.R (Ana)",
+    ];
+    assert_eq!(short, expected, "the window answers for the agent, and writes it down");
+    let project = format!("ssh://lab{}", ui.there("trial"));
+    assert!(of_agents.iter().all(|e| e.project == project), "{of_agents:?}");
+    ui.app.audit.only_here = true;
+    let question = ui.app.log_question();
+    assert_eq!(ui.app.audit.log.book().unwrap().find(&question, 100).unwrap().entries.iter().filter(|e| e.sort == "Agents").count(), of_agents.len());
+
     // The user takes the project back.
     ui.app.run(&ui.ctx.clone(), Command::AgentsHere);
     ui.settle();
     assert_eq!(ui.message(), "Agents get nothing from trial any more");
     ui.ask("And now?");
     ui.settle();
+    assert!(ui.logged("Agents").last().unwrap().starts_with("Did not ask an agent: Use two (Ana, Refused"), "{:?}", ui.logged("Agents"));
     let entries = &ui.app.agents.tasks[0].entries;
     assert!(!matches!(entries.last(), Some(Entry::Agent(t)) if t.contains("Done.")) || entries.iter().filter(|e| matches!(e, Entry::Agent(_))).count() == 1, "{entries:?}");
 }
@@ -6827,6 +7113,7 @@ fn files_go_to_a_server_and_come_back() {
     use crate::app::Pick;
     let Some(mut ui) = Ui::on_a_server() else { return };
     let ctx = ui.ctx.clone();
+    let _place = ui.keep_a_log();
     ui.make("mine/visits.csv", "id\n1\n");
     ui.make("mine/.env", "KEY=1\n");
     let visits = ui.at("mine/visits.csv");
@@ -6878,6 +7165,18 @@ fn files_go_to_a_server_and_come_back() {
     assert!(ui.sees("Downloaded") && ui.sees("Show in Explorer"), "{:?} {:?}", ui.message(), ui.nodes);
     assert_eq!(ui.disk("mine/data/raw/visits 2.csv"), "id\n1\n2\n");
     ui.click("Done");
+    let (there, entries) = (ui.there("trial"), ui.log());
+    let moved: Vec<String> = entries.iter().filter(|e| e.what.contains("load")).map(|e| format!("{}: {} ({})", e.what, e.about.replace(&there, ""), e.outcome)).collect();
+    let expected = [
+        "Uploaded files: /data/raw (Done)", "Uploaded files: /data/raw (Done)", "Uploaded files:  (Done)",
+        "Began a download: This computer, from lab (Done)", "Downloaded files: /data (Done)",
+    ];
+    assert_eq!(moved, expected, "a question about files that are there already is not worth an entry");
+    let uploads: Vec<_> = entries.iter().filter(|e| e.what == "Uploaded files").collect();
+    assert_eq!(uploads[2].details()["not uploaded"][0], "mine/.env: holds passwords or keys");
+    assert!(uploads.iter().all(|e| e.project == format!("ssh://lab{there}") && e.sort == "Files"));
+    let left: Vec<_> = entries.iter().filter(|e| e.sort == "What left this computer" || e.what.starts_with("Sent to")).collect();
+    assert!(left.len() == 3 && left.iter().all(|e| e.what == "Sent to other computers"), "a download leaves nothing: {left:?}");
     ui.click("plot.R");
     ui.app.run(&ctx, Command::Download);
     ui.settle();
@@ -7042,6 +7341,7 @@ fn servers_stay_connected_and_come_back_after_a_restart() {
     let Some(mut ui) = Ui::with_a_server() else { return };
     let ctx = ui.ctx.clone();
     let keep = ui.dir.0.join("keep");
+    let _place = ui.keep_a_log();
     ui.app.keep_safe(&ctx, &keep);
     let folder = ui.there("trial");
     ui.app.run(&ctx, Command::ConnectServers);
@@ -7083,6 +7383,11 @@ fn servers_stay_connected_and_come_back_after_a_restart() {
     ui.app.run(&ctx, Command::ConnectServers);
     ui.settle();
     assert!(ui.sees("lab: Needs you") && ui.sees("lab did not let you in. Check the user name, and the password or the key."), "{:?}", ui.nodes);
+    // The same news again is none.
+    ui.app.pretend_held(&ctx, "lab", State::Needs("ana@lab: Permission denied (publickey,password).".into()));
+    let held: Vec<String> = ui.log().iter().filter(|e| e.details().get("stays connected").is_some_and(|s| s == true)).map(|e| format!("{}: {} ({})", e.what, e.about, e.outcome)).collect();
+    let expected = ["Connected to another computer: lab (Done)", "Lost the connection to another computer: lab (Failed)", "Connected to another computer: lab (Done)", "Connected to another computer: lab (Failed)"];
+    assert_eq!(held, expected);
     ui.click("Try lab now");
     ui.wait_for(|ui| ui.sees("lab: Connected"));
     ui.click("Done");
@@ -7150,6 +7455,7 @@ fn projects_here_and_on_a_server_keep_their_places() {
 fn github_is_connected_with_the_key_of_this_computer() {
     let mut ui = Ui::with_server();
     let ctx = ui.ctx.clone();
+    let _place = ui.keep_a_log();
     ui.make("ssh/config", "");
     ui.app.servers.config = Some(ui.dir.0.join("ssh/config"));
     ui.app.hubs.pretend = Some(|hub| if hub.host == "git.example.org" { Ok("ana-reyes".into()) } else { Err(format!("{}@{}: Permission denied (publickey).", hub.user, hub.host)) });
@@ -7177,6 +7483,8 @@ fn github_is_connected_with_the_key_of_this_computer() {
     ui.click("Connect");
     assert!(ui.sees("git.example.org: Connected as ana-reyes"), "{:?}", ui.nodes);
     assert_eq!(ui.app.settings.github.as_deref(), Some("git.example.org"), "team/project is enough from now on");
+    let with_key: Vec<String> = ui.logged("Settings").into_iter().filter(|e| e.contains("GitHub")).collect();
+    assert_eq!(with_key, ["Connected GitHub with a key: code.example.org (Ana, Failed)", "Connected GitHub with a key: git.example.org (Ana, Done)"]);
     ui.click("Done");
 
     // A project comes over SSH, and goes back that way.
@@ -7210,6 +7518,7 @@ fn github_is_connected_with_the_key_of_this_computer() {
 fn agents_use_models_from_foundry() {
     use crate::foundry::{Joining, NAME};
     let mut ui = Ui::with_worker(|_, _, _| {});
+    let _place = ui.keep_a_log();
     let ctx = ui.ctx.clone();
     ui.app.foundry.pretend = Some(|f, key| match key {
         Some("right") | None => Ok(()),
@@ -7243,6 +7552,15 @@ fn agents_use_models_from_foundry() {
     assert!(!serde_json::to_string(&ui.app.settings).unwrap().contains("right"), "the settings are a file, and the key is not in there");
     assert!(crate::integrations::keys(&ui.app.settings).contains(&"right".to_owned()), "nothing with this key leaves");
     assert!(ui.app.foundry_for(Agent::Claude).is_some() && ui.app.foundry_for(Agent::Copilot).is_none());
+
+    ui.ask("Which models?");
+    ui.answered();
+    let entries = ui.log();
+    let connected: Vec<&str> = entries.iter().filter(|e| e.what == "Connected Microsoft Foundry").map(|e| e.outcome.as_str()).collect();
+    assert_eq!(connected, ["Failed", "Done"], "a key that does not work is on record, too");
+    let asked = entries.iter().find(|e| e.what == "Asked an agent").unwrap();
+    assert_eq!(asked.details()["models from"], "flu-claude in Microsoft Foundry (flu-models)");
+    assert!(!format!("{entries:?}").contains("right\"") && !format!("{entries:?}").contains("wrong"), "the keys are not: {entries:?}");
 
     // The key stays where it is unless somebody types another one, and only for this resource.
     ui.app.run(&ctx, Command::ConnectFoundry);
@@ -7708,6 +8026,47 @@ fn failures_are_shown_and_go_back_to_the_agent() {
     assert!(!ui.sees("Copy for Claude Code"), "that is not the agent's fault");
     ui.click("test_count.py, line 2");
     assert_eq!(ui.app.active_doc().unwrap().title(), "test_count.py");
+}
+
+#[test]
+fn tests_are_kept_in_until_the_user_gives_them_access() {
+    use std::sync::{Arc, Mutex};
+    let (mut ui, _) = Ui::with_checks();
+    let inner = ui.app.checks.runner.clone().unwrap();
+    let rooms: Arc<Mutex<Vec<bool>>> = Arc::default();
+    let seen = Arc::clone(&rooms);
+    ui.app.checks.runner = Some(Arc::new(move |job, brake, hear| {
+        if job.copy.is_some() {
+            seen.lock().unwrap().push(job.room.is_some());
+        }
+        inner(job, brake, hear)
+    }));
+    ui.count_becomes("two\n");
+    ui.wait_for(|ui| ui.sees("Run Tests"));
+    ui.click("Run Tests");
+    ui.wait_for(|ui| ui.sees("1 of 2 tests fails with this change."));
+    let can = crate::locked::CAN;
+    assert_eq!(rooms.lock().unwrap().drain(..).collect::<Vec<_>>(), [can, can], "also when it looks what failed before");
+    let line = "The tests ran without the network, and with no files but a copy of the project.";
+    assert_eq!(ui.noted().unwrap().contains(line), can);
+    assert_eq!(ui.sees("Give Them Access"), can);
+    if !can {
+        return assert!(!ui.sees("Keep Them In"), "nobody is promised what this computer cannot do");
+    }
+    ui.click("Give Them Access");
+    ui.wait_for(|ui| ui.sees("Keep Them In"));
+    assert!(ui.app.settings.unlocked.len() == 1 && !ui.sees("Give Them Access"));
+    assert_eq!(rooms.lock().unwrap().drain(..).collect::<Vec<_>>(), [false, false]);
+    assert!(!ui.noted().unwrap().contains(line));
+    ui.click("Keep Them In");
+    ui.wait_for(|ui| ui.sees("Give Them Access"));
+    assert!(ui.app.settings.unlocked.is_empty() && rooms.lock().unwrap().iter().all(|r| *r));
+    // Tests that pass need nothing else, so there is nothing to ask.
+    ui.count_becomes("one and a half\n");
+    ui.wait_for(|ui| ui.sees("Run Tests"));
+    ui.click("Run Tests");
+    ui.wait_for(|ui| ui.sees("All 2 tests pass with this change."));
+    assert!(!ui.sees("Give Them Access") && !ui.sees("Keep Them In"));
 }
 
 #[test]

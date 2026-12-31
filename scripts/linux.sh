@@ -10,9 +10,9 @@
 #
 # Several steps can be named, such as `scripts/linux.sh test build uat`.
 #
-# Needs Rust (https://rustup.rs), a C linker, curl for deploying, and the rest for the window itself:
-#   Debian/Ubuntu: build-essential curl git libgl1 libgl1-mesa-dri libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2 xvfb
-#   Fedora:        gcc curl git mesa-dri-drivers libxkbcommon-x11 libXcursor libXi libXrandr xorg-x11-server-Xvfb
+# Needs Rust (https://rustup.rs), a C linker, curl for deploying, SQLite for the audit log, and the rest for the window itself:
+#   Debian/Ubuntu: build-essential curl git libgl1 libgl1-mesa-dri libsqlite3-0 libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2 xvfb
+#   Fedora:        gcc curl git mesa-dri-drivers sqlite-libs libxkbcommon-x11 libXcursor libXi libXrandr xorg-x11-server-Xvfb
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

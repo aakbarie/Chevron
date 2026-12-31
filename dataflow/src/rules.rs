@@ -42,7 +42,8 @@ impl Kind {
         ["agents", "team", "connect", "ssh", "github", "plans", "downloads"][self as usize]
     }
 
-    pub(crate) fn plural(self) -> &'static str {
+    /// Everything of this kind, as in “sent to agents”.
+    pub fn plural(self) -> &'static str {
         ["agents", "the team's folder", "app servers", "other computers", "GitHub", "services with plans", "this computer"][self as usize]
     }
 }

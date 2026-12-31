@@ -15,6 +15,7 @@ use similar::{ChangeTag, TextDiff};
 
 use crate::a2a::Contact;
 use crate::app::{App, Event, Workspace};
+use crate::audit::{Note, Sort};
 use crate::checks::{Fault as Trouble, Report};
 use crate::connect::Client;
 use crate::memory::Source;
@@ -433,9 +434,11 @@ impl App {
             task.entries.push(Entry::Step(format!("Knows that you have {place}")));
         }
         let clear = |what, text: &str| self.flow.text(&agent.place(), &project, what, text);
-        let context = context.map(|(names, text)| clear(names, &text)).transpose();
         let earlier = earlier.map(|text| clear(vec!["What was said so far".into()], &text)).transpose();
         let looking = looking.map(|place| clear(vec!["What is on the page".into()], &format!("The user has {place}."))).transpose();
+        let names = context.as_ref().map(|c: &(Vec<String>, String)| c.0.clone()).unwrap_or_default();
+        self.witness_question(id, &text, names);
+        let context = context.map(|(names, text)| clear(names, &text)).transpose();
         match clear(vec!["Your message".into()], &text).and_then(|text| Ok((text, context?, earlier?, looking?))) {
             Ok((text, context, earlier, looking)) => self.agents.outbox.push(Request::Ask { task: id, agent, text, context, earlier, looking }),
             Err(refused) => self.stay_here(id, refused.why),
@@ -629,6 +632,7 @@ impl App {
     }
 
     fn stay_here(&mut self, id: u64, why: String) {
+        self.witness_no_question(id, &why);
         if let Some(task) = self.agents.task(id) {
             task.working = false;
             task.entries.push(Entry::Problem(why));
@@ -641,7 +645,10 @@ impl App {
             task.stops += 1;
             task.entries.push(Entry::Step("Stopped".into()));
             let token = task.token.clone();
-            if matches!(task.who, Who::Elsewhere(_)) {
+            let note = Note::new(Sort::Agents, "Stopped an agent").about(&task.title).of(&task.root).with("agent", task.who.name()).with("conversation", id);
+            let elsewhere = matches!(task.who, Who::Elsewhere(_));
+            self.record(note);
+            if elsewhere {
                 return self.call_back(&token);
             }
             self.agents.outbox.push(Request::Stop { task: id });
@@ -650,6 +657,7 @@ impl App {
 
     /// Take in what an agent has to say about a task.
     pub fn hear(&mut self, ctx: &Context, id: u64, message: Message) {
+        self.witness_agent(id, &message);
         let Some(task) = self.agents.task(id) else { return };
         match message {
             Message::Say(more) => match task.entries.last_mut() {
@@ -797,12 +805,17 @@ pub fn start(folder: PathBuf) -> Start {
     })
 }
 
-/// Let the agent of a task reach a project on a server, through the connection that this window has.
-fn door(app: &App, place: &Folder, token: &str) -> Result<Door, String> {
+/// Makes what answers the agent of a task from inside of this window. It writes into the same audit log.
+pub fn answers(app: &App, place: &Folder, token: &str, settings: fn() -> Settings) -> Result<impl Fn() -> Server + Send + Sync + 'static, String> {
     let (place, by) = (place.clone(), token.to_owned());
     let mailbox = app.outside.mailbox.clone().ok_or("Chevron's own folder was not found.")?;
-    let (flow, history) = (app.flow.clone(), app.past.history.clone());
-    let server = move || Server::new(Ok((place.clone(), mailbox.clone())), flow.clone(), Settings::load).with_history(history.clone()).for_task(Some(by.clone()));
+    let (flow, history, log) = (app.flow.clone(), app.past.history.clone(), app.audit.log.clone());
+    Ok(move || Server::new(Ok((place.clone(), mailbox.clone())), flow.clone(), settings).with_log(log.clone()).with_history(history.clone()).for_task(Some(by.clone())))
+}
+
+/// Let the agent of a task reach a project on a server, through the connection that this window has.
+fn door(app: &App, place: &Folder, token: &str) -> Result<Door, String> {
+    let server = answers(app, place, token, Settings::load)?;
     let folder = crate::settings::doors().ok_or("Chevron's own folder was not found.")?;
     Door::open(&folder, token, server).map_err(|e| format!("The agent has no way to reach this window: {e}"))
 }

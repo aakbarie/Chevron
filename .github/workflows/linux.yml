@@ -54,7 +54,7 @@ jobs:
       - name: Install what the window needs
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgl1 libgl1-mesa-dri libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2 xvfb
+          sudo apt-get install -y libgl1 libgl1-mesa-dri libsqlite3-0 libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2 xvfb
       - name: Build the program
         run: bash scripts/linux.sh build
       - name: Photograph every screen

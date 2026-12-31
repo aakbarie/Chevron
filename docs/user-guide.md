@@ -144,7 +144,7 @@ This is the window with a project, a file and an agent. The numbers are only in 
 | 13 | **Agents** | What agents say, do and propose. |
 | 14 | The ring | Shows how the agent is doing. See [the ring and its cloud](#the-ring-and-its-cloud). |
 | 15 | The field for your questions | You write to an agent here. It is only there after you have switched one on. |
-| 16 | The line at the bottom | Messages on the left. On the right, where you are in the file. |
+| 16 | The line at the bottom | Messages on the left. On the right, where you are in the file, and whether the audit log is on. |
 
 What the pages (number 3) are for:
 
@@ -468,15 +468,21 @@ What an agent writes is only a proposal until you accept it.
 
 1. When the agent proposes changes, press Ctrl+R (Cmd+R on a Mac). The page shows each file: what goes is red, and what comes is green.
 2. Read the first line. It says whether the change was tested and what came out.
-3. If it is not tested yet, select **Run Tests**. This runs what the agent wrote, so read it first.
+3. If it is not tested yet, look at the line below that. On a Mac, it says that the tests get no network and none of your other files. On Windows and Linux they can use both, so read what the agent wrote first.
+4. Select **Run Tests**.
 
    ![Two changed files, and above them the sentence: All 42 tests pass with this change](images/review.png)
 
-4. Select **Accept** or **Reject** for each file, or **Accept All** at the top. Accepted changes are saved at once.
+5. Select **Accept** or **Reject** for each file, or **Accept All** at the top. Accepted changes are saved at once.
 
 If tests fail, the page names them. It also says which ones failed before the change. You can send the failures back to the agent with the button below them.
 
 ![A change with the red sentence: 1 of 42 tests fails because of this change, and 1 failed before](images/tests-fail.png)
+
+On a Mac, tests that need a database, a website or another file of yours fail, because they are kept in. If that is the reason, and you trust what the agent wrote:
+
+1. Select **Give Them Access**. The tests run again, now with the network and all your files. That counts for this project from now on.
+2. To take it back, select **Keep Them In** on the same page.
 
 If the page says that a file has hidden characters in it, look for the red marks in the changes. Such characters don't show in most programs, and can make code look different from what it does. Select **Reject** if you don't know why they are there.
 
@@ -570,6 +576,30 @@ To go back to a single page, select **Split Screen** again. Your terminals and a
 
 Files that you download from a server are in the list, too. It covers what goes through Chevron. It can't see what a program in a terminal sends.
 
+### Keep a record of everything
+
+If somebody may ask you later who did what and when, turn on the audit log. It is off until you do that.
+
+1. Open the list of commands and select **Show or Hide Audit Log**.
+2. Read what is written down and what isn't. Then select **Turn On Audit Log**. From now on, you see **Audit log on** at the bottom of the window. Select it to open the page again.
+3. To find something, type a word at the top, such as the name of a file. You can also select **Everything** to see only one kind of entry, or **Any Time** to choose the days.
+
+   ![The audit log with a morning's work: code, an agent, files, a commit and something that was refused](images/audit-log.png)
+
+4. Select an entry to see everything about it.
+5. To give the list to somebody, select **Export…**. You get a table that Excel can open, with all entries that fit what you searched for.
+
+To prove that nobody has changed the log:
+
+1. Select **Check for Changes**. Chevron goes through all entries and says what it found.
+2. Select **Copy Number and Seal**, and send that to a colleague or keep it somewhere else. If a later check finds nothing and that entry still has the same seal, nobody has changed anything up to there.
+
+   ![The result of the check: nothing was changed, with the number and the seal of the last entry](images/audit-checked.png)
+
+The log also has your uploads and downloads, and what agents do in a project on a server. It doesn't have what you type in a terminal, what your code prints, what other people do on a server, or passwords and keys. The code that you run and the questions that you ask are in it, so don't put names of real people into them. The log stays on this computer.
+
+To stop, select **Turn Off**. The entries stay, and the log says when you turned it off. If you see **Your organisation keeps it on** instead, you can't turn it off.
+
 ## What agents can and can't do
 
 This is true for agents in the window, and for others as long as they use only Chevron's tools.
@@ -580,7 +610,7 @@ This is true for agents in the window, and for others as long as they use only C
 | Search your other projects and notes, unless you switched them off | See passwords, keys, or numbers that point at a person. They are taken out first. |
 | Propose changes to files, new files and notes | Save anything. You accept or reject every change. |
 | Propose a plan, and take tasks from the board | Say that a task is done. Only you can. |
-| See which tests passed or failed with its change | Run your code, or use the buttons in this window |
+| See which tests passed or failed with its change | Run your code, or use the buttons in this window. Only you start the tests, unless you selected **Always Run**. |
 | See the coordinate systems and columns of your open maps, and what Chevron found wrong | See where anything on a map is, or a value from it |
 | Look things up in this guide | Publish something, or push to GitHub |
 
@@ -1054,6 +1084,7 @@ Some keys have names here: Period is the full stop, Equals is `=`, Minus is `-`,
 | Show or Hide Memory Alpha | Ctrl+Shift+B | Shift+Cmd+B |
 | Show or Hide Integrations | Ctrl+Shift+I | Shift+Cmd+I |
 | Show or Hide History | – | – |
+| Show or Hide Audit Log | – | – |
 
 ### Search and replace
 
@@ -1200,6 +1231,7 @@ You don't need this for your daily work. It helps when you move to another compu
 | New projects | The folder `Projects` beside the program | On a Mac, `Chevron/Projects` in your home folder. On Linux, usually the same. |
 | Settings, and text that wasn't saved yet | `%APPDATA%\Chevron` | `~/.config/chevron` |
 | The history of what agents proposed | `%LOCALAPPDATA%\Chevron\History` | `~/.local/share/chevron/History` |
+| The audit log, if you turned it on | `%LOCALAPPDATA%\Chevron\Audit Log` | `~/.local/share/chevron/Audit Log` |
 | Keys and passwords | The Credential Manager of Windows | Nowhere. Chevron forgets them when you close it. |
 
 In a project itself:
@@ -1225,6 +1257,8 @@ Chevron is new. These parts pass their tests, but only with pretend programs and
 | Azure DevOps, TeamDynamix and Wrike | A real account of any of the three |
 | Folders on a server | Agents, the board, Git, uploads and downloads on a real server |
 | Maps | Windows, and folders on a server |
+| The audit log | Windows and Linux |
+| Tests that are kept in | Macs before macOS 27. Windows and Linux can't do this yet. |
 | Agents on a server | A real one |
 | Mac | Computers with an Intel processor, and systems before macOS 27 |
 | Windows | Everything that is newer than the first versions, such as requests and the split screen |
@@ -1251,6 +1285,7 @@ Look for the message, or for what you see. If it isn't here, ask an agent in Che
 | A window says that a file “changed on disk” | Another program saved the file after you opened it. Select **Keep My Version** or **Use the One on Disk**. |
 | Chevron or the computer stopped before you saved | Start Chevron again. It brings your text back. |
 | The files or the agents are gone from the window | Press Ctrl+B (Cmd+B on a Mac) for the files, and Ctrl+J (Cmd+J) for the agents. |
+| “The audit log cannot be written now” | Read the reason in the same line. Often the disk is full. Leave Chevron open until you have solved it, because it adds what happened in the meantime. |
 | “Your account may not write there” during an upload | Choose another folder, or ask the people who look after the server. |
 | An upload or a download stopped in the middle | Start it again. Files that arrived are complete, and nothing half-finished stays. |
 
@@ -1264,6 +1299,7 @@ Look for the message, or for what you see. If it isn't here, ask an agent in Che
 | “… did not let Claude Code in”, with Microsoft Foundry | The key has changed or ended. Open **Connect Microsoft Foundry…** and paste the new one. |
 | “… has no deployment that Claude Code can use” | Compare the name in **Connect Microsoft Foundry…** with the list of deployments in the portal. |
 | Copilot answers, but it doesn't see your project | Ask the administrators of your organization to turn on the policies “Copilot CLI” and “MCP servers in Copilot”. |
+| Tests fail on a Mac with “Operation not permitted” or “cannot be opened” | The tests want something outside of the copy. Read what the agent wrote. If you trust it, select **Give Them Access**. |
 | An agent in a terminal needs you, but the dot on its tab isn't amber | Chevron only notices if the agent rings the bell of the terminal. Look for “bell” or “notifications” in the agent's own settings. |
 
 ### Programs in Rust
@@ -1290,6 +1326,7 @@ Look for the message, or for what you see. If it isn't here, ask an agent in Che
 ## What the words mean
 
 - **Agent**: a program that reads your code, answers questions and proposes changes
+- **Audit log**: a list of what happened in Chevron, who did it and when, to which entries are only ever added
 - **Board**: the tasks of a project, in columns that show how far they are
 - **Branch**: a line of work beside the main version, until both are put together
 - **Business owner**: the person who decides what an app has to do. This is not the person who asked for it.
@@ -1308,5 +1345,6 @@ Look for the message, or for what you see. If it isn't here, ask an agent in Che
 - **Request**: a problem in somebody's own words, with what became of it
 - **Requirement**: one thing that has to be true in the end, such as “The report shows each clinic.”
 - **Script**: a file with code that runs from top to bottom
+- **Seal**: a long number at the end of each entry in the audit log. It no longer fits if somebody changes the entry or one before it.
 - **Terminal**: a place where you type commands instead of selecting buttons
 - **Variable**: a name under which your code keeps a value or a table

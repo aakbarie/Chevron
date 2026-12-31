@@ -183,6 +183,13 @@ pub struct Hubs {
     pub pretend: Option<fn(&Hub) -> Result<String, String>>,
 }
 
+impl Hubs {
+    /// Whether the sheet that asked this is still there.
+    pub fn waits_for(&self, ticket: u64) -> bool {
+        self.ticket == ticket
+    }
+}
+
 impl App {
     fn folder_for_keys(&self) -> Option<PathBuf> {
         self.servers.config.as_ref()?.parent().map(Path::to_owned)
@@ -249,7 +256,7 @@ impl App {
 
     pub fn hub_happened(&mut self, ctx: &Context, what: Happened) {
         match what {
-            Happened::Greeted { ticket, .. } if ticket != self.hubs.ticket => {}
+            Happened::Greeted { ticket, .. } if !self.hubs.waits_for(ticket) => {}
             Happened::Greeted { mut hub, result, .. } => match result {
                 Ok(account) => {
                     hub.account = account;

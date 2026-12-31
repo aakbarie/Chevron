@@ -138,7 +138,7 @@ pub enum Happened {
     /// Some files are there already, or it did not work. Nothing was changed.
     Back(Box<Upload>),
     Uploaded { place: Folder, folder: String, result: Result<Arrived, String> },
-    Downloaded(Result<Arrived, String>),
+    Downloaded { place: Folder, path: String, result: Result<Arrived, String> },
 }
 
 fn files(count: usize) -> String {
@@ -636,7 +636,10 @@ impl App {
         self.transfers.running = Some(Transfer { label: format!("Downloading {what} from {}", place.machine.host().unwrap_or_default()), progress: progress.clone() });
         self.dialog = Some(Dialog::Transfer);
         let flow = self.flow.clone();
-        self.job(ctx, move || Event::Transfer(Happened::Downloaded(download(&place, &path, is_folder, Path::new(&into), &flow, &project, &progress))));
+        self.job(ctx, move || {
+            let result = download(&place, &path, is_folder, Path::new(&into), &flow, &project, &progress);
+            Event::Transfer(Happened::Downloaded { place, path, result })
+        });
     }
 
     pub fn stop_transfer(&mut self) {
@@ -670,7 +673,7 @@ impl App {
                     self.within(room, |app| app.show_folder(ctx, &place, &folder));
                 }
             }
-            Happened::Downloaded(result) => self.arrived(ctx, result),
+            Happened::Downloaded { result, .. } => self.arrived(ctx, result),
         }
     }
 

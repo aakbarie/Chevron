@@ -105,6 +105,10 @@ impl App {
         self.servers.lines.iter().find(|l| l.host == host)
     }
 
+    pub fn line_with(&self, number: u64) -> Option<&Line> {
+        self.servers.lines.iter().find(|l| l.number == number)
+    }
+
     /// Whether a folder there can be used right now, as far as anybody knows.
     pub fn is_cut_off(&self, host: &str) -> bool {
         self.line(host).is_some_and(|l| l.state != State::On)
@@ -179,6 +183,7 @@ impl App {
     #[cfg(any(test, feature = "shot"))]
     pub fn pretend_held(&mut self, ctx: &Context, host: &str, state: State) {
         let Some(number) = self.line(host).map(|l| l.number) else { return };
+        self.witness(&Event::Server(Happened::Held { number, state: state.clone() }));
         self.server_held(ctx, number, state);
     }
 

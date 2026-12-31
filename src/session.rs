@@ -104,11 +104,22 @@ pub struct Run {
     inside: bool,
     /// The rest of a run that is further up.
     pub continued: bool,
+    /// How far it was when the audit log heard about it last.
+    pub told: State,
+    /// R or Python got it. What waits behind code that fails never gets there.
+    pub begun: bool,
+    /// It ended because the whole session did.
+    pub cut: bool,
     /// How much room it took when it was last drawn, and at which width and text size.
     pub drawn: Option<([f32; 2], Vec2)>,
 }
 
 impl Run {
+    /// Parts of the same run have the same number.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
     fn add(&mut self, output: Output) {
         self.drawn = None;
         add(&mut self.output, output);
@@ -263,7 +274,7 @@ impl Session {
     /// Run code after everything that is still waiting. `wake` is called when there is news.
     pub fn run(&mut self, code: Code, wake: impl Fn() + Send + Clone + 'static) {
         let inside = self.paused.is_some() && code.scope == Scope::Part;
-        self.runs.push(Run { id: self.next_id, code, output: Vec::new(), state: State::Waiting, inside, continued: false, drawn: None });
+        self.runs.push(Run { id: self.next_id, code, output: Vec::new(), state: State::Waiting, inside, continued: false, told: State::Waiting, begun: false, cut: false, drawn: None });
         self.next_id += 1;
         let extra = self.runs.len().saturating_sub(MAX_RUNS);
         let settled = self.runs.iter().take_while(|r| r.state == State::Done).count();
@@ -375,7 +386,7 @@ impl Session {
         {
             let old = &mut self.runs[at];
             (old.state, old.drawn) = (State::Done, None);
-            let rest = Run { id: old.id, code: old.code.clone(), output: Vec::new(), state: State::Running, inside: false, continued: true, drawn: None };
+            let rest = Run { id: old.id, code: old.code.clone(), output: Vec::new(), state: State::Running, inside: false, continued: true, told: old.told, begun: true, cut: false, drawn: None };
             let end = self.runs.iter().rposition(|r| r.state == State::Done).map_or(at, |i| i) + 1;
             self.runs.insert(end, rest);
         }
@@ -402,7 +413,7 @@ impl Session {
             return;
         }
         if let Some(run) = self.runs.iter_mut().find(|r| r.state == State::Waiting && r.inside == inside) {
-            run.state = State::Running;
+            (run.state, run.begun) = (State::Running, true);
             link.busy = true;
             if link.given != self.given {
                 let news = escape(&changes(&link.given, &self.given, |name| std::env::var(name).ok()));
@@ -527,10 +538,10 @@ impl Session {
         let current = self.runs.iter().rposition(|r| r.state == State::Running);
         if let Some(run) = current.or(self.runs.iter().position(|r| r.state == State::Waiting)).map(|i| &mut self.runs[i]) {
             run.add(reason);
-            run.state = State::Done;
+            (run.state, run.cut) = (State::Done, true);
         }
         for run in self.runs.iter_mut().filter(|r| r.state == State::Running) {
-            (run.state, run.drawn) = (State::Done, None);
+            (run.state, run.cut, run.drawn) = (State::Done, true, None);
         }
         self.skip_waiting(false);
     }

@@ -3,7 +3,8 @@
 What to do arrives on standard input, one thing per line. "syntax" comes first if nothing may run, and then each
 line has a file's name and its text, separated by a tab. "tests" comes first otherwise, and then each line can name
 a test file to run alone ("only") or a file with changes ("changed"). This program is started in the folder that the
-tests run in, which is a copy of the project.
+tests run in, which is a copy of the project. "places" asks where this Python and its packages are, because tests that
+are kept in can only read what Chevron has named.
 
 What there is to say leaves on standard output, in lines that start with the character 036.
 """
@@ -42,6 +43,15 @@ def syntax(files):
             tell("wrong", name, e.lineno or 1, e.msg)
         except (ValueError, RecursionError, MemoryError) as e:
             tell("wrong", name, 1, e)
+
+
+def places():
+    import site
+
+    tell("program", sys.executable)
+    for folder in dict.fromkeys([os.path.dirname(os.path.dirname(sys.executable)), sys.prefix, sys.base_prefix]):
+        tell("installed", folder)
+    tell("packages", site.getusersitepackages())
 
 
 def place(path):
@@ -207,6 +217,8 @@ def tests(lines):
 asked = sys.stdin.buffer.read().decode("utf-8").splitlines()
 if asked and asked[0] == "syntax":
     syntax(asked[1:])
+elif asked and asked[0] == "places":
+    places()
 elif asked and asked[0] == "tests":
     tests(asked[1:])
 tell("done")

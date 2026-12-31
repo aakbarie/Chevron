@@ -57,7 +57,8 @@ pub fn section(app: &App, ui: &mut Ui, look: &Look, task: &Task, actions: &mut V
                 actions.push(Box::new(move |app, ctx| app.test_changes(ctx, id)));
             }
         });
-        fact(ui, look, &format!("Tests run what {} wrote, on a copy of {}.", task.who.name(), name_of(&task.root)));
+        let reach = if app.tests_are_locked(&task.root) { "It gets no network and none of your other files." } else { "It can use the network and all your files." };
+        fact(ui, look, &format!("Tests run what {} wrote, on a copy of {}. {reach}", task.who.name(), name_of(&task.root)));
     } else if !task.folder.is_local() && task.waiting() > 0 {
         fact(ui, look, "Chevron has looked whether the new code can be read. It runs tests only for projects on this computer, so run them in a terminal once you have accepted this.");
         ui.add_space(12.0);
@@ -121,6 +122,17 @@ fn fact(ui: &mut Ui, look: &Look, text: &str) {
     ui.add(Label::new(RichText::new(text).font(theme::body(12.5)).color(look.soft)).wrap());
 }
 
+/// Something that is good to know, and below it what can be done about it.
+fn remark(ui: &mut Ui, look: &Look, text: &str, label: &str, hint: &str, act: impl FnOnce(&mut App, &eframe::egui::Context) + 'static, actions: &mut Vec<Action>) {
+    ui.add_space(4.0);
+    fact(ui, look, text);
+    let (place, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+    let ui = &mut row(ui, place.translate(vec2(-7.0, 0.0)), Layout::left_to_right(Align::Center));
+    if quiet(ui, look, label).on_hover_text(hint).clicked() {
+        actions.push(Box::new(act));
+    }
+}
+
 fn result(app: &App, ui: &mut Ui, look: &Look, task: &Task, tests: &Tests, actions: &mut Vec<Action>) {
     let id = task.id;
     let (text, tone) = tests.verdict();
@@ -163,6 +175,9 @@ fn result(app: &App, ui: &mut Ui, look: &Look, task: &Task, tests: &Tests, actio
         0 => {}
         n => facts.push(format!("{n} skipped")),
     }
+    if tests.locked {
+        facts.push("no network, no other files".into());
+    }
     if !facts.is_empty() {
         fact(ui, look, &facts.join("  ·  "));
     }
@@ -182,6 +197,13 @@ fn result(app: &App, ui: &mut Ui, look: &Look, task: &Task, tests: &Tests, actio
     if tests.runs() {
         return;
     }
+    if tests.locked && tests.may_miss_something() {
+        let hint = format!("Run the tests of {} as if you ran them yourself, now and from now on.\nWhat an agent wrote can then use the network and all your files.", name_of(&task.root));
+        remark(ui, look, "Tests that need the network or your other files can't work like this.", "Give Them Access", &hint, move |app, ctx| app.lock_tests(ctx, id, false), actions);
+    } else if !tests.locked && crate::locked::CAN {
+        let hint = format!("Run the tests of {} without the network and without your other files, now and from now on", name_of(&task.root));
+        remark(ui, look, "These tests could use the network and all your files.", "Keep Them In", &hint, move |app, ctx| app.lock_tests(ctx, id, true), actions);
+    }
 
     let failures = tests.failures();
     if !tests.broken.is_empty() || !failures.is_empty() {
@@ -196,16 +218,12 @@ fn result(app: &App, ui: &mut Ui, look: &Look, task: &Task, tests: &Tests, actio
             fact(ui, look, &format!("And {} more.", failures.len() - SHOWN));
         }
         if !tests.left_out.is_empty() {
-            ui.add_space(8.0);
+            ui.add_space(4.0);
             let names: Vec<&str> = tests.left_out.iter().take(3).map(|n| file_name(n)).collect();
             let more = tests.left_out.len() - names.len();
             let names = if more > 0 { format!("{} and {more} more", names.join(", ")) } else { crate::team::together(&names) };
-            fact(ui, look, &format!("The copy does not have {names}, which may hold data."));
-            let (place, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
-            let ui = &mut row(ui, place.translate(vec2(-7.0, 0.0)), Layout::left_to_right(Align::Center));
-            if quiet(ui, look, "Copy These Too").on_hover_text("The copy stays on this computer, and goes away after the tests").clicked() {
-                actions.push(Box::new(move |app, ctx| app.copy_data_too(ctx, id)));
-            }
+            let hint = "The copy stays on this computer, and goes away after the tests";
+            remark(ui, look, &format!("The copy does not have {names}, which may hold data."), "Copy These Too", hint, move |app, ctx| app.copy_data_too(ctx, id), actions);
         }
     }
     if !tests.remarks.is_empty() {
