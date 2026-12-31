@@ -18,6 +18,7 @@ use similar::{ChangeTag, TextDiff};
 use crate::a2a::{self, Ask, Contact, Fault, Piece, Reply, Words};
 use crate::agent::{Agent, Entry, Who};
 use crate::app::{App, Dialog, Event};
+use crate::audit::{Note, Sort};
 use crate::board::{self, Board, State};
 use crate::connect::Client;
 use crate::explorer::name_of;
@@ -496,8 +497,12 @@ impl App {
     }
 
     pub fn keep_contact(&mut self, ctx: &Context, mut contact: Contact, key: Option<String>) {
+        let new = key.is_some();
         if let Some(Err(why)) = key.map(|key| web::keep_key(a2a::SERVICE, &contact.url, &key)) {
             return self.fail(ctx, why);
+        }
+        if new {
+            self.record(Note::new(Sort::Settings, "Kept a new key for an agent on another computer").about(&contact.url));
         }
         contact.name = self.name_for(&contact);
         let name = contact.name.clone();
@@ -611,8 +616,10 @@ impl App {
         let said = if words.is_empty() { title.clone() } else { format!("{title}\n\n{words}") };
         task.entries.push(Entry::You(said.clone()));
         task.entries.extend(went(&parcel, true).into_iter().map(Entry::Step));
+        let note = Note::new(Sort::Agents, "Gave a task to an agent on another computer").about(&title).of(&root).with("agent", contact.name.as_str()).with("address", contact.url.as_str()).text("message", &said).list("files", parcel.seen().into_iter().map(|f| f.0));
         let kept = Kept { token: task.token.clone(), contact, root, card: packing.key, title, task: None, context: None, files: Vec::new(), said: vec![(true, said)] };
         let token = kept.token.clone();
+        self.record(note);
         self.errands.all.push(Errand::new(kept));
         self.agents.current = Some(id);
         self.settings.show_agents = true;

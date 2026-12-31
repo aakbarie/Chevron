@@ -21,6 +21,7 @@ use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle};
 use eframe::egui::{Context, Key, Modifiers};
 
 use crate::app::{App, Dialog};
+use crate::audit::Outcome;
 use crate::document::file_name;
 use crate::machine::Machine;
 
@@ -574,6 +575,7 @@ impl App {
         let wake = ctx.clone();
         match start.and_then(|start| begin(id, start, move || wake.request_repaint())) {
             Ok(terminal) => {
+                self.witness_terminal("Opened a terminal", &terminal, Outcome::Done);
                 self.terminals.push(terminal);
                 self.go_to_terminal(id);
             }
@@ -591,6 +593,7 @@ impl App {
         match begin(id, start, move || wake.request_repaint()) {
             Ok(mut terminal) => {
                 terminal.focus = false;
+                self.witness_terminal("Started a program in a terminal", &terminal, Outcome::Started);
                 self.terminals.push(terminal);
                 Some(id)
             }
@@ -608,7 +611,8 @@ impl App {
             self.dialog = Some(Dialog::EndTerminal(id));
             return;
         }
-        self.terminals.remove(at);
+        let closed = self.terminals.remove(at);
+        self.witness_terminal("Closed a terminal", &closed, Outcome::Done);
         if self.results.terminal == Some(id) {
             self.results.terminal = self.terminals.get(at.min(self.terminals.len().saturating_sub(1))).map(|t| t.id);
             if let Some(terminal) = self.terminal() {
@@ -639,7 +643,10 @@ impl App {
         let Some(at) = self.terminals.iter().position(|t| t.id == id) else { return };
         let wake = ctx.clone();
         match begin(id, self.terminals[at].start.clone(), move || wake.request_repaint()) {
-            Ok(terminal) => self.terminals[at] = terminal,
+            Ok(terminal) => {
+                self.witness_terminal("Opened a terminal", &terminal, Outcome::Done);
+                self.terminals[at] = terminal;
+            }
             Err(e) => self.fail(ctx, format!("The terminal could not be started: {e}")),
         }
     }
@@ -648,10 +655,19 @@ impl App {
     pub fn follow_terminals(&mut self, ctx: &Context) {
         let (look, dark) = (crate::theme::look(ctx), ctx.theme() == eframe::egui::Theme::Dark);
         let seen = !self.rooms.is_behind();
-        for terminal in &mut self.terminals {
+        let mut over = Vec::new();
+        for (at, terminal) in self.terminals.iter_mut().enumerate() {
+            let before = terminal.ended.is_some();
             terminal.poll(|number| crate::terminal_view::answer(number, look, dark));
             // Whoever sits in front of it has heard.
             terminal.rang &= !seen;
+            if !before && terminal.ended.is_some() {
+                over.push(at);
+            }
+        }
+        for terminal in over.into_iter().filter_map(|at| self.terminals.get(at)) {
+            let how = terminal.ended.clone().unwrap_or_default();
+            self.witness_terminal("A program in a terminal ended", terminal, if how.contains("exit code") { Outcome::Failed(how) } else { Outcome::Done });
         }
     }
 

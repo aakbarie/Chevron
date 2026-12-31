@@ -208,6 +208,12 @@ pub struct Before {
     stamp: Stamp,
 }
 
+impl Before {
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+}
+
 pub enum Happened {
     /// One of several projects is done.
     Partly { ticket: u64, found: Vec<InFile> },

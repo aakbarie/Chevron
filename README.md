@@ -568,6 +568,58 @@ Everything that Chevron sends to an agent, to the team's folder, to Posit Connec
 
 It can't recognise people's names in a text. [dataflow/README.md](dataflow/README.md) has the full table, the rules and the limits.
 
+## Audit log
+
+If somebody may ask later who did what and when, turn on the audit log: select **Show or Hide Audit Log** in the menu, then **Turn On Audit Log**. From then on, Chevron writes down what happens in it, in an SQLite database of its own. It is off until you turn it on, and **Audit log on** at the bottom of the window shows that it is on.
+
+![The audit log with a morning's work: code, an agent, files, a commit and something that was refused](docs/images/audit-log.png)
+
+| Written down | Examples |
+|---|---|
+| Files | Opened, saved, created, moved, copied, binned, shared, searched, replaced in many files. What was opened or saved has its size and SHA-256, and saving also the number of changed lines. |
+| Code | What ran, with its text, the program and the file, and whether it worked, failed or was stopped. Which terminals and programs in them were started. Tests of what an agent proposed. |
+| Agents | What they were asked, answered, did and proposed, each use of a tool of Chevron, and what you decided |
+| What left this computer | The same as under [What may leave this computer](#what-may-leave-this-computer), also what was refused |
+| Git | Commits with their number, message and files, pulls, pushes and switches |
+| Boards and requests | What changed on a board, requests, decisions, approvals and plans |
+| Settings and sign-ins | Each setting with its old and its new value, and where you signed in |
+| Commands and projects | Every command, projects that were opened or closed, the start and the end of Chevron |
+
+Each entry also has the time to the millisecond, the user or the agent, the account, the computer and the version of Chevron. Click an entry to see all of it. You can search, choose one kind of entry or a time, and **Export…** saves everything that fits as a table for Excel.
+
+**What isn't in it:**
+
+- What you type in a terminal, and what a program there does.
+- What code prints, and which files it reads or writes by itself.
+- Passwords, keys and labelled personal numbers. They are taken out first, as for agents. Names of people in code, questions or answers are not recognised, and stay.
+- What other programs do with your files. Chevron only notices if a file is open.
+- The own tools of an agent that you start elsewhere.
+- Texts of more than 20,000 letters are cut. Their full size and SHA-256 are kept.
+
+**Nobody can change it unnoticed.** Chevron only adds entries, and the database refuses to change or delete one. Someone who gets around that breaks the chain: each entry has a seal, which is a SHA-256 of the entry and of the seal before it. **Check for Changes** goes through all of them, and names the first one that is wrong or gone. Someone who may write in the file could still make all seals anew. To rule that out, note the number and the seal that the check shows somewhere else, such as in an email to a colleague.
+
+You don't need Chevron for this check. This does the same in Python:
+
+```python
+import hashlib, json, sqlite3, sys
+
+before = ""
+for number, *texts, seal in sqlite3.connect(sys.argv[1]).execute("SELECT * FROM entry ORDER BY number"):
+    entry = json.dumps([number, texts], ensure_ascii=False, separators=(",", ":"))
+    if texts[-1] != before or hashlib.sha256(entry.encode()).hexdigest() != seal:
+        sys.exit(f"Something is wrong at entry {number}.")
+    before = seal
+print(f"All entries fit. The last one is {number} with the seal {seal}.")
+```
+
+**Where it is:** `%LOCALAPPDATA%\Chevron\Audit Log\audit.sqlite`, or `~/.local/share/chevron/Audit Log/audit.sqlite` on a Mac and on Linux. There is one for each user of a computer. All windows write into it, and so do agents that use Chevron's tools elsewhere. Chevron never deletes anything from it and sends it nowhere, so copy it if you have to keep it for years. On a Mac and on Linux, only you can read the file.
+
+**For an organisation:** `{"audit": "always"}` in `defaults.json` turns it on for everyone who uses this copy, and nobody can turn it off in the window. A mistake in that file counts as a yes. This doesn't stop somebody who can change `defaults.json` or the database.
+
+If the log can't be written, for example because the disk is full, Chevron says so, keeps up to 10,000 entries in memory and tries again every five seconds. Your work goes on in the meantime. What is still waiting when Chevron closes is lost.
+
+Chevron uses the SQLite that Windows 10 and later, macOS and nearly every Linux bring along, so there is nothing to install. **How far this is tested:** in Chevron's window with made-up work, and with the real program for an agent, on a Mac with macOS 27. On Windows and Linux, only the tests have run.
+
 ## Projects
 
 **New Project…** asks for a name, one sentence about it, what should be ready first, and a kind: R, Python, [Rust](#rust), a [scientific app](#scientific-apps), empty or [from GitHub](#github). For all but the last it shows every folder and file it will create, writes only those and starts no program.

@@ -200,10 +200,16 @@ impl App {
             set_state(item, state, &me);
             item.order = order;
         };
+        let mut change = None;
         if let Some(item) = Arc::make_mut(&mut project.board).items.iter_mut().find(|i| i.key == key) {
+            let before = item.clone();
             act(item);
+            change = Some((before, item.clone()));
         }
         project.waiting = count_waiting(&project.board);
+        if let Some((before, after)) = change {
+            self.witness_item(root, &before, &after);
+        }
         self.overview.version += 1;
         self.overview.saving += 1;
         let (root, key) = (root.to_owned(), key.to_owned());

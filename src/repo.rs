@@ -33,6 +33,8 @@ pub struct Repo {
     /// The file or commit whose details are on show.
     pub open: Option<(String, Option<Details>)>,
     pub running: Option<(&'static str, Arc<Progress>)>,
+    /// The message and the files of the commit that is underway.
+    pub doing: Option<(String, Vec<String>)>,
     pub trouble: Option<String>,
     /// The name and address for commits, while Git does not know them.
     pub who: Option<(String, String)>,
@@ -72,8 +74,8 @@ pub enum Act {
 pub enum Happened {
     Looked { root: String, result: Result<Look, String> },
     Opened { root: String, what: String, details: Details },
-    /// Something is done, and what to say about it. Or it is not, and why.
-    Did { root: String, act: Act, result: Result<String, String> },
+    /// Something is done, and what to say about it. Or it is not, and why. `commit` is where the project is then.
+    Did { root: String, act: Act, commit: Option<String>, result: Result<String, String> },
     Ready { root: String, result: Result<Outgoing, String> },
     /// The project has a place on a server now, and this is what would go there.
     Connected { root: String, result: Result<(Look, Outgoing), String> },
@@ -155,7 +157,7 @@ impl App {
                     open.1 = Some(details);
                 }
             }
-            Happened::Did { root, act, result } => self.git_did(ctx, &root, act, result),
+            Happened::Did { root, act, commit: _, result } => self.git_did(ctx, &root, act, result),
             Happened::Connected { root, result } => {
                 if self.repo.root != root {
                     return;
@@ -279,7 +281,11 @@ impl App {
         self.repo.running = Some((label, progress.clone()));
         self.repo.trouble = None;
         let root = self.repo.root.clone();
-        self.job(ctx, move || Event::Git(Happened::Did { result: work(git, root.clone(), &progress), root, act }));
+        self.job(ctx, move || {
+            let after = Clone::clone(&git);
+            let result = work(git, root.clone(), &progress);
+            Event::Git(Happened::Did { commit: after.head(&root), root, act, result })
+        });
     }
 
     /// Git only knows what is on the disk.
@@ -316,6 +322,7 @@ impl App {
             return;
         }
         let said = if status.merging { "Both versions are together now".to_owned() } else { format!("Committed {}", crate::memory_view::plural(names.len(), "file")) };
+        self.repo.doing = Some((message.clone(), names.clone()));
         self.git_job(ctx, "Committing…", Act::Commit, move |git, _, _| git.commit(&status, &names, &message).map(|()| said));
     }
 

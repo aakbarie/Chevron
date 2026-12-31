@@ -379,6 +379,7 @@ impl App {
         if let Some(id) = known.map(|t| t.id) {
             return self.show_table(id);
         }
+        self.witness_table(&path);
         let id = self.new_id();
         let (questions, asked) = channel();
         let post = self.posting(ctx);

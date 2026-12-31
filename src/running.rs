@@ -433,6 +433,8 @@ impl App {
     /// End every session, because the folder they belong to is closed.
     pub fn end_sessions(&mut self) {
         self.drop_held();
+        self.sessions.iter_mut().for_each(Session::restart);
+        self.follow_runs();
         self.sessions.clear();
         self.tables.retain(|t| matches!(t.source, Source::File { .. }));
         if self.table().is_none() {

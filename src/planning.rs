@@ -192,7 +192,10 @@ impl App {
     /// Change an item on screen at once, and in its file right after.
     pub fn change_item(&mut self, ctx: &Context, key: &str, act: impl Fn(&mut Item) + Send + 'static) {
         if let Some(item) = Arc::make_mut(&mut self.planning.board).items.iter_mut().find(|i| i.key == key) {
+            let before = item.clone();
             act(item);
+            let after = item.clone();
+            self.witness_item(&self.planning.root, &before, &after);
         }
         let (root, key) = (self.planning.root.clone(), key.to_owned());
         self.save_board(ctx, move || board::change(&root, &key, |item| { act(item); Ok(()) }).map(|_| None));

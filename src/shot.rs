@@ -1155,8 +1155,40 @@ const SCENES: &[(&str, Step, f64)] = &[
         app.settings.show_files = false;
         ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(620.0, 700.0)));
     }, 0.9),
+    // What happens, for whoever has to account for it
+    ("O5-before-the-log", |app, ctx| {
+        demo_board();
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1360.0, 860.0)));
+        app.run(ctx, Command::LightAppearance);
+        (app.settings.show_files, app.settings.show_agents) = (true, false);
+        app.settings.name = Some("Ana Reyes".into());
+        app.open_folder(ctx, in_demo("Apps/Flu Report"));
+        _ = std::fs::remove_dir_all(in_demo("Audit Log"));
+        app.keep_log(ctx, crate::audit::Book { file: PathBuf::from(in_demo("Audit Log/audit.sqlite")), always: false });
+    }, 2.0),
+    ("O5a-audit-log-off", |app, ctx| app.show_log(ctx), 0.8),
+    ("O6-audit-log", |app, _| {
+        app.turn_log(true);
+        made_up_log().into_iter().for_each(|note| app.record(note));
+    }, 1.0),
+    ("O7-audit-entry", |app, _| {
+        app.audit.open = app.audit.found.entries.iter().find(|e| e.what == "Saved a file").map(|e| e.number);
+    }, 0.7),
+    ("O8-audit-checked", |app, ctx| {
+        app.audit.open = None;
+        app.check_log(ctx);
+    }, 1.0),
+    ("O8a-audit-log-dark", |app, ctx| app.run(ctx, Command::DarkAppearance), 0.8),
+    ("O9-audit-log-narrow", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        app.audit.query = "agent".into();
+        app.settings.show_files = false;
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(520.0, 700.0)));
+    }, 1.0),
     // An agent on a server
     ("P0-look-for-an-agent", |app, ctx| {
+        // Nothing else is part of the made-up log.
+        app.audit = Default::default();
         demo_board();
         ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1360.0, 860.0)));
         app.run(ctx, Command::LightAppearance);
@@ -1918,6 +1950,34 @@ fn made_up_agent() -> crate::a2a::Contact {
         "skills": [{ "id": "r", "name": "Draw plots", "description": "", "tags": [] }, { "id": "t", "name": "Write tests", "description": "", "tags": [] }],
     });
     crate::a2a::read_card(&card, "https://agents.example.org/.well-known/agent-card.json").expect("a card")
+}
+
+/// A morning with the made-up app, from its first entry to its last.
+fn made_up_log() -> Vec<crate::audit::Note> {
+    use crate::audit::{Note, Outcome, Sort};
+    let root = in_demo("Apps/Flu Report");
+    let file = |name: &str| join(&root, name);
+    let note = |minutes: i64, sort, what: &str, about: String| Note::new(sort, what).about(about).of(&root).ago(minutes);
+    let before = "plot_weeks <- function(visits) {\n}\n";
+    let after = "plot_weeks <- function(visits) {\n  ggplot(visits, aes(week, count, colour = clinic)) +\n    geom_line()\n}\n";
+    vec![
+        note(1_490, Sort::Program, "Opened a project", "Flu Report".into()),
+        note(1_488, Sort::Files, "Opened a file", file("scripts/01-load.R")).sum(before.into()),
+        note(1_475, Sort::Code, "Ran code", file("scripts/01-load.R")).text("code", "visits <- read.csv(\"data/visits.csv\")").ended(Outcome::Started),
+        note(1_475, Sort::Code, "Finished code", file("scripts/01-load.R")).ended(Outcome::Failed("cannot open file 'data/visits.csv': No such file or directory".into())),
+        note(1_460, Sort::Settings, "Changed a setting", "code help".into()).with("change", serde_json::json!({ "was": false, "is": true })),
+        note(58, Sort::Agents, "Asked an agent", "Plot visits for every week".into()).with("agent", "Claude Code").text("question", "Draw one line for each clinic."),
+        note(57, Sort::Left, "Sent to agents", "Claude Code".into()).with("what", serde_json::json!(["R/plot_weeks.R"])).with("bytes", 612),
+        note(55, Sort::Agents, "Did a step", "Read R/plot_weeks.R".into()).by("Claude Code"),
+        note(52, Sort::Agents, "Accepted what an agent proposed", "R/plot_weeks.R".into()).with("agent", "Claude Code").with("lines added", 3).with("lines removed", 1),
+        note(41, Sort::Files, "Saved a file", file("R/plot_weeks.R")).lines(before, after).sum(after.into()),
+        note(38, Sort::Code, "Ran code", file("R/plot_weeks.R")).text("code", after).ended(Outcome::Started),
+        note(38, Sort::Code, "Finished code", file("R/plot_weeks.R")).with("plots", 1),
+        note(30, Sort::Left, "Kept from agents", "Claude Code".into()).with("what", serde_json::json!(["data/visits.csv"])).ended(Outcome::Refused("It holds data, and data stays here.".into())),
+        note(22, Sort::Plans, "Changed the board", "FR-7 Plot visits for every week".into()).with("changes", serde_json::json!(["− state: doing", "+ state: done"])),
+        note(12, Sort::Git, "Committed files", "FR-7 Plot visits for every week".into()).with("commit", "3f9c1d7e0b52a86f4d1c9e7702b8a5d64e13f0aa").with("files", serde_json::json!(["R/plot_weeks.R", "board/FR-7.md"])),
+        note(11, Sort::Git, "Pushed to the server", "Everything is on git.example.org/team/flu-report".into()),
+    ]
 }
 
 fn made_up_history() -> Vec<history::Entry> {
