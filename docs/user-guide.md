@@ -64,6 +64,7 @@ Agents can read this guide too, so you can ask an agent in Chevron how something
 - [How to connect GitHub with a key](#how-to-connect-github-with-a-key)
 - [How to share a project with your team](#how-to-share-a-project-with-your-team)
 - [How to work in a folder on a server](#how-to-work-in-a-folder-on-a-server)
+- [How to look around on a server](#how-to-look-around-on-a-server)
 - [How to upload and download files](#how-to-upload-and-download-files)
 - [How to stay connected to a server](#how-to-stay-connected-to-a-server)
 - [How to publish an app or a report](#how-to-publish-an-app-or-a-report)
@@ -157,7 +158,7 @@ What the pages (number 3) are for:
 | **Board** | The tasks of this project |
 | **Guide** | The user guide and the README of this project |
 | **Git** | The history of this project, and GitHub |
-| **Explorer** | All folders on this computer |
+| **Explorer** | All folders on this computer and on your servers |
 | **Memory Alpha** | Searches everything you know from all projects and notes |
 | **Integrations** | Keys and passwords for your scripts |
 | **App** | Checks, runs and builds a program in Rust. You only see it if the project has one. |
@@ -199,7 +200,7 @@ To see two files beside each other, press Ctrl+\ (Cmd+\\). Press it again to go 
 
 ![A script on the left and the project's README on the right](images/two-pages.png)
 
-To rename, copy or delete files, select **Explorer** on the left. It works like the file window of your computer. What you delete goes into the Recycle Bin or the Trash, and Chevron never deletes anything for good.
+To rename, copy or delete files on this computer, select **Explorer** on the left. It works like the file window of your computer. What you delete goes into the Recycle Bin or the Trash, and Chevron never deletes anything for good.
 
 If Chevron or the computer stops before you saved, your text isn't lost. Chevron brings it back at the next start.
 
@@ -1017,7 +1018,7 @@ Everybody who can open the shared folder can read the projects in it.
 Use this if your data is on a Linux server that you reach over SSH. Your code runs there, and you see the results here. If you don't know whether you have such a server, you don't need this.
 
 1. Select the project's name above the files, and then **Open Folder on a Server…**.
-2. Type the name of the server and the folder. If your user name is a different one there, put it in front, such as `ana@server01`.
+2. Type the name of the server and the folder. If your user name is a different one there, put it in front, such as `ana@server01`. If you don't know the path of the folder, select **Browse…** instead of **Connect**, and choose it from a list.
 
    ![The window Open a Folder on a Server, with the server server01 and a folder](images/server.png)
 
@@ -1028,15 +1029,55 @@ Use this if your data is on a Linux server that you reach over SSH. Your code ru
 From here on, almost everything works as it does for a folder on this computer:
 
 - Files, search, scripts and terminals. Your code runs on the server.
+- Opening and saving. The windows for that begin in the project's folder on the server. From there you can go to any other folder, or to **This Computer**.
 - The board and plans by agents. The tasks are files in the project, so everybody who opens it there sees them.
 - Agents in this window. They read the project through Chevron and propose changes. You decide about each one, and only then is it saved on the server. If they should stay out of this project, open the list of commands and select **Let Agents Use This Project: On or Off**.
 - The page **Git**. The Git on the server does the work. It has to be version 2.31 or newer. If you have [connected GitHub with a key](#how-to-connect-github-with-a-key), **Pull** and **Push** use the key of this computer, and the key doesn't go to the server.
 
 What works only for folders on this computer: **Guide**, **Memory Alpha**, **Deploy**, sharing with your team, help while you write code, and tests of a change before you accept it.
 
+The list of files shows only the project. To see the rest of the server, [look around there](#how-to-look-around-on-a-server).
+
+## How to look around on a server
+
+Use this to find a folder or a file anywhere on a server that you reach over SSH, and not only in the project that is open. That includes the drives that the server has on the network.
+
+1. Select **Explorer** on the left, or press Ctrl+E (Cmd+E on a Mac).
+2. In the list on the left, select the name of the server. If it isn't there, [open a folder on it](#how-to-work-in-a-folder-on-a-server) once.
+3. If the server asks for a password, type it and select **Continue**.
+4. Below the name of the server, select a place:
+   - **Home** is the folder of your account.
+   - **All Folders** is the whole server, from the top.
+   - The names below that are its drives, also those on the network.
+5. Double-click a folder to go into it.
+
+   ![The Explorer in the folder shared on server01. On the left are the places of this computer, and below them those of the server: Home, All Folders and three drives](images/explorer-server.png)
+
+If the window is too narrow for the list on the left, select the name of the computer above the files. It opens a menu with the same places.
+
+What you can do there:
+
+| To do this | Do that |
+|---|---|
+| Open a file | Double-click it. When you save, it is saved on the server. |
+| Work in a folder | Select it, and then **Open as Project** at the bottom |
+| Go to a folder whose path you know | Type the path at the top, such as `/shared/flu-watch`, and press Enter |
+| Find a file by its name | Type a part of the name, and select **Search Folders Below Too** |
+| Copy something to this computer | Right-click it and select **Download…** |
+| Copy files to the server | Select the + at the top, and then **Upload Files…** |
+| Give something another name | Right-click it and select **Rename** |
+| Make a folder | Select the + at the top, and then **New Folder** |
+
+Good to know:
+
+- You see what your account on that server may see. Chevron can't show more than that.
+- A drive on the network is there only if the server is connected to it. A drive that you know from this computer, such as `S:`, may have another name on the server, or none. Ask the people who look after the server.
+- Chevron doesn't move, copy or delete files on a server. Use a terminal for that.
+- Agents don't see any of this. They can read only the project that is open.
+
 ## How to upload and download files
 
-Use this to copy files between this computer and a project on a server. [Open the folder on the server](#how-to-work-in-a-folder-on-a-server) first.
+Use this to copy files between this computer and a project on a server. [Open the folder on the server](#how-to-work-in-a-folder-on-a-server) first. For a folder that is not in the project, [look around on the server](#how-to-look-around-on-a-server), and upload or download there.
 
 ### Upload: from this computer to the server
 
@@ -1367,7 +1408,7 @@ Chevron is new. These parts pass their tests, but only with pretend programs and
 | Publishing | A real server with Posit Connect |
 | GitHub | Signing in, connecting with a key, and sending to the real github.com or a GitHub Enterprise |
 | Azure DevOps, TeamDynamix and Wrike | A real account of any of the three |
-| Folders on a server | Agents, the board, Git, uploads and downloads on a real server |
+| Folders on a server | **Explorer**, agents, the board, Git, uploads and downloads on a real server |
 | Maps | Windows, and folders on a server |
 | The audit log | Windows and Linux |
 | Tests that are kept in | Macs before macOS 27. Windows and Linux can't do this yet. |
@@ -1401,6 +1442,10 @@ Look for the message, or for what you see. If it isn't here, ask an agent in Che
 | “Picture: … (it is not there)” on a page | The picture was moved or renamed. Select **Write** and correct its name, or put the picture back. |
 | “The audit log cannot be written now” | Read the reason in the same line. Often the disk is full. Leave Chevron open until you have solved it, because it adds what happened in the meantime. |
 | “Your account may not write there” during an upload | Choose another folder, or ask the people who look after the server. |
+| The list of files shows only one folder of the server | That is the project. Select **Explorer** and then the name of the server to see all folders and drives. |
+| A drive of the server is missing in **Explorer** | Select **All Folders** and look for it, often in `/mnt`, `/media` or `/data`. If it isn't there, the server is not connected to it. |
+| “This folder doesn't answer” | The drive that it is on may be gone. Try again later, or ask the people who look after the server. |
+| A server “did not answer” | Check that your VPN is on, and select **Try Again**. |
 | An upload or a download stopped in the middle | Start it again. Files that arrived are complete, and nothing half-finished stays. |
 
 ### Agents

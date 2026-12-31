@@ -21,6 +21,7 @@ U6-request-decide request
 U7a-request-example example
 E2-integrations integrations
 K5a-upload upload
+K7b-explorer-on-a-server explorer-server
 E8a-foundry foundry
 EM2-connect-model connect-model
 EM8-own-agent-works own-agent

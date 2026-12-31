@@ -309,7 +309,7 @@ A terminal does not get your keys from [Integrations](#integrations), because an
 
 **Open Folder on a Server…** works with folders on a Linux server, over SSH. Enter the server and the folder. Names from your `~/.ssh/config` are offered.
 
-- Chevron uses the SSH program of your computer, so your keys, your settings and the servers you know already apply. If a server asks for a password or is new to you, Chevron asks you in the window. A password is never saved. If you like, Chevron remembers it until no folder on a server is open any more. For a server that stays connected, it remembers it until you close Chevron.
+- Chevron uses the SSH program of your computer, so your keys, your settings and the servers you know already apply. If a server asks for a password or is new to you, Chevron asks you in the window. A password is never saved. If you like, Chevron remembers it until no folder on a server is open any more. For a server that stays connected, or that you went to in the explorer, it can remember it until you close Chevron.
 - Files, search and saving work like they do here. If somebody else changed a file in the meantime, Chevron tells you before it saves.
 - R and Python run on the server, next to the data, and you see results, plots, variables and tables here. Chevron asks before it starts a program there. Your keys from Integrations stay on this computer.
 - A new terminal is one on the server.
@@ -318,7 +318,15 @@ A terminal does not get your keys from [Integrations](#integrations), because an
 
 Nothing is installed on the server. To run code, Chevron puts three small scripts for Python, or four for R, into `~/.cache/chevron/run` there.
 
-**Upload and download.** Right-click a folder in the list of files for **Upload Files…**, and a file or folder for **Download…**. You can also drop files into the window, or use **Upload to …** in the explorer. Before an upload, Chevron shows what would go where, and which files may hold data.
+**Everything on the server.** The list of files shows the project. The [explorer](#explorer) shows the rest: each server that you know has its place there, with **Home**, **All Folders** and its drives, also those on the network. **Browse…** in the window for a new folder leads to the same list, and so do **Open File…**, **Open Folder…** and **Save As…**.
+
+- Your account on the server decides what you see. A drive on the network has to be mounted on the server.
+- Chevron connects when you select a server, and not before. The connection stays until you close Chevron.
+- A folder that doesn't answer is given up after about 15 seconds, so a drive that is gone holds nothing up. Searching the names below a folder ends after 20 seconds, and the bottom row says that there may be more.
+- Files can be opened, saved, renamed, uploaded and downloaded there, and folders can be made. Chevron doesn't move, copy or delete files on a server, because there is no bin to bring them back from.
+- Agents see nothing of it. They stay in the project.
+
+**Upload and download.** Right-click a folder in the list of files for **Upload Files…**, and a file or folder for **Download…**. You can also drop files into the window, or use **Upload to …** in the explorer. For folders outside of the project, use the explorer on the server. Before an upload, Chevron shows what would go where, and which files may hold data.
 
 - Each file goes into a temporary one first, so nobody finds half of it. An upload asks before it replaces something, and a download never replaces anything.
 - The files have a connection of their own, so you can go on with your work.
@@ -336,7 +344,7 @@ With an SSH key, nobody has to type anything when Chevron starts. With a passwor
 
 **What only works for folders on this computer:** the page with the guide, Memory Alpha, the page for apps in Rust, code help, tests of proposed changes, agents that are started elsewhere, Deploy, and sharing with the team. A new project can't start on a server either: make the folder there, and open it. A file with a table opens as text, up to 5 MB. To look at a larger one, read it with R or Python on the server, or download it.
 
-**How far this is tested:** a shell on the same computer plays the server, also for breaks and for servers that stay connected. The real R and Python passed that way too, and the real OpenSSH programs ask for a password through Chevron. An earlier version has opened a folder on a real server. Agents, the board, Git, uploads and downloads have not been tried with one yet.
+**How far this is tested:** a shell on the same computer plays the server, also for breaks and for servers that stay connected. The real R and Python passed that way too, and the real OpenSSH programs ask for a password through Chevron. An earlier version has opened a folder on a real server. The explorer, agents, the board, Git, uploads and downloads have not been tried with one yet.
 
 ## Agents
 
@@ -898,13 +906,14 @@ Commits made in a terminal are checked too when you push them here. A push from 
 
 ## Explorer
 
-The explorer shows every folder on this computer and on shared drives. It also takes the place of the system's windows for opening and saving.
+The explorer shows every folder on this computer, on shared drives and on [your servers](#servers). It also takes the place of the system's windows for opening and saving. If a project on a server is in front, it begins there.
 
 - Type to filter the folder. Type or paste a path to go there.
 - Drag files onto a folder, or use Cut, Copy and Paste. F2 renames, and Ctrl+Z takes back the last change.
 - Nothing is replaced without asking. A copy gets a new name instead.
 - Delete puts files into the Recycle Bin, or into the Trash on a Mac and on Linux. On a Mac, the keys are Cmd+Delete, as in the Finder. On a drive without one, such as a shared drive, the files stay where they are: Chevron never deletes anything for good.
 - **Open as Project** in the bottom row opens the folder you are looking at.
+- The name of the computer above the files is a menu with all computers and places. A narrow window shows them only there.
 
 ## Shared projects
 
