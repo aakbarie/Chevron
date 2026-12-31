@@ -61,6 +61,7 @@ Agents can read this guide too, so you can ask an agent in Chevron how something
 - [How to connect GitHub with a key](#how-to-connect-github-with-a-key)
 - [How to share a project with your team](#how-to-share-a-project-with-your-team)
 - [How to work in a folder on a server](#how-to-work-in-a-folder-on-a-server)
+- [How to upload and download files](#how-to-upload-and-download-files)
 - [How to stay connected to a server](#how-to-stay-connected-to-a-server)
 - [How to publish an app or a report](#how-to-publish-an-app-or-a-report)
 - [How to write a guide like this one](#how-to-write-a-guide-like-this-one)
@@ -543,7 +544,7 @@ To go back to a single page, select **Split Screen** again. Your terminals and a
 
 3. To look at the files with these lists, select **Show the Files**.
 
-The list covers what goes through Chevron. It can't see what a program in a terminal sends.
+Files that you download from a server are in the list, too. It covers what goes through Chevron. It can't see what a program in a terminal sends.
 
 ## What agents can and can't do
 
@@ -865,7 +866,46 @@ Use this if your data is on a Linux server that you reach over SSH. Your code ru
 4. The first time, Chevron asks whether you trust this server. Compare the fingerprint with the one that you got from the people who run it, and select **Trust and Connect**.
 5. If the server asks for a password, type it and select **Continue**. Chevron never saves it.
 
-Files, scripts, results and terminals work as they do for a folder on this computer. The board, Git, agents, Memory Alpha, code help and publishing don't.
+From here on, almost everything works as it does for a folder on this computer:
+
+- Files, search, scripts and terminals. Your code runs on the server.
+- The board and plans by agents. The tasks are files in the project, so everybody who opens it there sees them.
+- Agents in this window. They read the project through Chevron and propose changes. You decide about each one, and only then is it saved on the server. If they should stay out of this project, open the list of commands and select **Let Agents Use This Project: On or Off**.
+- The page **Git**. The Git on the server does the work. It has to be version 2.31 or newer. If you have [connected GitHub with a key](#how-to-connect-github-with-a-key), **Pull** and **Push** use the key of this computer, and the key doesn't go to the server.
+
+What works only for folders on this computer: **Guide**, **Memory Alpha**, **Deploy**, sharing with your team, help while you write code, and tests of a change before you accept it.
+
+## How to upload and download files
+
+Use this to copy files between this computer and a project on a server. [Open the folder on the server](#how-to-work-in-a-folder-on-a-server) first.
+
+### Upload: from this computer to the server
+
+1. In the list of files, right-click the folder that should get the files, and select **Upload Files…**. For the project's top folder, open the list of commands and select **Upload Files…** there.
+2. Select one or more files or folders, and then **Choose**. Hold Shift or Ctrl (Cmd on a Mac) to select several.
+3. Read what would go. Files that may hold data are at the top. Change the folder if you want to. A folder that doesn't exist yet is made for you.
+
+   ![The window Upload to server01, with the folder data/raw, two files that may hold data, and one file that stays here](images/upload.png)
+
+4. Select **Upload**.
+5. If a file with the same name is there already, select **Keep Both** or **Replace**.
+
+You can also drag files from another window onto Chevron. Then select **Upload**, or **Open Instead** if you only want to look at them.
+
+### Download: from the server to this computer
+
+1. In the list of files, right-click a file or a folder, and select **Download…**.
+2. Choose where to put it, and select **Download**.
+3. To see it, select **Show in Explorer**.
+
+A download never replaces a file. If the name is taken, the new one gets a number, such as `visits 2.csv`.
+
+### Good to know
+
+- You can go on with your work. Select **Hide**, and look at the bottom of the window to see how far it is. **Stop** ends it.
+- Files with passwords or keys, such as `.env`, stay where they are, in both directions. Chevron tells you which ones.
+- Folders that programs make for themselves, such as `.git` or `node_modules`, are left out.
+- Both directions are listed under **What Left This Computer**. Your organization can forbid one or both.
 
 ## How to stay connected to a server
 
@@ -1157,7 +1197,7 @@ Chevron is new. These parts pass their tests, but only with pretend programs and
 | Publishing | A real server with Posit Connect |
 | GitHub | Signing in, connecting with a key, and sending to the real github.com or a GitHub Enterprise |
 | Azure DevOps, TeamDynamix and Wrike | A real account of any of the three |
-| Folders on a server | A real server |
+| Folders on a server | Agents, the board, Git, uploads and downloads on a real server |
 | Maps | Windows, and folders on a server |
 | Agents on a server | A real one |
 | Mac | Computers with an Intel processor, and systems before macOS 27 |
@@ -1185,6 +1225,8 @@ Look for the message, or for what you see. If it isn't here, ask an agent in Che
 | A window says that a file “changed on disk” | Another program saved the file after you opened it. Select **Keep My Version** or **Use the One on Disk**. |
 | Chevron or the computer stopped before you saved | Start Chevron again. It brings your text back. |
 | The files or the agents are gone from the window | Press Ctrl+B (Cmd+B on a Mac) for the files, and Ctrl+J (Cmd+J) for the agents. |
+| “Your account may not write there” during an upload | Choose another folder, or ask the people who look after the server. |
+| An upload or a download stopped in the middle | Start it again. Files that arrived are complete, and nothing half-finished stays. |
 
 ### Agents
 
@@ -1210,6 +1252,7 @@ Look for the message, or for what you see. If it isn't here, ask an agent in Che
 |---|---|
 | “The rules do not work” on the page with requests | Read the sentence below it. Often a package for R is missing, or the folder was moved. Then select **Try Again**. |
 | A script no longer finds its key on a Mac or on Linux | Chevron forgets keys when you close it. Select **Integrations** and type the key again. |
+| The server “could not sign in” during a pull or a push | Follow the steps under [How to connect GitHub with a key](#how-to-connect-github-with-a-key). Then Chevron uses the key of this computer for projects on a server, too. |
 | “This project starts programs of its own” on the page **Git** | Read the list. If you know where the project comes from, select **Use Git Here**. |
 | “… does not know the key of this computer yet” | Follow the steps under [How to connect GitHub with a key](#how-to-connect-github-with-a-key) from **Copy** on. The page for keys must be the one of the same server. |
 | “… did not answer the way GitHub does, or your network does not let SSH through” | Ask your administrators whether SSH is open on that server. Until then, Git signs you in through its own window. |

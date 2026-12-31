@@ -1,5 +1,7 @@
 //! The sheets for upload and download.
 
+use std::collections::HashSet;
+
 use eframe::egui::{Label, Margin, Rect, RichText, Sense, TextEdit, Ui, WidgetInfo, vec2};
 
 use crate::app::{App, Dialog};
@@ -81,7 +83,9 @@ pub fn upload(ui: &mut Ui, look: &Look, upload: &mut Upload) -> Reaction {
         list(ui, look, "Already there", upload.taken.iter().cloned());
         list(ui, look, "May hold data", pack.data.iter().cloned());
         list(ui, look, "Stays here", reasons(&pack.left));
-        let others: Vec<&String> = pack.files.iter().map(|f| &f.0).filter(|n| !pack.data.contains(n)).collect();
+        // A set, because there can be thousands of files, and this is drawn again and again.
+        let named: HashSet<&String> = pack.data.iter().chain(&upload.taken).collect();
+        let others: Vec<&String> = pack.files.iter().map(|f| &f.0).filter(|n| !named.contains(n)).collect();
         list(ui, look, if pack.data.is_empty() { "Files" } else { "Other files" }, others.into_iter().cloned());
     });
     let go = |taken: Taken, upload: &Upload| -> Action {

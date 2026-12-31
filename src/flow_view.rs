@@ -50,7 +50,7 @@ fn more(entry: &Entry) -> String {
 }
 
 pub fn sheet(app: &App, ui: &mut Ui, look: &Look, entries: &[Entry]) -> Reaction {
-    heading(ui, look, "What Left This Computer", "Chevron writes down where files and messages went and what they were called, but not what was in them.");
+    heading(ui, look, "What Left This Computer", "Chevron writes down where files and messages went and what they were called, but not what was in them. Downloads from a server are in the list, too.");
     ui.add_space(12.0);
     if entries.is_empty() {
         small(ui, "Nothing so far.", look.soft);

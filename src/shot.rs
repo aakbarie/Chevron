@@ -1090,6 +1090,44 @@ const SCENES: &[(&str, Step, f64)] = &[
         let path = w.machine.join(&w.root, "R/plot_weeks.R");
         app.open(ctx, path);
     }, 1.8),
+    ("K5a-upload", |app, _| {
+        let files = [("visits/2026-week-51.csv", 48_200), ("visits/2026-week-52.csv", 51_900), ("visits/README.md", 1_300)];
+        let pack = crate::transfer::Pack {
+            files: files.iter().map(|f| (f.0.to_owned(), f.1)).collect(),
+            data: files[..2].iter().map(|f| f.0.to_owned()).collect(),
+            left: vec![("visits/.env".into(), "holds passwords or keys".into())],
+            ..Default::default()
+        };
+        let place = app.workspace.as_ref().map(crate::folder::Folder::from).unwrap();
+        app.dialog = Some(Dialog::Upload(Box::new(crate::transfer::Upload { place, folder: "data/raw".into(), chosen: Vec::new(), pack: Some(Ok(pack)), taken: Vec::new(), trouble: None, dropped: false })));
+    }, 0.8),
+    ("K5b-upload-taken", |app, ctx| {
+        app.run(ctx, Command::DarkAppearance);
+        if let Some(Dialog::Upload(upload)) = &mut app.dialog {
+            upload.taken = vec!["visits/README.md".into()];
+        }
+    }, 0.8),
+    ("K5c-uploading", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        let progress = crate::transfer::Progress::default();
+        progress.total.store(101_400_000, std::sync::atomic::Ordering::Relaxed);
+        progress.done.store(43_000_000, std::sync::atomic::Ordering::Relaxed);
+        app.transfers.running = Some(crate::transfer::Transfer { label: "Uploading 3 files to server01".into(), progress: std::sync::Arc::new(progress) });
+        app.dialog = Some(Dialog::Transfer);
+    }, 0.6),
+    ("K5d-uploading-hidden", |app, _| app.dialog = None, 0.6),
+    ("K5e-downloaded", |app, ctx| {
+        app.run(ctx, Command::DarkAppearance);
+        app.transfers.running = None;
+        app.dialog = Some(Dialog::Arrived(crate::transfer::Arrived { text: "visits is in Downloads now, with 3 files.".into(), left: vec![(".env".into(), "holds passwords or keys".into())], show: Some("x".into()) }));
+    }, 0.6),
+    ("K5f-board-on-a-server", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        app.dialog = None;
+        app.run(ctx, Command::ShowBoard);
+    }, 5.0),
+    ("K5g-git-on-a-server", |app, ctx| app.run(ctx, Command::ShowGit), 1.0),
+    ("K5h-git-has-answered", |_, _| {}, 14.0),
     ("K6-start-r-there", |app, _| {
         let code = Code { text: "1".into(), file: "x.R".into(), line: 0, scope: crate::session::Scope::Part };
         app.offer(Starting { language: Language::R, programs: vec!["/opt/R/4.5.1/bin/R".into(), "/usr/bin/R".into()], chosen: 0, host: Some("server01".into()), typed: String::new(), code: vec![code] });

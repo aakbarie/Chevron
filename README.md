@@ -297,8 +297,17 @@ A terminal does not get your keys from [Integrations](#integrations), because an
 - Files, search and saving work like they do here. If somebody else changed a file in the meantime, Chevron tells you before it saves.
 - R and Python run on the server, next to the data, and you see results, plots, variables and tables here. Chevron asks before it starts a program there. Your keys from Integrations stay on this computer.
 - A new terminal is one on the server.
+- The board, planning by agents and [agents in the window](#in-the-window) work there. An agent has its program on this computer and reaches the project only through Chevron, so it proposes and you decide, as always. **Let Agents Use This Project: On or Off** keeps them out of one project.
+- Git is the one that is installed on the server, version 2.31 or newer. See [below](#github) for pulling and pushing.
 
 Nothing is installed on the server. To run code, Chevron puts three small scripts for Python, or four for R, into `~/.cache/chevron/run` there.
+
+**Upload and download.** Right-click a folder in the list of files for **Upload Files…**, and a file or folder for **Download…**. You can also drop files into the window, or use **Upload to …** in the explorer. Before an upload, Chevron shows what would go where, and which files may hold data.
+
+- Each file goes into a temporary one first, so nobody finds half of it. An upload asks before it replaces something, and a download never replaces anything.
+- The files have a connection of their own, so you can go on with your work.
+- Files with passwords or keys stay where they are, in both directions. So do links to folders, and folders such as `.git`, `.venv` and `node_modules`.
+- One folder can have up to 20,000 files. For more, pack them into one file first.
 
 **Stay connected.** **Connect Servers…** in the menu with the three dots has a switch for each server. While it is on:
 
@@ -309,9 +318,9 @@ Nothing is installed on the server. To run code, Chevron puts three small script
 
 With an SSH key, nobody has to type anything when Chevron starts. With a password, Chevron asks once each time.
 
-**What only works for folders on this computer:** the board, Git, agents, Memory Alpha, code help, Deploy, and sharing with the team. A file with a table opens as text, up to 5 MB. To look at a larger one, read it with R or Python on the server.
+**What only works for folders on this computer:** the page with the guide, Memory Alpha, the page for apps in Rust, code help, tests of proposed changes, agents that are started elsewhere, Deploy, and sharing with the team. A new project can't start on a server either: make the folder there, and open it. A file with a table opens as text, up to 5 MB. To look at a larger one, read it with R or Python on the server, or download it.
 
-**How far this is tested:** a shell on the same computer plays the server, also for breaks and for servers that stay connected. The real R and Python passed that way too, and the real OpenSSH programs ask for a password through Chevron. It has not been tried with a real server yet.
+**How far this is tested:** a shell on the same computer plays the server, also for breaks and for servers that stay connected. The real R and Python passed that way too, and the real OpenSSH programs ask for a password through Chevron. An earlier version has opened a folder on a real server. Agents, the board, Git, uploads and downloads have not been tried with one yet.
 
 ## Agents
 
@@ -589,6 +598,7 @@ Everything that Chevron sends to an agent, to the team's folder, to Posit Connec
 - Agents never get [requests](#requests), only the tasks and requirements that come from them.
 - Agents never get data files or results. They get code and text without passwords and without numbers that point at a person.
 - Data goes to the team, to a server or to GitHub only if you chose it. Files with passwords or keys never go.
+- Files that come from a server with **Download…** follow rules of their own, and are in the same list.
 - Every key from [Integrations](#integrations) is looked for by its exact value.
 - Azure DevOps, TeamDynamix and Wrike get only the changes you ticked, never a file.
 - **What Left This Computer…** in the list of commands shows what went where, and what was refused.
@@ -733,6 +743,13 @@ Only the public half of a key is ever copied. The private half stays where it is
 **Without a key**, Git opens a window of its own when it needs you to sign in, and remembers you. Chevron never sees that password.
 
 If Git doesn't know your name and email address yet, the first commit asks for them, and they apply to all your projects.
+
+**Projects on a server.** The Git on that server does the work, and what you commit stays there until you push. For a pull or a push there are two ways:
+
+- If the place is connected here with a key, Chevron uses that. Git on the server says what it needs, and the `ssh` of this computer carries it. The key and its passphrase never get to the server, and the server can only ask for the repository that you see on the page.
+- Otherwise the account on the server signs in by itself, with a key or a password that it has there. It can't ask you anything.
+
+If the account on the server has told Git which SSH program to use, Chevron leaves it at that. Large files with Git LFS need the second way. A project on a server that contains other repositories gets only its own files with a pull.
 
 **Before anything leaves.** A push sends every version of every file in your commits, and people keep what they already have. So Chevron looks at all of them first:
 

@@ -36,7 +36,12 @@ pub fn page(app: &mut App, ui: &mut Ui) {
             heading(app, ui, look, status, &mut actions);
             news(app, ui, look, &mut actions);
             match &found {
-                None => {}
+                // A server can take a while to answer. Here it is there before anybody could read this.
+                None => {
+                    if let Some(host) = app.host() {
+                        paragraph(ui, &format!("Asking Git on {host}…"), look.soft);
+                    }
+                }
                 Some(Err(why)) => {
                     paragraph(ui, why, look.danger);
                     if app.host().is_some() {
