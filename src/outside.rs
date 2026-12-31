@@ -251,35 +251,14 @@ impl App {
         }
     }
 
-    /// Go to the box for a question. As long as nobody may work here, there is no box, and the user says who should.
-    pub fn ask_an_agent(&mut self, ctx: &Context) {
-        if self.workspace.is_none() {
-            return self.tell(ctx, "Open a project first. Agents work in one.");
-        }
-        self.show_agents(ctx, true);
-        if !self.can_ask() {
-            if self.agents.connected.is_empty() {
-                self.look_for_agents(ctx);
-                return self.dialog = Some(Dialog::AskWho { plan: None });
-            }
-            // Nobody answers in the conversation on show, so this starts another one.
-            self.agents.current = None;
-        }
-        self.agents.focus = true;
-    }
-
-    /// The user has chosen who works here, and can write to them right away. What should be planned starts at once.
-    pub fn work_with(&mut self, ctx: &Context, agent: Agent, plan: Option<Wish>) {
+    /// The user has chosen who works here, and the plan starts at once.
+    pub fn work_with(&mut self, ctx: &Context, agent: Agent, wish: Wish) {
         self.dialog = None;
         self.let_agent_in(ctx, agent, true);
         self.agents.chosen = self.agents.connected.iter().position(|a| *a == agent).unwrap_or(0);
-        if let Some(wish) = plan.filter(|_| !self.agents.connected.is_empty()) {
-            return self.plan_with_agent(ctx, wish);
+        if !self.agents.connected.is_empty() {
+            self.plan_with_agent(ctx, wish);
         }
-        if !self.can_ask() {
-            self.agents.current = None;
-        }
-        self.agents.focus = true;
     }
 
     pub fn offer_agents(&mut self, ctx: &Context) {

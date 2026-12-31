@@ -82,6 +82,60 @@ pub const WRITING: &str = "\
 - Show only the part that matters, in the light appearance.
 ";
 
+// ---- What agents can look up about Chevron itself
+
+/// The guide of Chevron. It is part of the program, so it always describes this version.
+const OWN: &str = include_str!("../docs/user-guide.md");
+/// So many sections answer one question.
+const ANSWERS: usize = 2;
+/// These say nothing about what somebody wants to know.
+const SMALL: [&str; 34] = [
+    "the", "and", "for", "how", "can", "you", "what", "with", "that", "this", "does", "from", "are", "use", "my", "do", "to", "in", "is", "it", "of", "on", "or", "an", "at", "as", "be", "chevron", "where", "when", "why", "which", "want", "user",
+];
+
+/// The sections of Chevron's guide, each with its heading.
+fn sections() -> Vec<(String, String)> {
+    let text = OWN.replace("\r\n", "\n");
+    text.split("\n## ").skip(1).map(|part| {
+        let (heading, body) = part.split_once('\n').unwrap_or((part, ""));
+        (heading.trim().to_owned(), body.trim().to_owned())
+    }).collect()
+}
+
+fn terms(text: &str) -> Vec<String> {
+    let words = text.split(|c: char| !c.is_alphanumeric()).map(str::to_lowercase);
+    // “projects” and “project” are the same to somebody who asks.
+    words.filter(|w| w.len() > 1 && !SMALL.contains(&w.as_str())).map(|w| if w.len() > 3 { w.trim_end_matches('s').to_owned() } else { w }).collect()
+}
+
+/// What Chevron's guide says about a question. Without one, or if nothing fits, what there is to read.
+pub fn explains(question: &str) -> String {
+    let sections = sections();
+    let asked = terms(question);
+    // A word that is everywhere says little about where to look, and the heading says the most.
+    let found: Vec<(Vec<String>, Vec<String>)> = sections.iter().map(|(heading, body)| (terms(heading), terms(body))).collect();
+    let weight = |word: &String| {
+        let places = found.iter().filter(|(heading, body)| heading.contains(word) || body.contains(word)).count();
+        if places == 0 { 0.0 } else { (1.0 + sections.len() as f32 / places as f32).ln() }
+    };
+    let mut best: Vec<(f32, usize)> = found.iter().enumerate().map(|(i, (heading, body))| {
+        let score = asked.iter().map(|word| {
+            let often = body.iter().filter(|w| *w == word).count() as f32;
+            weight(word) * (if heading.contains(word) { 3.0 } else { 0.0 } + often / (often + 2.0))
+        }).sum();
+        (score, i)
+    }).filter(|(score, _)| *score > 0.0).collect();
+    best.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let list = sections.iter().map(|(heading, _)| format!("- {heading}\n")).collect::<String>();
+    if best.is_empty() {
+        let why = if asked.is_empty() { "" } else { "The guide says nothing about that. Tell the user so, and do not guess.\n\n" };
+        return format!("{why}What Chevron's user guide explains. Ask for one of these:\n\n{list}");
+    }
+    let answer: String = best.iter().take(ANSWERS).map(|(_, i)| format!("## {}\n\n{}\n\n", sections[*i].0, sections[*i].1)).collect();
+    let keys = if cfg!(target_os = "macos") { "This computer is a Mac, so give the keys for a Mac.\n\n" } else { "This computer is not a Mac, so leave out the keys for a Mac.\n\n" };
+    format!("From Chevron's user guide. Names in bold are exactly what the user sees. {keys}{answer}Other sections:\n\n{list}")
+}
+
 /// The file that tells agents how to work in this project. `special` is what only holds for this kind of project.
 pub fn rules(name: &str, about: &str, special: &str) -> String {
     let about = if about.is_empty() { String::new() } else { format!("{about}\n\n") };
@@ -435,6 +489,8 @@ pub struct Guide {
     pages: [Option<Vec<Placed>>; 2],
     pub report: Report,
     pub pictures: HashMap<String, TextureHandle>,
+    /// The heading that a link led to, until the page has gone there.
+    pub goal: Option<String>,
     /// The picture that a file is being chosen for.
     wanted: Option<(String, String)>,
 }
@@ -621,10 +677,15 @@ impl App {
         if markdown::is_web(link) {
             return ctx.open_url(eframe::egui::OpenUrl::new_tab(link));
         }
+        let goal = markdown::part_of(link).map(str::to_owned);
+        if link.starts_with('#') {
+            self.guide.goal = goal;
+            return;
+        }
         let Some((root, file)) = self.local_root().zip(markdown::file_of(self.guide.which.file(), link)) else { return };
         match file.as_str() {
-            GUIDE => self.guide.which = Which::Guide,
-            README => self.guide.which = Which::Readme,
+            GUIDE => (self.guide.which, self.guide.goal) = (Which::Guide, goal),
+            README => (self.guide.which, self.guide.goal) = (Which::Readme, goal),
             _ if opens(&file) => self.open_at(ctx, Machine::Local.join(&root, &file), None),
             _ => self.tell(ctx, format!("{file} opens in another program")),
         }
@@ -743,6 +804,52 @@ mod tests {
         for name in steps.split("**").skip(1).step_by(2).filter(|n| !["Start R", "Start Python"].contains(n)) {
             assert!(code.contains(&format!("\"{name}\"")), "nothing on the screen is called {name:?}");
         }
+    }
+
+    /// The table has every command, with the shortcut that the screen shows here.
+    #[test]
+    fn our_own_guide_lists_every_command() {
+        for command in crate::app::Command::ALL {
+            let keys = Some(crate::view::keys(*command)).filter(|k| !k.is_empty()).unwrap_or("–".into());
+            let start = format!("| {} | ", command.label());
+            let line = OWN.lines().find(|l| l.starts_with(&start)).unwrap_or_else(|| panic!("the guide leaves out {:?}", command.label()));
+            let cells: Vec<&str> = line.trim_matches(['|', ' ']).split(" | ").collect();
+            assert_eq!(cells[if cfg!(target_os = "macos") { 2 } else { 1 }], keys, "{line}");
+        }
+    }
+
+    /// Links inside of the guide lead to its headings.
+    #[test]
+    fn the_contents_of_our_own_guide_lead_somewhere() {
+        let there: Vec<String> = markdown::read(OWN).iter().filter_map(|p| match &p.block { markdown::Block::Heading(_, words) => Some(markdown::anchor(&markdown::plain(words))), _ => None }).collect();
+        for target in markdown::targets(OWN).iter().filter(|t| t.to.starts_with('#')) {
+            assert!(there.iter().any(|t| Some(t.as_str()) == markdown::part_of(&target.to)), "no heading is called {}", target.to);
+        }
+        // Nobody can find a section that the contents leave out.
+        for (heading, _) in sections().iter().filter(|(h, _)| !["About this guide", "Contents"].contains(&h.as_str())) {
+            assert!(OWN.contains(&format!("](#{})", markdown::anchor(heading))), "the contents leave out {heading:?}");
+        }
+    }
+
+    #[test]
+    fn agents_find_the_right_part_of_our_guide() {
+        for (question, heading) in [
+            ("How do I ask an agent?", "How to ask an agent and let it change your code"),
+            ("publish my app to Posit Connect", "How to publish an app or a report"),
+            ("stop code that runs too long", "How to run code"),
+            ("work on several projects at once", "How to work on several projects at once"),
+            ("where do I put an API key or a password", "How to keep keys and passwords out of your code"),
+            ("open a terminal", "How to use a terminal"),
+            ("sort a table", "How to look at a table"),
+            ("keyboard shortcuts", "Commands and shortcuts"),
+        ] {
+            let said = explains(question);
+            let first = said.lines().find(|l| l.starts_with("## ")).unwrap_or_default();
+            assert_eq!(first, format!("## {heading}"), "{question}");
+            assert!(said.contains("Other sections:"));
+        }
+        assert!(explains("").contains("- How to run code\n") && !explains("").contains("## "));
+        assert!(explains("zeppelins").contains("do not guess"));
     }
 
     fn project(files: &[(&str, &str)]) -> (TempDir, String) {

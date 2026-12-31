@@ -18,6 +18,7 @@ many <- function(n) formatC(n, format = "d", big.mark = ",")
 # The values of a column the way a table shows them.
 shown <- function(x) {
   if (!is.null(dim(x))) return(rep("…", NROW(x)))
+  if (inherits(x, "sfc")) return(vapply(unclass(x), place, "", USE.NAMES = FALSE))
   if (is.list(x)) {
     return(vapply(x, function(v) {
       if (is.null(v)) EMPTY else if (is.atomic(v) && length(v) == 1L) shown(v) else paste0(class(v)[1L], " of ", length(v))
@@ -35,6 +36,19 @@ shown <- function(x) {
   # Not a number is a value of its own.
   out[gone & !(if (is.numeric(x)) is.nan(x) else FALSE)] <- EMPTY
   out
+}
+
+# Where something is, in few words. All of its corners would fill the screen.
+place <- function(x) {
+  kind <- class(x)[2L]
+  if (kind == "POINT") {
+    at <- unclass(x)[1:2]
+    return(if (anyNA(at)) EMPTY else paste(trimws(formatC(at, digits = 9, format = "g")), collapse = ", "))
+  }
+  corners <- function(v) if (is.list(v)) sum(vapply(v, corners, 0)) else if (is.matrix(v)) nrow(v) else 1
+  count <- corners(unclass(x))
+  words <- c(MULTIPOINT = "Points", LINESTRING = "Line", MULTILINESTRING = "Lines", POLYGON = "Area", MULTIPOLYGON = "Areas")
+  if (count == 0) EMPTY else paste0(if (kind %in% names(words)) words[[kind]] else "Shape", ", ", many(count), " points")
 }
 
 is_table <- function(x) is.data.frame(x) || (is.matrix(x) && (is.atomic(x) || is.list(x)))
@@ -138,6 +152,7 @@ names_now <- function(env) {
   waits <- tryCatch(waiting(env), error = function(e) character())
   lines <- vapply(ls(env, sorted = FALSE), function(name) {
     about <- list("value", "", "", "", character())
+    map <- FALSE
     # Reading one of these would run code.
     if (bindingIsActive(name, env)) {
       about[[2L]] <- "active binding"
@@ -146,9 +161,14 @@ names_now <- function(env) {
     } else if (eval(call("missing", as.name(name)), env)) {
       about[[2L]] <- "not given"
     } else {
-      about <- tryCatch(describe(get(name, env, inherits = FALSE)), error = function(e) about)
+      # Even getting it can fail, and the others have to appear all the same.
+      about <- tryCatch({
+        value <- get(name, env, inherits = FALSE)
+        map <- tryCatch(is.data.frame(value) && session$part("chevron_maps.R")$can_map(value), error = function(e) FALSE)
+        describe(value)
+      }, error = function(e) about)
     }
-    fields <- c(about[[1L]], name, about[[2L]], about[[3L]], substr(paste(about[[4L]], collapse = " "), 1L, 200L), paste(about[[5L]], collapse = "\x1f"))
+    fields <- c(about[[1L]], name, about[[2L]], about[[3L]], substr(paste(about[[4L]], collapse = " "), 1L, 200L), paste(about[[5L]], collapse = "\x1f"), if (map) "map" else "")
     paste(cell(fields), collapse = "\t")
   }, "")
   paste(lines, collapse = "\n")

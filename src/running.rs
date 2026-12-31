@@ -243,28 +243,32 @@ impl App {
         if let Some(w) = &self.workspace {
             return Some((w.machine.clone(), w.root.clone()));
         }
-        let doc = self.active_doc()?;
-        let path = doc.path.clone()?;
-        let folder = match &doc.machine {
+        // A map can be open without any page.
+        let map = self.maps.iter().flat_map(|m| &m.layers).find_map(|l| l.source.file()).map(|path| (Machine::Local, path.to_owned()));
+        let (machine, path) = self.active_doc().and_then(|d| Some((d.machine.clone(), d.path.clone()?))).or(map)?;
+        let folder = match &machine {
             Machine::Local => Path::new(&path).parent()?.to_string_lossy().into_owned(),
             Machine::Ssh(_) => path[..path.rfind('/')?.max(1)].to_owned(),
         };
-        Some((doc.machine.clone(), folder))
+        Some((machine, folder))
     }
 
     pub fn run_code(&mut self, ctx: &Context, language: Language, code: Code) {
         self.run_all(ctx, language, vec![code]);
     }
 
-    /// Run pieces of code one after the other.
-    fn run_all(&mut self, ctx: &Context, language: Language, codes: Vec<Code>) {
+    /// Get a session, unless there is one. If nobody knows which program to use, the user decides first, and gets
+    /// the code back afterwards.
+    fn prepare(&mut self, ctx: &Context, language: Language, codes: Vec<Code>) -> Option<Vec<Code>> {
         if self.session(language).is_none() {
             let Some((machine, folder)) = self.place() else {
-                return self.tell(ctx, format!("Open a folder to run {} code", language.name()));
+                self.tell(ctx, format!("Open a folder to run {} code", language.name()));
+                return None;
             };
             let known = self.settings.program(language, &whole(&machine, &folder));
             let Some(program) = known.filter(|p| !machine.is_local() || session::usable(Path::new(p))) else {
-                return self.find_programs(ctx, language, codes);
+                self.find_programs(ctx, language, codes);
+                return None;
             };
             let mut session = Session::new(language, program, folder, self.settings.scripts());
             if let Machine::Ssh(remote) = machine {
@@ -272,6 +276,28 @@ impl App {
             }
             self.sessions.push(session);
         }
+        Some(codes)
+    }
+
+    /// Start a program that only has to answer questions, such as R for a map.
+    pub fn wake(&mut self, ctx: &Context, language: Language) {
+        if self.prepare(ctx, language, Vec::new()).is_none() {
+            return;
+        }
+        // The keys of integrations stay on this computer.
+        let folder = self.session(language).filter(|s| s.remote.is_none()).map(|s| s.folder.clone());
+        let given = folder.map_or(Vec::new(), |folder| self.given_to(&folder));
+        let Some(session) = self.session(language).filter(|s| !s.is_open()) else { return };
+        session.given = given;
+        let later = ctx.clone();
+        if let Err(why) = session.open(move || later.request_repaint()) {
+            self.fail(ctx, why);
+        }
+    }
+
+    /// Run pieces of code one after the other.
+    fn run_all(&mut self, ctx: &Context, language: Language, codes: Vec<Code>) {
+        let Some(codes) = self.prepare(ctx, language, codes) else { return };
         self.results.shown = true;
         self.results.terminal = None;
         self.results.language = Some(language);
@@ -376,6 +402,9 @@ impl App {
         if starting.code.is_empty() {
             self.go_on_testing(ctx);
         }
+        if self.map.is_some() && starting.language == Language::R {
+            self.wake(ctx, Language::R);
+        }
         for code in starting.code {
             self.run_code(ctx, starting.language, code);
         }
@@ -409,6 +438,7 @@ impl App {
         if self.table().is_none() {
             self.table = None;
         }
+        self.close_maps();
         self.results.language = None;
         self.results.enlarged = None;
     }

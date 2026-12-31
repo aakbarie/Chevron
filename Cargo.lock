@@ -665,7 +665,6 @@ dependencies = [
  "syntect",
  "tar",
  "toml",
- "toml_edit",
  "windows-registry",
 ]
 
@@ -3500,7 +3499,6 @@ dependencies = [
  "indexmap",
  "toml_datetime",
  "toml_parser",
- "toml_writer",
  "winnow",
 ]
 

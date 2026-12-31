@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::document::file_name;
 use crate::machine::{Machine, hidden};
+use crate::maps;
 use crate::ssh::{Remote, quote};
 use crate::table::{self, Told, Variable};
 
@@ -56,17 +57,18 @@ impl Language {
         format!("{} starts again with the next run, without your variables.", self.name())
     }
 
-    /// The script that runs inside, and those that it loads to look at variables and to pause code.
-    fn scripts(self) -> [(&'static str, &'static str); 3] {
+    /// The script that runs inside, and those that it loads to look at variables, to read maps and to pause code.
+    fn scripts(self) -> &'static [(&'static str, &'static str)] {
         match self {
-            Self::Python => [
+            Self::Python => &[
                 ("chevron_session.py", include_str!("../assets/run/chevron_session.py")),
                 ("chevron_tables.py", include_str!("../assets/run/chevron_tables.py")),
                 ("chevron_debug.py", include_str!("../assets/run/chevron_debug.py")),
             ],
-            Self::R => [
+            Self::R => &[
                 ("chevron_session.R", include_str!("../assets/run/chevron_session.R")),
                 ("chevron_tables.R", include_str!("../assets/run/chevron_tables.R")),
+                ("chevron_maps.R", include_str!("../assets/run/chevron_maps.R")),
                 ("chevron_debug.R", include_str!("../assets/run/chevron_debug.R")),
             ],
         }
@@ -210,6 +212,8 @@ pub struct Session {
     pub looked: u64,
     /// Answers about tables, for whoever asked.
     pub told: Vec<Told>,
+    /// The same about maps.
+    pub mapped: Vec<maps::Told>,
 }
 
 impl Session {
@@ -233,6 +237,7 @@ impl Session {
             variables: Vec::new(),
             looked: 0,
             told: Vec::new(),
+            mapped: Vec::new(),
         }
     }
 
@@ -271,6 +276,15 @@ impl Session {
         }
         self.send_marks();
         self.advance();
+    }
+
+    /// Have the program ready, without running anything. It is only there to answer questions then.
+    pub fn open(&mut self, wake: impl Fn() + Send + Clone + 'static) -> Result<(), String> {
+        if self.link.is_none() {
+            self.link = Some(self.start(wake)?);
+            self.look("names", "", "");
+        }
+        Ok(())
     }
 
     fn start(&self, wake: impl Fn() + Send + Clone + 'static) -> Result<Link, String> {
@@ -432,6 +446,7 @@ impl Session {
                     self.looked += 1;
                 }
                 Event::Told(told) => self.told.push(told),
+                Event::Mapped(told) => self.mapped.push(told),
                 Event::Ended => {
                     let name = self.language.name();
                     self.link = None;
@@ -569,6 +584,7 @@ enum Event {
     Done(u64),
     Variables(Vec<Variable>),
     Told(Told),
+    Mapped(maps::Told),
     Paused(Paused),
     Ended,
 }
@@ -754,7 +770,8 @@ fn message(line: &str, machine: &Machine) -> Option<Event> {
         "names" => Event::Variables(table::variables(&text, unescape)),
         "paused" => Event::Paused(paused(&text)?),
         "table" | "about" | "nothing" => Event::Told(table::told(kind, &text, unescape)?),
-        "image" => Event::Output(match picture(&text, machine) {
+        "map" | "values" | "place" | "mapless" => Event::Mapped(maps::told(kind, &text, unescape, |path| fetch(path, "chevron-map-", machine))?),
+        "image" => Event::Output(match fetch(&text, "chevron-plot-", machine).and_then(|b| decode(&b).map_err(|e| e.to_string())) {
             Ok(image) => Output::Picture(Picture { image: Arc::new(image), texture: None }),
             Err(e) => Output::Error(format!("The plot could not be shown: {e}")),
         }),
@@ -782,21 +799,20 @@ fn paused(text: &str) -> Option<Paused> {
     (!frames.is_empty()).then_some(Paused { why, frames, chosen: 0 })
 }
 
-/// Read a plot, then delete the temporary file it came in.
-fn picture(path: &str, machine: &Machine) -> Result<ColorImage, String> {
-    if !file_name(path).starts_with("chevron-plot-") {
+/// Read a plot or a map, then delete the temporary file it came in.
+fn fetch(path: &str, begins: &str, machine: &Machine) -> Result<Vec<u8>, String> {
+    if !file_name(path).starts_with(begins) {
         return Err("it is not one of Chevron's temporary files".into());
     }
-    let bytes = if machine.is_local() {
+    if machine.is_local() {
         let bytes = fs::read(path).map_err(|e| e.to_string())?;
         let _ = fs::remove_file(path);
-        bytes
+        Ok(bytes)
     } else {
         let bytes = machine.read(path)?.0;
         let _ = machine.run("/", &["rm", "-f", "--", path], b"");
-        bytes
-    };
-    decode(&bytes).map_err(|e| e.to_string())
+        Ok(bytes)
+    }
 }
 
 pub fn decode(bytes: &[u8]) -> Result<ColorImage, png::DecodingError> {
@@ -1066,9 +1082,10 @@ pub mod recording {
             while let Some(Ok(request)) = requests.next() {
                 let fields: Vec<String> = request.split('\t').map(unescape).collect();
                 let id = fields[0].clone();
-                if matches!(fields[1].as_str(), "names" | "table" | "about") {
+                if matches!(fields[1].as_str(), "names" | "table" | "about" | "map" | "values" | "place") {
                     let (kind, text) = match fields[1].as_str() {
-                        "names" => ("names", include_str!("../assets/run/samples/r-variables.txt").replace("\r\n", "\n")),
+                        "names" => ("names", include_str!("../assets/run/samples/r-variables.txt").replace("\r\n", "\n") + maps::pretend::VARIABLES),
+                        kind @ ("map" | "values" | "place") => maps::pretend::answer(kind, &fields[2], &fields[4]),
                         kind => desk.answer(kind, &fields[4]),
                     };
                     if replies.write_all(format!("\u{1e}{kind} {}\n", escape(text.trim_end())).as_bytes()).is_err() {
@@ -1287,10 +1304,10 @@ mod tests {
         for file in [&own, &other] {
             fs::write(file, include_bytes!("../assets/run/samples/plot.png")).unwrap();
         }
-        let image = picture(&own.to_string_lossy(), &Machine::Local).unwrap();
+        let image = decode(&fetch(&own.to_string_lossy(), "chevron-plot-", &Machine::Local).unwrap()).unwrap();
         assert_eq!([image.width(), image.height()], [1400, 1000]);
         assert_eq!(image.pixels()[0], eframe::egui::Color32::WHITE, "the paper is white");
-        assert!(picture(&other.to_string_lossy(), &Machine::Local).is_err());
+        assert!(fetch(&other.to_string_lossy(), "chevron-plot-", &Machine::Local).is_err());
         assert!(!own.exists() && other.exists());
     }
 
@@ -1593,6 +1610,81 @@ mod tests {
         session.told.remove(0)
     }
 
+    /// What R says about a map: how many shapes there are to see, where it is, and what is wrong with it.
+    fn mapped(session: &mut Session, from: &str, name: &str) -> (usize, maps::Where, String) {
+        session.mapped.clear();
+        session.look("map", name, &format!("7\n{from}\n0"));
+        wait(session, |s| !s.mapped.is_empty());
+        match session.mapped.remove(0) {
+            maps::Told::Layer { about, .. } => {
+                let found: Vec<String> = about.findings.iter().map(|f| format!("{:?}: {}", f.level, f.say)).collect();
+                (about.drawn, about.place, found.join("\n"))
+            }
+            maps::Told::Nothing { why, .. } => panic!("{name}: {why}"),
+            _ => panic!("{name}: another answer was expected"),
+        }
+    }
+
+    /// The mistakes that people make most often with maps, and that R says nothing about.
+    #[test]
+    #[ignore = "starts the installed R, with the package sf"]
+    fn maps_with_the_installed_r() {
+        let (mut session, dir) = installed(Language::R);
+        let make = "library(sf); set.seed(4)
+            box <- st_as_sfc(st_bbox(c(xmin = -200000, ymin = -50000, xmax = 0, ymax = 100000), crs = 3310))
+            plain <- data.frame(people = 1:3)
+            areas <- st_sf(district = paste('District', 1:12), people = 1:12, geometry = st_make_grid(box, n = c(4, 3)))
+            xy <- st_coordinates(st_transform(st_sample(box, 25), 4326))
+            clinics <- data.frame(clinic = 1:25, lon = xy[, 1], lat = xy[, 2])
+            right <- st_as_sf(clinics, coords = c('lon', 'lat'), crs = 4326)
+            swapped <- st_as_sf(clinics, coords = c('lat', 'lon'), crs = 4326)
+            nowhere <- st_as_sf(clinics, coords = c('lon', 'lat'))
+            wrong <- st_as_sf(clinics, coords = c('lon', 'lat'), crs = 3310)
+            web <- st_transform(areas, 3857)
+            joined <- st_join(areas, st_transform(right, 3310))
+            mixed <- st_sf(what = c('area', 'line', 'point'), geometry = st_sfc(st_geometry(areas)[[1]], st_linestring(rbind(c(-1e5, 0), c(0, 1e5))), st_point(c(-5e4, 5e4)), crs = 3310))
+            bow <- st_sf(a = 1, geometry = st_sfc(st_polygon(list(rbind(c(0, 0), c(1e4, 1e4), c(1e4, 0), c(0, 1e4), c(0, 0)))), crs = 3310))
+            for (end in c('gpkg', 'geojson', 'shp')) st_write(st_transform(areas, if (end == 'geojson') 4326 else 3310), paste0('areas.', end), quiet = TRUE)";
+        all(&mut session, &[make]);
+        assert!(!texts(&session).concat().iter().any(|t| t.starts_with("error")), "{:?}", texts(&session));
+        known(&mut session);
+        let maps: Vec<&str> = session.variables.iter().filter(|v| v.map).map(|v| v.name.as_str()).collect();
+        assert!(maps.contains(&"areas") && maps.contains(&"right") && maps.contains(&"clinics") && !maps.contains(&"plain"), "{maps:?}");
+
+        for (name, count) in [("areas", 12), ("right", 25), ("mixed", 3)] {
+            assert_eq!(mapped(&mut session, "variable", name), (count, maps::Where::Known, String::new()));
+        }
+        for (name, place, words) in [
+            // A table with columns for longitude and latitude is enough.
+            ("clinics", maps::Where::Known, ""),
+            ("swapped", maps::Where::Nowhere, "Wrong: Latitude and longitude are swapped"),
+            ("nowhere", maps::Where::Guessed, "coordinate system"),
+            ("wrong", maps::Where::Doubted, "Wrong: Its numbers look like longitude and latitude"),
+            ("web", maps::Where::Known, "Look: Areas measured in this coordinate system come out 62% too large"),
+            ("joined", maps::Where::Known, "more than once"),
+            ("bow", maps::Where::Known, "border"),
+        ] {
+            let (_, there, found) = mapped(&mut session, "variable", name);
+            println!("{name}: {there:?}\n{found}\n");
+            assert!(found.contains(words), "{name}: {found}");
+            assert_eq!(there, place, "{name}: {found}");
+        }
+        for end in ["gpkg", "geojson", "shp"] {
+            let path = dir.0.join(format!("areas.{end}")).to_string_lossy().into_owned();
+            assert_eq!(mapped(&mut session, "file", &path).0, 12, "{end}");
+        }
+        // Nothing that says where a place is stays behind.
+        let left = std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().filter(|f| f.file_name().to_string_lossy().starts_with("chevron-map-")).count();
+        println!("{left} files of maps are in the temporary folder");
+        // The code that Chevron offers does what it says.
+        session.look("map", "swapped", "8\nvariable\n0");
+        wait(&mut session, |s| !s.mapped.is_empty());
+        let maps::Told::Layer { about, .. } = session.mapped.remove(0) else { panic!() };
+        let fix = about.findings[0].code.clone();
+        all(&mut session, &[&fix]);
+        assert_eq!(mapped(&mut session, "variable", "swapped"), (25, maps::Where::Known, String::new()));
+    }
+
     fn page(told: Told) -> (table::Head, Vec<String>) {
         let Told::Page { head, rows, .. } = told else { panic!("{told:?}") };
         (head, rows.into_iter().map(|r| r.into_iter().map(|c| c.unwrap_or("NA".into())).collect::<Vec<_>>().join(" ")).collect())
@@ -1663,6 +1755,18 @@ mod tests {
         ask(&mut session, "table", "d", "1\n0\n5\n1\n0\nä");
         assert_eq!(all(&mut session, &["identical(a, runif(1))"]).last().unwrap(), &["[1] TRUE\n"]);
         assert_eq!(all(&mut session, &["ls()"]).last().unwrap()[0].matches('"').count(), 2 * 14);
+    }
+
+    #[test]
+    #[ignore = "starts the installed R"]
+    fn a_variable_that_cannot_be_read_hides_no_others_in_the_installed_r() {
+        let (mut session, _dir) = installed(Language::R);
+        all(&mut session, &["a <- 1; delayedAssign('broken', stop('unavailable')); z <- 2"]);
+        let names = |lines: Vec<String>| lines.iter().map(|l| l.split(' ').nth(1).unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(names(known(&mut session)), ["a", "broken", "z"]);
+        // R cannot always tell which variables are still waiting to be made. Then each of them is read.
+        all(&mut session, &["try(broken, silent = TRUE)"]);
+        assert_eq!(names(known(&mut session)), ["a", "broken", "z"]);
     }
 
     #[test]

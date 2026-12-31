@@ -1,8 +1,8 @@
-//! What was agreed for an app, as files in its project: the approved requirements with their examples, which Slipway
-//! tries before a release, and those examples that agents may see, as tests.
+//! What was agreed for an app, as files in its project: the approved requirements with their examples, to check
+//! it against before a release, and those examples that agents may see, as tests.
 //!
 //! The first file also has the examples that are kept from agents. So no agent gets it, it is in no copy that tests
-//! run on, and nobody can propose a change to it. Its bytes stay as they were approved, or Slipway refuses them.
+//! run on, and nobody can propose a change to it. Its bytes stay as they were approved.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -11,15 +11,13 @@ use std::time::SystemTime;
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use toml_edit::{Array, DocumentMut, Item, value};
 
 use crate::machine::{Expect, Fault, Machine};
 use crate::requests::is_id;
 
 const FOLDER: &str = "delivery";
 const TESTS: &str = "tests/testthat";
-pub const SETTINGS: &str = "slipway.toml";
-/// Slipway takes no larger one.
+/// A larger one was not written by the rules.
 const LARGEST: u64 = 1024 * 1024;
 /// Stays in a file of tests when a later request has replaced everything in it.
 const REPLACED: &str = "# Later requests have replaced every example that was in here.\n";
@@ -50,24 +48,10 @@ pub fn seal(bytes: &[u8]) -> String {
 
 // ---- What is in a project
 
-/// What `slipway.toml` says about requests.
-#[derive(Clone, PartialEq, Debug, Default)]
-pub enum Settings {
-    /// There is no such file.
-    #[default]
-    None,
-    /// These requests are in it.
-    Lists(Vec<String>),
-    /// Slipway cannot try examples in this kind of app yet, and refuses it if it finds any.
-    Other(String),
-    Broken(String),
-}
-
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct Delivery {
     /// The requests with a file in here, each with the checksum of that file.
     pub files: BTreeMap<String, String>,
-    pub settings: Settings,
 }
 
 impl Delivery {
@@ -79,39 +63,16 @@ impl Delivery {
             // One that cannot be read is there, but it is not the right one.
             Some((id, Some(e.path()).filter(|_| small).and_then(|p| fs::read(p).ok()).map_or(String::new(), |b| seal(&b))))
         };
-        Self { files: folder.filter_map(one).collect(), settings: settings(root) }
+        Self { files: folder.filter_map(one).collect() }
     }
 }
 
 /// Changes as soon as one of the files does.
 pub fn version(root: &str) -> Vec<(String, Option<SystemTime>, u64)> {
-    let root = Path::new(root);
-    let files = fs::read_dir(root.join(FOLDER)).into_iter().flatten().flatten().map(|e| e.path());
-    let mut out: Vec<_> = files.chain([root.join(SETTINGS)]).filter_map(|p| p.metadata().ok().map(|m| (p.to_string_lossy().into_owned(), m.modified().ok(), m.len()))).collect();
+    let files = fs::read_dir(Path::new(root).join(FOLDER)).into_iter().flatten().flatten().map(|e| e.path());
+    let mut out: Vec<_> = files.filter_map(|p| p.metadata().ok().map(|m| (p.to_string_lossy().into_owned(), m.modified().ok(), m.len()))).collect();
     out.sort();
     out
-}
-
-fn settings(root: &str) -> Settings {
-    let text = match fs::read_to_string(Path::new(root).join(SETTINGS)) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Settings::None,
-        Err(e) => return Settings::Broken(e.to_string()),
-    };
-    let all = match read(&text) {
-        Ok(all) => all,
-        Err(e) => return Settings::Broken(e),
-    };
-    let mode = all.get("app").and_then(|a| a.get("mode")).and_then(Item::as_str);
-    if let Some(mode) = mode.filter(|m| !matches!(*m, "shiny" | "plumber")) {
-        return Settings::Other(mode.to_owned());
-    }
-    let listed = all.get("release").and_then(|r| r.get("requests")).and_then(Item::as_array);
-    Settings::Lists(listed.into_iter().flatten().filter_map(|id| id.as_str().map(str::to_owned)).collect())
-}
-
-fn read(text: &str) -> Result<DocumentMut, String> {
-    text.trim_start_matches('\u{feff}').parse().map_err(|e: toml_edit::TomlError| e.message().trim().to_owned())
 }
 
 // ---- Putting it there
@@ -120,7 +81,7 @@ fn read(text: &str) -> Result<DocumentMut, String> {
 #[derive(Clone, PartialEq, Debug)]
 struct Paper {
     id: String,
-    /// The file for Slipway, and its checksum from the day of the approval.
+    /// The file with every example, and its checksum from the day of the approval.
     file: String,
     seal: String,
     /// The examples that agents may see. Empty if there is none, or none that still counts.
@@ -150,12 +111,8 @@ impl Papers {
         Ok(Self { all, lost: answer["lost"].as_array().into_iter().flatten().map(words).filter(|id| is_id(id)).collect() })
     }
 
-    /// Put the files into a project. One for Slipway that is there and says something else stays, unless `again`.
+    /// Put the files into a project. An approved file that is there and says something else stays, unless `again`.
     pub fn put(&self, root: &str, again: bool) -> Result<(), String> {
-        // Slipway would refuse such an app because of the files.
-        if matches!(settings(root), Settings::Other(_)) {
-            return Ok(());
-        }
         let mut trouble = Vec::new();
         for paper in &self.all {
             let name = file_for(&paper.id);
@@ -191,36 +148,6 @@ fn write(root: &str, name: &str, text: &str, again: bool) -> Result<(), Fault> {
     };
     fs::create_dir_all(path.parent().unwrap_or(&path))?;
     Machine::Local.write(&full, text.as_bytes(), &expect).map(drop)
-}
-
-/// List requests in `slipway.toml`. Everything else in it stays as it is, with its comments.
-pub fn list(root: &str, ids: &[String]) -> Result<(), String> {
-    let path = Machine::Local.join(root, SETTINGS);
-    let problem = |e: String| format!("{SETTINGS} could not be changed: {e}");
-    let (bytes, stamp) = Machine::Local.read(&path).map_err(problem)?;
-    let text = String::from_utf8(bytes).map_err(|_| problem("it is not a text".into()))?;
-    let new = listed(&text, ids).map_err(problem)?;
-    Machine::Local.write(&path, new.as_bytes(), &Expect::Version(stamp)).map(drop).map_err(|e| match e {
-        Fault::Other(e) => problem(e),
-        _ => problem("somebody has just changed it. Try again".into()),
-    })
-}
-
-fn listed(text: &str, ids: &[String]) -> Result<String, String> {
-    let mut all = read(text)?;
-    let release = all.entry("release").or_insert_with(toml_edit::table).as_table_like_mut().ok_or("release is not a list of settings")?;
-    let requests = release.entry("requests").or_insert_with(|| value(Array::new())).as_array_mut().ok_or("release.requests is not a list")?;
-    for id in ids {
-        if !requests.iter().any(|one| one.as_str() == Some(id)) {
-            requests.push(id);
-        }
-    }
-    let mut out = all.to_string();
-    // The library only writes ends of lines in its own way.
-    if text.contains("\r\n") {
-        out = out.replace("\r\n", "\n").replace('\n', "\r\n");
-    }
-    Ok(if text.starts_with('\u{feff}') { format!("\u{feff}{out}") } else { out })
 }
 
 #[cfg(test)]
@@ -262,7 +189,7 @@ mod tests {
         first.put(&root, false).unwrap();
         assert_eq!((read(&file_for(FIRST)).as_str(), read(&tests_for(FIRST)).as_str()), (text, "test 1\n"));
         let there = Delivery::load(&root);
-        assert_eq!((there.files[FIRST].as_str(), &there.settings), (seal(text.as_bytes()).as_str(), &Settings::None));
+        assert_eq!(there.files[FIRST], seal(text.as_bytes()));
 
         // Somebody changed it, or Git did with the ends of its lines.
         let before = version(&root);
@@ -283,45 +210,5 @@ mod tests {
         }
         let lost = Papers::parse(&json!({"files": [], "lost": ["RQ-20261224-101500-3fa9", FIRST]})).unwrap().put(&root, false).unwrap_err();
         assert!(lost.contains("RQ-20261224") && !lost.contains(FIRST), "{lost}");
-    }
-
-    #[test]
-    fn slipway_gets_nothing_that_it_would_refuse() {
-        let dir = TempDir::new();
-        let root = dir.0.to_string_lossy().into_owned();
-        let says = |text: &str| {
-            fs::write(dir.0.join(SETTINGS), text).unwrap();
-            Delivery::load(&root).settings
-        };
-        assert_eq!(says("[app]\nname = 'a'\nmode = 'python'\n"), Settings::Other("python".into()));
-        papers(json!([paper(FIRST, "{}", "x")])).put(&root, false).unwrap();
-        assert!(Delivery::load(&root).files.is_empty() && !dir.0.join("tests").exists());
-        assert!(matches!(says("[app\n"), Settings::Broken(_)));
-        assert_eq!(says("[app]\nname = 'a'\nmode = 'plumber'\n"), Settings::Lists(vec![]));
-        assert_eq!(says(&format!("[app]\nmode = 'shiny'\n[release]\nrequests = ['{FIRST}']\n")), Settings::Lists(vec![FIRST.into()]));
-    }
-
-    #[test]
-    fn a_request_is_listed_and_the_rest_stays() {
-        let both = [FIRST.to_owned(), SECOND.to_owned()];
-        let app = "# Our app\n[app]\nname = \"pay\"   # its address\nmode = \"shiny\"\n";
-        for (before, after) in [
-            (app.to_owned(), format!("{app}\n[release]\nrequests = [\"{FIRST}\", \"{SECOND}\"]\n")),
-            (format!("{app}\n[release]\napproval = true  # always\n\n[run]\ncpus = 1.5\n"), format!("{app}\n[release]\napproval = true  # always\nrequests = [\"{FIRST}\", \"{SECOND}\"]\n\n[run]\ncpus = 1.5\n")),
-            (format!("[release]\nrequests = ['{FIRST}'] # so far\n{app}"), format!("[release]\nrequests = ['{FIRST}', \"{SECOND}\"] # so far\n{app}")),
-        ] {
-            assert_eq!(listed(&before, &both).unwrap(), after);
-            assert_eq!(listed(&after, &both).unwrap(), after, "it is there already");
-            let windows = |text: &str| format!("\u{feff}{}", text.replace('\n', "\r\n"));
-            assert_eq!(listed(&windows(&before), &both).unwrap(), windows(&after));
-        }
-        assert!(listed("release = 1", &both).is_err() && listed("[release]\nrequests = 1", &both).is_err() && listed("[", &both).is_err());
-
-        let dir = TempDir::new();
-        let root = dir.0.to_string_lossy().into_owned();
-        assert!(list(&root, &both).is_err(), "there is no such file, and none is made");
-        fs::write(dir.0.join(SETTINGS), app).unwrap();
-        list(&root, &both).unwrap();
-        assert_eq!(Delivery::load(&root).settings, Settings::Lists(both.into()));
     }
 }

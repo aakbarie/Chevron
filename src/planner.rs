@@ -77,7 +77,7 @@ impl App {
         };
         let Some(agent) = self.agent_at_hand() else {
             self.look_for_agents(ctx);
-            return self.dialog = Some(Dialog::AskWho { plan: Some(wish) });
+            return self.dialog = Some(Dialog::AskWho { plan: wish });
         };
         let planners = &mut self.planning.planners;
         if planners.iter().any(|p| p.is_busy() && p.wish.part == wish.part) {

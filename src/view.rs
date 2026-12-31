@@ -37,6 +37,7 @@ use crate::errand_view;
 use crate::explorer_view::{self, how_large};
 use crate::fx::{self, Ring};
 use crate::machine::Machine;
+use crate::map_view;
 use crate::project::{self, Draft};
 use crate::results;
 use crate::rooms_view;
@@ -133,7 +134,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         agent_view::panel(app, ui);
     }
     status(app, ui);
-    if in_folder || !app.docs.is_empty() || app.memory.shown || app.exploring || app.overview.shown || app.requests.shown || app.integrations.shown || app.search.shown || app.past.shown || !app.tables.is_empty() {
+    if in_folder || !app.docs.is_empty() || app.memory.shown || app.exploring || app.overview.shown || app.requests.shown || app.integrations.shown || app.search.shown || app.past.shown || !app.tables.is_empty() || !app.maps.is_empty() {
         top(app, ui, show_files, show_agents);
     }
     if app.results_shown() {
@@ -153,6 +154,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         () if app.memory.shown => memory_view::page(app, ui),
         () if app.exploring => explorer_view::page(app, ui),
         () if app.table.is_some() => table_view::page(app, ui),
+        () if app.map.is_some() => map_view::page(app, ui),
         () if !app.docs.is_empty() => work_area(app, ui),
         () if in_folder => choose_a_file(ui),
         () => welcome(app, ui),
@@ -514,16 +516,17 @@ fn tabs(app: &mut App, ui: &mut Ui) {
                     tab.on_hover_text(doc.machine.host().map_or(path.clone(), |host| format!("{path}\non {host}")));
                 }
             }
-            for table in &app.tables {
-                let active = app.table == Some(table.id);
-                let (tab, close) = tab(ui, look, table.title(), active, false);
-                if active && theme::changed(ui.ctx(), "tab in view", (table.id, room)) {
+            let tables = app.tables.iter().map(|t| (t.id, t.title(), app.table));
+            for (id, title, shown) in tables.chain(app.maps.iter().map(|m| (m.id, m.title(), app.map))) {
+                let active = shown == Some(id);
+                let (tab, close) = tab(ui, look, title, active, false);
+                if active && theme::changed(ui.ctx(), "tab in view", (id, room)) {
                     ui.scroll_to_rect(tab.rect, None);
                 }
                 if close.clicked() || tab.middle_clicked() {
-                    closed = Some(table.id);
+                    closed = Some(id);
                 } else if tab.clicked() {
-                    chosen = Some(table.id);
+                    chosen = Some(id);
                 }
             }
         });
@@ -532,13 +535,16 @@ fn tabs(app: &mut App, ui: &mut Ui) {
         app.back();
     }
     let is_table = |app: &App, id: u64| app.tables.iter().any(|t| t.id == id);
+    let is_map = |app: &App, id: u64| app.maps.iter().any(|m| m.id == id);
     match chosen {
         Some(id) if is_table(app, id) => app.show_table(id),
+        Some(id) if is_map(app, id) => app.show_map(id),
         Some(id) => app.show(id),
         None => {}
     }
     match closed {
         Some(id) if is_table(app, id) => app.close_table(id),
+        Some(id) if is_map(app, id) => app.close_map(id),
         Some(id) => app.close(id),
         None => {}
     }

@@ -4,7 +4,7 @@ A code editor written in Rust, designed for working with AI agents. Files are on
 
 ![A change that an agent proposes, with its reason, the tests that pass with it, and buttons to accept or reject it](docs/images/review.png)
 
-The [user guide](docs/user-guide.md) shows how to use it, step by step and with pictures. This page has the details.
+The [user guide](docs/user-guide.md) explains every page, step by step and with pictures, for people who don't write software for a living. Agents in Chevron can look things up in it. This page has the details.
 
 Type does most of the work: Garamond for titles and prose, Inter for the interface, Geist Mono for code. Keywords are set in a heavier weight instead of a colour, and Markdown is set like a page. Light and dark follow the system.
 
@@ -19,7 +19,18 @@ cargo run --release
 cargo run --release -- path/to/folder
 ```
 
-**Windows:** the project is set up for Rust's GNU toolchain, which needs no administrator rights. It needs `dlltool.exe` on the PATH: run `rustup component add llvm-tools`, then copy `llvm-ar.exe` from the toolchain to `%USERPROFILE%\.cargo\bin\dlltool.exe`.
+**Windows:** `scripts\windows.ps1` runs the tests and builds `target\windows\Chevron.exe`. With `install`, it also copies Chevron into the folder `Chevron` in your home folder and adds it to the Start menu. Windows runs no scripts unless it is told to:
+
+```
+powershell -ExecutionPolicy Bypass -File scripts\windows.ps1 install
+```
+
+- It needs Rust, and nothing that asks for administrator rights. If you have Microsoft's C++ tools, Rust's usual setup works as it is.
+- Without those tools, use Rust's GNU toolchain (`rustup default stable-x86_64-pc-windows-gnu`). It needs `dlltool.exe` on the PATH: run `rustup component add llvm-tools`, then copy `llvm-ar.exe` from the toolchain to `%USERPROFILE%\.cargo\bin\dlltool.exe`.
+- **Without Rust:** GitHub builds the program for every pull request and every change of `main`. Sign in to GitHub, open the newest run of **Windows** under **Actions**, and download `chevron-windows`. Put `Chevron.exe` in a folder of its own, because it keeps your projects beside itself.
+- `Chevron.exe` works by itself and needs no other package. No company has signed it, so Windows may warn about it the first time.
+
+**How far this is tested on Windows:** Chevron was made there first, and its first versions were used there. What came later was written on a Mac, such as requests, several projects at once and the split screen. Their tests pass on Windows on GitHub, but nobody has used them there yet.
 
 **Mac:** `scripts/mac.sh` runs the tests and builds `target/mac/Chevron.app`. `scripts/mac.sh install` also copies it to the `Applications` folder in your home folder. It needs Rust and Apple's command line tools (`xcode-select --install`).
 
@@ -199,6 +210,36 @@ The list beside the results shows what your session holds: tables first, then va
 
 Tables can't be changed here, only looked at. Agents never see variables or tables.
 
+## Maps
+
+![An invented island with districts in five shades of blue and clinics as dots](docs/images/map.png)
+
+Files that end with `.geojson`, `.gpkg` or `.shp` open as a map. So does a table in R that knows where its rows are, with **Map** at its top: an `sf` table, or one with number columns called `lon` and `lat`. Chevron reads them with the R package `sf`, which has to be installed. Python has no maps here yet.
+
+- **Add Layer…** puts another file of the project or another table of R on the same map. Each layer has a switch, and can have areas, lines and points at once.
+- **Shade by a column…** gives numbers five classes with about the same number of places in each. Words get up to three colours, and all others share a gray one.
+- A click on a place shows its row, and **Show in Table** leads there. Everything works with the keyboard: arrows, plus, minus, 0 for everything, and Enter for the place in the middle.
+- The first layer decides how the Earth is laid flat. Areas keep their true proportions, unless nothing says where on Earth they are.
+- Of more than 100,000 shapes, some are left out evenly, and the page says so.
+
+**Chevron looks for the mistakes that R doesn't mention**, and shows code that helps:
+
+| In one layer | In two layers |
+|---|---|
+| No coordinate system, or one that doesn't fit the numbers | No place in common |
+| Latitude and longitude swapped | Points that lie in none of the areas |
+| Areas that come out too large or too small, as in the projection of web maps | Different coordinate systems |
+| Places outside of the area that a coordinate system is made for, or at 0, 0 | |
+| Borders that cross themselves | |
+| The same shape in several rows, as after a join | |
+| Names of columns that a shapefile has cut | |
+
+Nothing about a map leaves the computer. R writes the shapes into a temporary file, which Chevron deletes as soon as it has read it. There are no streets behind the map, because a server would then know where you are looking. Agents get the coordinate systems, the names of the columns and what Chevron found, but no coordinates, values or distances.
+
+**What it can't do:** draw or change borders, look up addresses, show satellite pictures, or make a map for print.
+
+**How far this is tested:** the window is tested with recorded answers of R, made from an invented island with `assets/run/samples/maps.R`. `cargo test -- --ignored maps_with_the_installed_r` makes these mistakes on purpose in the real R, and passed on a Mac with sf 1.1-3. Maps have not been tried on Windows, or in a folder on a server, where files with more than 5 MB of shapes can't be read.
+
 ## Finding mistakes step by step
 
 Click beside a line number, or press F9, to set a breakpoint. **F5** runs the file and pauses there. While it is paused, you see the variables of that function, and the prompt runs code as if it stood in it.
@@ -257,7 +298,7 @@ A terminal does not get your keys from [Integrations](#integrations), because an
 - R and Python run on the server, next to the data, and you see results, plots, variables and tables here. Chevron asks before it starts a program there. Your keys from Integrations stay on this computer.
 - A new terminal is one on the server.
 
-Nothing is installed on the server. To run code, Chevron puts three small scripts into `~/.cache/chevron/run` there.
+Nothing is installed on the server. To run code, Chevron puts three small scripts for Python, or four for R, into `~/.cache/chevron/run` there.
 
 **Stay connected.** **Connect Servers…** in the menu with the three dots has a switch for each server. While it is on:
 
@@ -280,7 +321,7 @@ Agents can work in the window, you can start them elsewhere on this computer, or
 
 GitHub Copilot and Claude Code can work here. They have to be installed, and they use your own account.
 
-1. Press Ctrl+L, or choose **Ask an Agent…**. The first time, Chevron asks who should answer, and shows the program that it will start. To change that later, choose **Connect Agents…**.
+1. Choose **Connect Agents…** and switch one on under **In this window**. The sheet shows the program that Chevron will start. **Ask an Agent…** (Ctrl+L) opens the same sheet if none is switched on yet.
 2. Write what you want in the agents' column and press Enter. The agent also learns which file is open and which lines you selected. The column shows what it is told, what it does and what it says.
 3. Press Ctrl+R to review what it proposes.
 
@@ -311,6 +352,8 @@ Chevron is a server for the Model Context Protocol (MCP), so agents in a termina
 2. Start the agent in the folder of a project, and tell it to use Chevron.
 3. What it proposes appears in the agents' column, with its reasons. Press Ctrl+R to review it. If Chevron is closed, proposals wait until you open it.
 
+**Connect** does not bring an agent into the window: you talk to it where you started it. The agents' column then calls it “Connected elsewhere”.
+
 ### On a server
 
 An agent that runs on a server all the time can take a task from the board, if it speaks A2A, the common protocol between agents.
@@ -337,7 +380,9 @@ This has been tried with a pretend agent only, not with one on a real server.
 | `read_board`, `propose_plan` | See the project's board, and propose milestones, epics and tasks |
 | `take_task`, `update_task` | Work on a task from the board, and say how it is going |
 | `propose_edit`, `propose_file`, `propose_note` | Propose a change or a note |
+| `check_maps` | See the coordinate systems and columns of your open maps, and what Chevron found wrong. No coordinates and no values. |
 | `check_guide` | See what the README and the user guide still need, and how to write them |
+| `how_to_use_chevron` | Look up in Chevron's own user guide how something is done, so that you can ask an agent about Chevron itself |
 | `check_proposals` | See what you decided, and wait for it |
 
 These tools don't write to your files, with one exception: an agent keeps its own task on the board up to date. `App::decide` in `src/agent.rs` is the only way a proposed change can be saved, and only you can start it:
@@ -385,7 +430,9 @@ Any other agent that speaks MCP can start `chevron mcp <folder>`. Without a fold
 
 **Requests** (Ctrl+Shift+R) is where work begins. Somebody describes a problem, requirements are drafted from that, the business owner decides about each one, and what is approved becomes tasks on a [board](#board).
 
-The questions and the rules for drafting and approving are not part of Chevron. They are written in R, in the folder of [req_auto](https://github.com/aakbarie/req_auto). Its app for the browser goes on working, and both use the same requests. The first time, choose that folder and the R that runs it. Chevron starts nothing in it before you agree.
+The questions and the rules for drafting and approving are not part of Chevron, because every organization has its own. They are written in R, in a folder that you choose the first time, together with the R that runs it. Chevron starts nothing in it before you agree. Without such a folder, only this page has nothing to show.
+
+**What the folder needs:** the questions in `config`, and the rules in `R`, with at least `instrument.R`, `storage.R`, `review.R` and `plan.R`. [chevron_requests.R](assets/run/chevron_requests.R) shows which functions Chevron calls. One of them reads the settings, and its name ends in `_config`. Keys in your environment variables are not passed on. If your model needs one, put it into an `.Renviron` file, which R reads by itself.
 
 1. **Ask.** There is one question on each page. **Finish Later** keeps what you wrote on this computer.
 2. **Draft.** A model on this computer writes the requirements. Without one, fixed rules do, and the page says so.
@@ -398,13 +445,12 @@ The questions and the rules for drafting and approving are not part of Chevron. 
 
 | File | For | What is in it |
 | --- | --- | --- |
-| `delivery/<request>.json` | Slipway, which checks the app before a release | The approved requirements with all checks, byte for byte as they were approved |
+| `delivery/<request>.json` | Whoever checks the app before a release, or a program that does | The approved requirements with all checks, byte for byte as they were approved |
 | `tests/testthat/test-agreed-<request>.R` | Agents and developers | The examples that agents may see, as tests |
 
 - If the request changes earlier ones, their files come along, because their checks still count. Examples that no longer count leave the tests.
-- The page of the request says whether the approved file is there and unchanged, and can put it back. If the project has a `slipway.toml`, **List It for Slipway** adds the request to it and leaves the rest as it is. Do that only if your Slipway knows the setting `requests`: an older one refuses the app because of it.
-- Slipway checks only Shiny and Plumber apps in this way. If `slipway.toml` names another kind of app, Chevron leaves the files out, because Slipway would refuse the app.
-- An older req_auto has no such file. Then only the tasks go into the project.
+- The page of the request says whether the approved file is there and unchanged, and can put it back. Chevron doesn't check the app against it.
+- If your rules write no such file, only the tasks go into the project.
 
 **What is approved stays as it is.** To change something, press **Ask for a Change**. That is a new request, which names the old one.
 
@@ -417,19 +463,19 @@ The questions and the rules for drafting and approving are not part of Chevron. 
 - An approval is refused if a requirement has no check, if it quotes or names the person who asked, or if an example contradicts one that still counts. The reason stays on the page.
 - If somebody else changes a requirement while you work on it, Chevron keeps what you wrote and asks which of the two you want.
 
-An older req_auto has no checks. Then the page only shows what was drafted.
+If your rules have no checks, the page only shows what was drafted.
 
-**What agents see:** the name, the tasks, the approved and rejected requirements with their notes, and the open questions. They don't get the request itself, or an example that is meant to stay hidden from them. No agent in Chevron can read `delivery/<request>.json`, no test that Chevron starts for an agent gets a copy of it, and proposals to change it or the agreed tests are refused. Chevron leaves out a summary, a rejected requirement, a note or a question that quotes or names the person who asked. An approved requirement stays word for word, though. With an older req_auto, nothing stops you from approving one that quotes somebody, so reword it before you approve.
+**What agents see:** the name, the tasks, the approved and rejected requirements with their notes, and the open questions. They don't get the request itself, or an example that is meant to stay hidden from them. No agent in Chevron can read `delivery/<request>.json`, no test that Chevron starts for an agent gets a copy of it, and proposals to change it or the agreed tests are refused. Chevron leaves out a summary, a rejected requirement, a note or a question that quotes or names the person who asked. An approved requirement stays word for word, though. If your rules don't refuse one that quotes somebody, reword it before you approve.
 
 **Limits:**
 
 - Names are typed and not checked. On one computer, one person could ask and approve under two names.
 - The rules run with your rights, like any other R code. Chevron doesn't let them use a model on another computer, but it can't see what else the code in that folder does.
 - Hidden examples are hidden by Chevron, and not by the file. An agent that works in a terminal can open it like any other file. So could a test that an agent wrote, because tests run with your rights. Look at what new tests read before you run them.
-- There is no lock on the files. If the browser and Chevron save the same request within the same moment, the later one wins.
-- Requests are files in the data folder of req_auto. Chevron doesn't send them to anyone and doesn't make copies.
+- There is no lock on the files. If two people or programs save the same request within the same moment, the later one wins.
+- Requests are files in the data folder that the rules name. Chevron doesn't send them to anyone and doesn't make copies.
 
-**How far this is tested:** with the R rules of req_auto on macOS 27, also those with checks, and with made-up requests. The real rules read typed checks, and find the same earlier ones as Chevron. Slipway's own code read the files of such a request and accepted them, but no app has gone through a whole release with them yet. One of them was drafted and planned by a 9B model on the same Mac, which took about two and a half minutes. Nobody has used it for a real request yet, and it has not been tried on Windows or Linux.
+**How far this is tested:** with the R rules of one organization on macOS 27, also those with checks, and with made-up requests. These rules read typed checks, and find the same earlier ones as Chevron. One of the requests was drafted and planned by a 9B model on the same Mac, which took about two and a half minutes. Nobody has used it for a real request yet, and it has not been tried on Windows or Linux.
 
 ## Board
 
@@ -592,7 +638,7 @@ The page **App** (Ctrl+Shift+A) is there for every project with a `Cargo.toml` i
 
 **What it can't do yet:** there is no debugger for Rust, and no session that runs single lines. Projects on a server have no such page.
 
-**How far this is tested:** with the installed Rust 1.100 on Windows, from a new project to the program for others. Not yet on Linux or a Mac.
+**How far this is tested:** with the installed Rust 1.100 on Windows, from a new project to the program for others. On Linux and on a Mac with Apple silicon, automatic tests make a new project, check it and run it.
 
 ## Scientific apps
 
@@ -649,6 +695,8 @@ Every project has both. The README is for people who work on it, and the user gu
 3. Check that the picture shows made-up data only, and press **Add to Guide**.
 
 **For people without Chevron**, **Save as Web Page…** makes one file with all pictures in it. It opens in every browser and loads nothing from the network.
+
+**A list of contents** can link to sections, such as `[How to run code](#how-to-run-code)`. The names are those that GitHub uses, and the links work on the page, in the web page and on GitHub.
 
 **For a project that you have already**, press **Start the Guide**. Files that exist stay as they are.
 
@@ -764,7 +812,7 @@ Chevron finds all of this in the folders of R and Python, and starts neither. It
 
 What you learn in one project helps with the next. Chevron reads your projects and your notes. When you give an agent a task, it adds the few passages that fit. It is off until you turn it on.
 
-**Notes** are ordinary Markdown files in one folder, which can be an Obsidian vault or notes saved from Nevisel.
+**Notes** are ordinary Markdown files in one folder, which can be an Obsidian vault.
 
 - `[[Name]]` links to another note or to a project. Type `[[` to choose from a list.
 - `#tag` groups notes. Opening a tag shows its notes.
@@ -811,7 +859,7 @@ The conversation lists all of it under "Shared from Memory Alpha", and each pass
 | Regression | `cargo test --workspace` | Clicks and types in the real interface, then checks the screen and the files on disk. Also tests the data library. |
 | UAT | see below | Photographs every screen of the real app into `uat/`, for a person to review |
 
-On Windows, set `CHEVRON_SHOTS` to the full path of an existing folder, then run `cargo run --features shot`. On a Mac, run `scripts/mac.sh uat`, and on Linux `scripts/linux.sh uat`.
+On Windows, run `scripts\windows.ps1 uat`, on a Mac `scripts/mac.sh uat`, and on Linux `scripts/linux.sh uat`. To put the pictures somewhere else, set `CHEVRON_SHOTS` to the full path of an existing folder and run `cargo run --features shot`.
 
 `scripts/test-agents.sh` checks the connection with the agents on this computer. It doesn't change your settings for them. On a Mac it stops at VS Code, which keeps its list of servers in a place that the script can't replace.
 
@@ -821,9 +869,11 @@ The Git tests need Git. They use settings and folders of their own, and no netwo
 
 Tests that start real programs, such as R, Python or a shell, are left out of a plain `cargo test`, because security software may report them. `cargo test -- --ignored with_the_installed` runs them. The two with `with_the_installed_ssh` in their names need a `cargo build` before them. They make a key in an empty folder and look for a server that can't exist.
 
-`cargo test the_real_rules -- --ignored` takes a request through the rules of req_auto, which has to be in the folder beside Chevron. It works on a copy, and never touches real requests.
+`cargo test the_real_rules -- --ignored` takes a request through your own rules. Set `CHEVRON_TEST_RULES` to their folder first. It works on a copy, and never touches real requests.
 
 `CHEVRON_FIRST=40` starts the pictures at scene 40, which is where Memory Alpha begins. Its projects are made up, and are written to `target/uat-demo/`. `CHEVRON_LAST=38` stops after scene 38.
+
+`scripts/guide-pictures.sh` copies the pictures of Chevron's own user guide from there into `docs/images`. The last scenes, from `Y0` on, exist only for the guide. Take them by themselves afterwards, with `CHEVRON_FIRST=Y0`, and those of the page **App** with `CHEVRON_FIRST=S0` and `CHEVRON_LAST=T2`. Otherwise something from the scenes before is still on the screen.
 
 ## When Chevron uses the network
 

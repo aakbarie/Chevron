@@ -6,6 +6,7 @@ use eframe::egui::{
 };
 
 use crate::app::App;
+use crate::maps;
 use crate::session::Language;
 use crate::table::{Head, Sort, Source, Viewer, many};
 use crate::theme::{self, Icon, Look, describe};
@@ -28,10 +29,16 @@ pub fn page(app: &mut App, ui: &mut Ui) {
     let running = app.sessions.iter().find(|s| s.busy()).map(|s| s.language);
     let area = ui.available_rect_before_wrap();
     let Some(viewer) = app.table() else { return };
+    let map = match &viewer.source {
+        Source::Variable { language: Language::R, name } => Some(maps::Source::Variable(name.clone())),
+        _ => None,
+    };
+    let map = map.filter(|m| app.is_known(m));
+    let Some(viewer) = app.table() else { return };
     let waits = matches!(viewer.source, Source::Variable { language, .. } if running == Some(language));
     let side: f32 = if area.width() < 760.0 { 16.0 } else { 26.0 };
     let (head, body) = area.split_top_bottom_at_y((area.top() + TITLE).min(area.bottom()));
-    top(viewer, ui, look, head.shrink2(vec2(side.min(area.width() / 2.0), 0.0)), waits, &mut actions);
+    top(viewer, ui, look, head.shrink2(vec2(side.min(area.width() / 2.0), 0.0)), waits, map, &mut actions);
     match (&viewer.head, &viewer.trouble) {
         (Some(_), _) => grid(viewer, ui, look, body, free),
         (None, trouble) => {
@@ -59,7 +66,7 @@ pub fn page(app: &mut App, ui: &mut Ui) {
     }
 }
 
-fn top(viewer: &mut Viewer, ui: &mut Ui, look: &Look, rect: Rect, waits: bool, actions: &mut Vec<Action>) {
+fn top(viewer: &mut Viewer, ui: &mut Ui, look: &Look, rect: Rect, waits: bool, map: Option<maps::Source>, actions: &mut Vec<Action>) {
     let mut right = row(ui, rect.with_min_y(rect.top() + 14.0).with_max_y(rect.bottom() - 16.0), Layout::right_to_left(Align::Center));
     let (field, _) = right.allocate_exact_size(vec2((rect.width() * 0.4).clamp(90.0, 230.0), 32.0), Sense::hover());
     right.painter().rect_filled(field, 9.0, look.side);
@@ -81,6 +88,12 @@ fn top(viewer: &mut Viewer, ui: &mut Ui, look: &Look, rect: Rect, waits: bool, a
         if quiet(&mut right, look, "Open as Text").clicked() {
             let path = path.clone();
             actions.push(Box::new(move |app, ctx| app.open_as_text(ctx, path)));
+        }
+    }
+    if let Some(map) = map {
+        right.add_space(6.0);
+        if quiet(&mut right, look, "Map").on_hover_text("Show where the rows are").clicked() {
+            actions.push(Box::new(move |app, ctx| app.open_map(ctx, map)));
         }
     }
     let width = right.min_rect().left() - rect.left() - 14.0;

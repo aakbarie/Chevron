@@ -25,6 +25,7 @@ use crate::explorer::name_of;
 use crate::guide;
 use crate::machine::Machine;
 use crate::history::History;
+use crate::maps;
 use crate::mail::{Answer, Letter, Mailbox, What};
 use crate::memory::{self, Index, same_path};
 use crate::recall::open_places;
@@ -238,7 +239,8 @@ impl Server {
              - If the user asks for more than one change can hold, and the board has no tasks for it, send the milestones, epics and tasks with propose_plan first. The user accepts them, and then you start with the first task.\n\
              - A task comes with earlier proposals for it. Do not propose again what the user rejected, unless they ask.\n\
              - The specification of an epic comes with its tasks. Build what it says, and nothing it leaves out. Ask the user about what is still open, and propose a change to the page if it turns out wrong.\n\
-             - search_memory finds what the user's other projects and notes know. Look there before solving something from scratch.",
+             - search_memory finds what the user's other projects and notes know. Look there before solving something from scratch.\n\
+             - how_to_use_chevron explains Chevron itself, from its user guide. Look there when the user asks how to do something in Chevron, and do not guess.",
             self.name(),
             guide::IN_SHORT,
         )
@@ -268,6 +270,8 @@ impl Server {
             "update_task" => &|| self.update_task(&to, given),
             "check_proposals" => &|| self.check_proposals(&to, given),
             "check_guide" => &|| self.check_guide(&to),
+            "how_to_use_chevron" => &|| self.how_to_use_chevron(&to, given),
+            "check_maps" => &|| self.check_maps(&to),
             _ => return None,
         };
         if let Some(why) = &self.trouble {
@@ -599,6 +603,21 @@ impl Server {
         Ok(vec![self.send(to, vec!["Remarks about the README and the guide".into()], &found)?, self.send(to, vec![from.unwrap_or("How to write a guide").into()], &rules)?])
     }
 
+    /// What Chevron's own guide says, so that nobody has to guess where something is.
+    fn how_to_use_chevron(&self, to: &To, given: &Value) -> Said {
+        let question = given["question"].as_str().unwrap_or("");
+        Ok(vec![self.send(to, vec!["Chevron's user guide".into()], &guide::explains(question))?])
+    }
+
+    /// What is wrong with the maps that the user has open. Nothing in it says where anything is.
+    fn check_maps(&self, to: &To) -> Said {
+        let Some(summary) = maps::Summary::read(&self.mailbox.folder, &self.root) else {
+            return Ok(vec!["No map of this project is open in Chevron. The user can open a file that ends with .gpkg, .shp or .geojson, or press Map above a table from R.".into()]);
+        };
+        let text = self.send(to, vec!["What is wrong with the open maps".into()], &summary.text())?;
+        Ok(vec![cut(text), "Coordinates and values are never available, by design. The code is for R, and each piece changes or checks a copy in the user's session, not the file.".into()])
+    }
+
     fn check_proposals(&self, to: &To, given: &Value) -> Said {
         let until = Instant::now() + Duration::from_secs(number(given, "wait_seconds", 0)?.min(45) as u64);
         let letters = loop {
@@ -789,6 +808,9 @@ fn tools() -> Value {
         tool("check_proposals", "Check Proposals", "See what the user decided about your proposals in this project, and whether the code can be read and passes the tests, as far as Chevron has checked that. Messages of tests can hold data, so only their names are here: ask the user for more.", true,
             json!({ "wait_seconds": count("Wait up to this long for a decision, at most 45", 0) }), &[]),
         tool("check_guide", "Check README and Guide", "See what is missing or broken in README.md and docs/user-guide.md, which code is newer than the guide, and how to write both. Your own waiting proposals count as if they were accepted. Use it before you say that a change is finished.", true, json!({}), &[]),
+        tool("how_to_use_chevron", "Look Up How to Use Chevron", "Read what Chevron's own user guide says about a question, with the steps and the exact names on the screen. Use it when the user asks how to do something in Chevron, where something is, or what a message means. Without a question, it lists the sections.", true,
+            json!({ "question": words("What the user wants to do or know, such as: publish a report") }), &[]),
+        tool("check_maps", "Check Maps", "See the maps that the user has open in Chevron: the coordinate system and the columns of each layer, and what Chevron found wrong, such as swapped coordinates, a wrong coordinate system, broken borders, or layers that do not meet, with R code that helps. Use it before and after you write code that matches or measures places. You get no coordinates and no values.", true, json!({}), &[]),
     ])
 }
 
@@ -920,7 +942,7 @@ mod tests {
             // Everything that is on offer is there, and says what is missing.
             assert!(desk.server.call("Test", tool["name"].as_str().unwrap(), &json!({})).is_some());
         }
-        assert_eq!(tools.len(), 14);
+        assert_eq!(tools.len(), 16);
         assert_eq!([&answers[3], &answers[4], &answers[5]].map(|a| a["error"]["code"].as_i64().unwrap()), [-32601, -32700, -32600]);
         assert_eq!(*desk.server.client.lock().unwrap(), "Claude Code");
         assert_eq!(desk.one(hello("1999-01-01"))["result"]["protocolVersion"], "2025-11-25");
@@ -932,7 +954,7 @@ mod tests {
         let answer = desk.one(modern(1, "server/discover", MODERN, json!({})));
         assert_eq!(answer["result"]["resultType"], "complete");
         assert_eq!(answer["result"]["supportedVersions"][0], MODERN);
-        assert_eq!(desk.one(modern(1, "tools/list", MODERN, json!({})))["result"]["tools"].as_array().unwrap().len(), 14);
+        assert_eq!(desk.one(modern(1, "tools/list", MODERN, json!({})))["result"]["tools"].as_array().unwrap().len(), 16);
         let answer = desk.one(modern(1, "tools/list", "2030-01-01", json!({})));
         assert_eq!((&answer["error"]["code"], &answer["error"]["data"]["requested"]), (&json!(-32022), &json!("2030-01-01")));
         let mut incomplete = modern(1, "tools/list", MODERN, json!({}));
@@ -1086,6 +1108,33 @@ mod tests {
         fs::write(desk.dir.0.join("Flu/AGENTS.md"), "# Rules\n\nWrite docs/user-guide.md in Dutch.\n").unwrap();
         let said = check();
         assert!(said.contains("How to do it, from AGENTS.md:") && said.contains("in Dutch") && !said.contains("made-up data"), "{said}");
+    }
+
+    #[test]
+    fn an_agent_can_look_up_how_chevron_works() {
+        let desk = Desk::new();
+        let ask = |arguments: Value| desk.tool("how_to_use_chevron", arguments).unwrap().concat();
+        assert!(ask(json!({})).contains("- How to run code"));
+        let said = ask(json!({ "question": "How do I accept a change from an agent?" }));
+        assert!(said.contains("**Accept**") && said.contains("### Review a change") && said.len() < MAX_ANSWER, "{said}");
+    }
+
+    #[test]
+    fn an_agent_can_ask_what_is_wrong_with_the_maps() {
+        let desk = Desk::new();
+        let ask = || desk.tool("check_maps", json!({})).unwrap().concat();
+        assert!(ask().starts_with("No map of this project is open"));
+        let finding = |say: &str| maps::Finding { level: maps::Level::Wrong, say: say.into(), code: "clinics <- sf::st_transform(clinics, 32610)".into() };
+        let layer = maps::LayerSummary { name: "clinics".into(), what: "a variable in R, 25 points".into(), system: "None".into(), columns: vec![("beds".into(), true)], findings: vec![finding("Nobody can tell where it belongs.")] };
+        let summary = maps::Summary { root: desk.server.root.clone(), when: 1_800_000_000, layers: vec![layer], together: Vec::new() };
+        let path = maps::Summary::path(&desk.server.mailbox.folder, &desk.server.root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, serde_json::to_string(&summary).unwrap()).unwrap();
+        let said = ask();
+        assert!(said.contains("- Wrong: Nobody can tell where it belongs.") && said.contains("st_transform(clinics, 32610)") && said.contains("beds (numbers)"), "{said}");
+        // What was written about another project is not for this one.
+        fs::write(&path, serde_json::to_string(&maps::Summary { root: "/elsewhere".into(), ..summary }).unwrap()).unwrap();
+        assert!(ask().starts_with("No map of this project is open"));
     }
 
     #[test]

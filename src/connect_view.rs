@@ -41,7 +41,7 @@ pub fn sheet(app: &App, ui: &mut Ui, look: &Look) -> Reaction {
         let (end, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
         ui.painter().hline(end.x_range(), end.top(), Stroke::new(1.0, look.line));
         ui.add_space(20.0);
-        part(ui, look, "Started elsewhere", "Agents that you start in a terminal or in another editor can use Chevron as well.");
+        part(ui, look, "Started elsewhere", "Agents that you start in a terminal or in another editor can use Chevron as well. You talk to them there, not in this window.");
         for link in &app.outside.links {
             if let Some(action) = agent(app, ui, look, link) {
                 out = Reaction::Do(action);
@@ -74,8 +74,8 @@ pub fn sheet(app: &App, ui: &mut Ui, look: &Look) -> Reaction {
     }
 }
 
-/// Comes up when somebody wants to ask, and nobody may work here yet.
-pub fn who(app: &App, ui: &mut Ui, look: &Look, plan: &Option<Wish>) -> Reaction {
+/// Comes up when somebody wants a plan, and no agent may work here yet.
+pub fn who(app: &App, ui: &mut Ui, look: &Look, plan: &Wish) -> Reaction {
     let mut out = Reaction::Nothing;
     let links = &app.outside.links;
     let there: Vec<_> = Agent::ALL.into_iter().filter_map(|a| Some((a, links.iter().find(|l| l.client == a.client())?.program.as_ref()?))).collect();
@@ -84,7 +84,7 @@ pub fn who(app: &App, ui: &mut Ui, look: &Look, plan: &Option<Wish>) -> Reaction
         () if there.is_empty() => "Neither Claude Code nor GitHub Copilot was found on this computer. Install one of them and try again.",
         () => "Chevron starts the program that is installed here, and it works with your own account. It gets Chevron's tools and no others. You see each change before it is saved, and you decide.",
     };
-    heading(ui, look, if plan.is_some() { "Who should plan this?" } else { "Who should answer?" }, text);
+    heading(ui, look, "Who should plan this?", text);
     ui.add_space(12.0);
     body(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -152,7 +152,8 @@ fn agent(app: &App, ui: &mut Ui, look: &Look, link: &Link) -> Option<Action> {
         // VS Code has a command to add a server, but none to take it away.
         (State::On, _) if client == Client::Code => None,
         (State::On, Some(_)) => Some(("Disconnect", Kind::Plain, false)),
-        (_, Some(_)) => Some(("Connect", Kind::Main, true)),
+        // Plain, because most people want the switch above. A blue button here led them past it.
+        (_, Some(_)) => Some(("Connect", Kind::Plain, true)),
         _ => None,
     };
     if let Some((label, kind, connect)) = choice {

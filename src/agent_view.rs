@@ -121,16 +121,15 @@ fn introduction(app: &App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) 
         ui.label(RichText::new(text).font(theme::prose(19.0)).line_height(Some(27.0)));
         ui.add_space(22.0);
         for link in &app.outside.links {
+            let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
             let (name, text) = (link.client.name(), connect_view::state(link));
-            let ready = agent::Agent::ALL.iter().any(|a| a.client() == link.client) && link.program.is_some() && link.state == State::Off;
-            let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), if ready { Sense::click() } else { Sense::hover() });
-            if ready && (response.hovered() || response.has_focus()) {
-                ui.painter().rect_filled(rect.expand2(vec2(8.0, -1.0)), 9.0, look.fill);
-            }
-            if response.clicked() {
-                actions.push(Box::new(|app, ctx| app.ask_an_agent(ctx)));
-            }
-            let text = if ready { "Ready to use" } else { text };
+            let fits = agent::Agent::ALL.iter().any(|a| a.client() == link.client) && link.program.is_some();
+            // This list shows only while no agent is switched on here, so a plain “Connected” would mislead.
+            let text = match link.state {
+                State::On => "Connected elsewhere",
+                State::Off if fits => "Ready to use",
+                _ => text,
+            };
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, format!("{name}: {text}")));
             let p = ui.painter();
             p.hline(rect.x_range(), rect.top(), egui::Stroke::new(1.0, look.line));
@@ -140,21 +139,13 @@ fn introduction(app: &App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) 
         }
         ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), egui::Stroke::new(1.0, look.line));
         ui.add_space(16.0);
-        let connected = app.outside.links.iter().any(|l| l.state == State::On);
-        // They are there all the time, next to the user's own work, so they do not call for attention.
-        ui.horizontal(|ui| {
-            for command in [Command::AskAgent, Command::ConnectAgents] {
-                let pressed = if command == Command::AskAgent { button(ui, command.label(), Kind::Plain) } else { quiet(ui, look, command.label()) };
-                if pressed.on_hover_text(tip(command)).clicked() {
-                    actions.push(Box::new(move |app, ctx| app.run(ctx, command)));
-                }
-            }
-        });
-        if connected {
-            ui.add_space(14.0);
-            let text = "Let one work here, or start one in the folder of a project and tell it to use Chevron.";
-            ui.add(Label::new(RichText::new(text).font(theme::body(12.5)).color(look.soft)).wrap());
+        // It is there all the time, next to the user's own work, so it does not call for attention.
+        if button(ui, "Connect Agents…", Kind::Plain).clicked() {
+            actions.push(Box::new(|app, ctx| app.run(ctx, Command::ConnectAgents)));
         }
+        ui.add_space(14.0);
+        let text = "To write to an agent here, switch it on under “In this window”. You talk to the others where you started them.";
+        ui.add(Label::new(RichText::new(text).font(theme::body(12.5)).color(look.soft)).wrap());
     });
 }
 
@@ -520,6 +511,8 @@ fn counts(p: &egui::Painter, right: egui::Pos2, look: &Look, change: &Change) ->
 }
 
 fn composer(app: &mut App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) {
+    // Not while a sheet lies over it, or the keyboard would be behind that.
+    let free = app.dialog.is_none();
     let agents = &mut app.agents;
     let current = agents.current.and_then(|id| agents.tasks.iter().find(|t| t.id == id));
     let far = current.and_then(|t| if let Who::Elsewhere(contact) = &t.who { Some((format!("{}  ·  {}", contact.name, contact.host()), t.working)) } else { None });
@@ -546,7 +539,7 @@ fn composer(app: &mut App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) 
                 let hint = RichText::new(hint).color(look.soft);
                 let input = TextEdit::multiline(&mut agents.draft).id(id).hint_text(hint).frame(Frame::NONE).desired_rows(2);
                 let input = ui.add(input.desired_width(f32::INFINITY));
-                if std::mem::take(&mut agents.focus) {
+                if free && std::mem::take(&mut agents.focus) {
                     input.request_focus();
                 }
             });

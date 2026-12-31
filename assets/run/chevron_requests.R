@@ -1,8 +1,8 @@
 # Does one thing with the requests of an organization for Chevron, by the rules in the folder that R is started in.
 #
-# That folder is req_auto, or one made like it: its R files hold the rules, its config folder the questions. Nothing
+# That folder is not part of Chevron: its R files hold the rules, its config folder the questions. Nothing
 # is decided here. What to do arrives on standard input as JSON, with its name under "verb". What came of it leaves on
-# standard output as JSON, in one line that starts with the character 036. The app for the browser works with the same
+# standard output as JSON, in one line that starts with the character 036. Other programs can work with the same
 # files, so a request is always read again right before something is written into it.
 
 local({
@@ -43,8 +43,16 @@ local({
     rec
   }
 
+  # The rules have one function that reads their settings from a folder. It can carry their name, such as our_config.
+  settings_of <- function(folder) {
+    name <- ls(globalenv(), pattern = "_config$")
+    name <- name[vapply(name, exists, logical(1), envir = globalenv(), mode = "function")]
+    if (length(name) != 1) refuse("The rules need exactly one function whose name ends in _config, to read their settings. They have ", length(name), ".")
+    get(name, envir = globalenv(), mode = "function")(folder)
+  }
+
   work <- function(ask) {
-    cfg <- reqauto_config(getwd())
+    cfg <- settings_of(getwd())
     org <- load_org(cfg)
     away <- isTRUE(cfg$llm_enabled) && !is_here(cfg)
     if (away) {
@@ -86,7 +94,7 @@ local({
         if (identical(rec$status, "drafted")) refuse("It is drafted already.")
         if (!identical(rec$status, "drafting")) save_request(set_status(rec, "drafting"), cfg)
         draft <- run_draft(rec, org, cfg, progress(rec$id))
-        # Writing them can take minutes, and the app for the browser may have been faster.
+        # Writing them can take minutes, and somebody else may have been faster.
         rec <- open(cfg, ask$id)
         if (identical(rec$status, "drafting")) {
           rec$draft <- draft
@@ -194,7 +202,7 @@ local({
     } else {
       files <- list.files("R", pattern = "[.]R$", full.names = TRUE)
       if (!length(files)) refuse("There are no rules in this folder.")
-      # The pages for the browser are in there as well, and only need their package once they are called.
+      # Some may belong to an app of their own. They only need its packages once they are called.
       for (file in files) source(file, local = globalenv(), encoding = "UTF-8", keep.source = FALSE)
       work(jsonlite::fromJSON(paste(asked, collapse = "\n"), simplifyVector = FALSE))
     }

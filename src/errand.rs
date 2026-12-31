@@ -438,13 +438,17 @@ impl Errands {
     }
 }
 
+/// How often to try a lock, a hundredth of a second apart.
+const PATIENCE: usize = 30;
+
 /// Take over what no other window looks after.
 fn left(folder: &Path) -> Vec<(Vec<u8>, File)> {
     let files = fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "json"));
     files.filter_map(|path| {
         let lock = File::create(path.with_extension("lock")).ok()?;
-        lock.try_lock().ok()?;
-        Some((fs::read(&path).ok()?, lock))
+        // A window that has just closed can hold it for a moment longer, and nobody looks a second time.
+        let free = (0..PATIENCE).any(|_| lock.try_lock().is_ok() || { std::thread::sleep(Duration::from_millis(10)); false });
+        free.then(|| fs::read(&path).ok()).flatten().map(|text| (text, lock))
     }).collect()
 }
 

@@ -4,6 +4,7 @@
 //! Nothing is written except the pictures: the scenes only change documents in memory.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui::{Context, Id, vec2};
@@ -19,6 +20,7 @@ use crate::git::Look;
 use crate::help::{self, Tongue};
 use crate::history;
 use crate::integrations;
+use crate::maps;
 use crate::mail::{Answer, Letter, What};
 use crate::oauth;
 use crate::planner::Wish;
@@ -925,7 +927,7 @@ const SCENES: &[(&str, Step, f64)] = &[
         app.outside.links = made_up_links();
         app.choose_agents();
     }, 1.2),
-    ("H0a-who-should-answer", |app, _| app.dialog = Some(Dialog::AskWho { plan: None }), 0.8),
+    ("H0a-who-should-answer", |app, _| app.dialog = Some(Dialog::AskWho { plan: Default::default() }), 0.8),
     ("H0b-who-dark", |app, ctx| app.run(ctx, Command::DarkAppearance), 0.6),
     ("H1-connect-agents", |app, ctx| {
         app.run(ctx, Command::LightAppearance);
@@ -1551,7 +1553,7 @@ const SCENES: &[(&str, Step, f64)] = &[
     ("U0b-requests-start", |app, ctx| app.show_requests(ctx), 0.8),
     ("U1-requests", |app, ctx| {
         app.requests.ask = Some(Arc::new(pretend_rules));
-        app.settings.requests = Some("/Users/sam/Projects/req_auto".into());
+        app.settings.requests = Some("/Users/sam/Projects/request-rules".into());
         app.show_requests(ctx);
     }, 1.2),
     ("U2-request-problem", |app, _| {
@@ -1640,11 +1642,6 @@ const SCENES: &[(&str, Step, f64)] = &[
         app.place_request(ctx, "RQ-20270111-140500-7be2");
     }, 1.5),
     ("UA-request-tasks", |app, ctx| app.show_requests(ctx), 1.2),
-    ("UA2-request-release", |app, ctx| {
-        let text = "[app]\nname = \"visit-report\"\nmode = \"shiny\"\n";
-        std::fs::write(PathBuf::from(in_demo("Requests/Projects/Visit Report")).join("slipway.toml"), text).expect("the demo can be written");
-        app.show_requests(ctx);
-    }, 1.2),
     ("UB-card-meets", |app, ctx| app.open_board_of(ctx, in_demo("Requests/Projects/Visit Report"), Some("VR-3".into())), 1.2),
     ("UC-requests-dark", |app, ctx| {
         app.dialog = None;
@@ -1759,7 +1756,7 @@ const SCENES: &[(&str, Step, f64)] = &[
         app.agents.draft = "Why does the plot look like a collapse in week 9?".into();
         app.ask(ctx);
         app.hear(ctx, 2, Message::Step("Read R/plot_weeks.R".into()));
-        app.hear(ctx, 2, Message::Step("Read data/visits.csv".into()));
+        app.hear(ctx, 2, Message::Step("Searched the files for “weeks_of”".into()));
         app.hear(ctx, 2, Message::Say("The axis starts at 180 visits and not at zero. So a week with 190 visits sits at the very bottom, although it is only a little below the week before.\n\nTwo lines would".into()));
         app.notice = None;
     }, 1.0),
@@ -1802,6 +1799,108 @@ const SCENES: &[(&str, Step, f64)] = &[
         ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(640.0, 520.0)));
         app.hear(ctx, 2, Message::Say(", so".into()));
     }, 0.6),
+    // For the user guide: a project from its start page to a finished answer.
+    ("Y0-start", |app, ctx| {
+        demo();
+        demo_values();
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1100.0, 720.0)));
+        app.run(ctx, Command::LightAppearance);
+        (app.settings.animations, app.settings.show_files, app.settings.show_agents, app.settings.split) = (false, true, true, false);
+        (app.requests.shown, app.dialog, app.review, app.palette, app.find) = (false, None, None, None, None);
+        app.docs.clear();
+        app.sessions.clear();
+        app.terminals.clear();
+        app.agents = Default::default();
+        app.outside.links.clear();
+        while app.workspace.is_some() {
+            app.run(ctx, Command::CloseFolder);
+        }
+        app.settings.team = None;
+        app.settings.servers.clear();
+        app.team.projects.clear();
+        app.projects.clear();
+        app.settings.recent = ["Flu Watch", "Weekly Visits", "Clinic Openings", "Air Quality"].map(|name| format!("/Users/sam/Projects/{name}")).to_vec();
+        app.results.shown = false;
+        app.notice = None;
+    }, 1.0),
+    ("Y1-start-r", |app, ctx| {
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1280.0, 860.0)));
+        app.open_folder(ctx, in_demo("Apps/Flu Watch"));
+        let copy = in_demo("Apps/Flu Watch/R/analysis.R");
+        std::fs::copy(join(&folder(), recording::FILE), &copy).expect("the demo can be written");
+        app.open(ctx, copy);
+        let code = Code { text: "1".into(), file: "x.R".into(), line: 0, scope: crate::session::Scope::Part };
+        app.offer(Starting { language: Language::R, programs: vec!["/usr/local/bin/R".into()], chosen: 0, host: None, typed: String::new(), code: vec![code] });
+    }, 2.0),
+    ("Y2-tour", |app, ctx| {
+        app.dialog = None;
+        app.agents.connected = vec![Agent::Claude];
+        let again = ctx.clone();
+        app.sessions.push(recording::play(app.workspace.as_ref().unwrap().root.clone(), move || again.request_repaint()));
+        app.results.shown = true;
+        app.active_doc().unwrap().jump = Some(0..0);
+        for _ in 0..4 {
+            app.run(ctx, Command::RunStatement);
+            let doc = app.active_doc().unwrap();
+            doc.cursor = doc.jump.clone().unwrap();
+        }
+        app.agents.draft = "Which column says how heavy a car is?".into();
+        app.ask(ctx);
+        app.hear(ctx, 1, Message::Step("Read R/analysis.R".into()));
+        app.hear(ctx, 1, Message::Say("The column **wt**. Line 9 calls it “Weight (1000 lb)”, so 2.5 means 2,500 pounds.".into()));
+        app.hear(ctx, 1, Message::Done);
+    }, 1.6),
+    ("Y3-commands", |app, ctx| app.run(ctx, Command::Commands), 0.8),
+    ("Y4-connect-agents", |app, ctx| {
+        app.palette = None;
+        app.agents = Default::default();
+        app.results.shown = false;
+        let link = |client, program: &str| Link { client, program: Some(program).filter(|p| !p.is_empty()).map(PathBuf::from), state: State::Off };
+        app.outside.links = vec![link(Client::Claude, "/Users/sam/.local/bin/claude"), link(Client::Codex, ""), link(Client::Copilot, "/Users/sam/.local/bin/copilot"), link(Client::Code, "")];
+        app.outside.computer = Some(Computer { home: PathBuf::new(), path: vec![], var: |_| None, chevron: "/Applications/Chevron".into(), run: |_, _| Ok(()) });
+        app.dialog = Some(Dialog::Agents);
+        app.let_agent_in(ctx, Agent::Claude, true);
+    }, 0.9),
+    ("Y5-what-left", |app, _| app.dialog = Some(Dialog::Left(made_up_journal())), 0.8),
+    // An island that does not exist. Its maps come from the pretend session.
+    ("Z0-map", |app, ctx| {
+        app.dialog = None;
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1280.0, 860.0)));
+        app.run(ctx, Command::LightAppearance);
+        (app.settings.animations, app.settings.show_files, app.settings.show_agents, app.settings.split) = (false, true, false, false);
+        let (folder, again) = (in_demo("Apps/Flu Watch"), ctx.clone());
+        app.sessions.retain(|s| s.language != Language::R);
+        app.sessions.push(recording::play(folder, move || again.request_repaint()));
+        app.open_map(ctx, maps::Source::Variable("districts".into()));
+        app.add_layer(ctx, maps::Source::Variable("clinics".into()));
+    }, 1.5),
+    ("Z1-map-shaded", |app, _| {
+        let map = app.map().unwrap();
+        map.layers[0].shade_by(Some("people".into()));
+        map.pick(Some((map.layers[0].id, 7)));
+    }, 1.5),
+    ("Z2-map-words", |app, _| {
+        let map = app.map().unwrap();
+        map.pick(None);
+        map.layers[0].shade_by(None);
+        map.layers[1].shade_by(Some("kind".into()));
+    }, 1.5),
+    ("Z3-map-wrong", |app, ctx| {
+        app.map().unwrap().layers[1].shade_by(None);
+        app.add_layer(ctx, maps::Source::Variable("visits".into()));
+    }, 1.5),
+    ("Z4-dark-map", |app, ctx| {
+        app.run(ctx, Command::DarkAppearance);
+        let map = app.map().unwrap();
+        map.layers.truncate(2);
+        map.layers[0].shade_by(Some("people".into()));
+        map.layers[1].shade_by(Some("beds".into()));
+    }, 1.5),
+    ("Z5-narrow-map", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(720.0, 640.0)));
+        app.map().unwrap().look_at(crate::map_paint::Aim::All);
+    }, 1.5),
 ];
 
 const HANDOFF: &str = "{ \"format\": 1 }\n";
@@ -2533,6 +2632,28 @@ fn last() -> usize {
     SCENES.iter().rposition(|(name, ..)| name.starts_with(&wanted)).unwrap_or(SCENES.len() - 1)
 }
 
+/// Numbers on a picture, which the guide explains one by one. Each has the middle of its circle.
+const NUMBERS: &[(&str, &[(f32, f32)])] = &[
+    ("Y2-tour", &[
+        (135.0, 25.0), (160.0, 264.0), (175.0, 652.0), (385.0, 25.0), (582.0, 56.0), (645.0, 56.0), (759.0, 56.0), (874.0, 56.0),
+        (907.0, 56.0), (480.0, 97.0), (600.0, 640.0), (800.0, 660.0), (1030.0, 25.0), (1110.0, 711.0), (1100.0, 799.0), (630.0, 846.0),
+    ]),
+];
+
+fn write_numbers(ctx: &Context, scene: &str) {
+    let Some((_, places)) = NUMBERS.iter().find(|(name, _)| *name == scene) else { return };
+    let look = crate::theme::look(ctx);
+    let painter = ctx.layer_painter(eframe::egui::LayerId::new(eframe::egui::Order::Tooltip, Id::unique("numbers")));
+    for (i, (x, y)) in places.iter().enumerate() {
+        let at = eframe::egui::pos2(*x, *y);
+        painter.circle(at, 11.5, look.accent, eframe::egui::Stroke::new(2.0, look.on_accent));
+        painter.text(at, eframe::egui::Align2::CENTER_CENTER, (i + 1).to_string(), crate::theme::strong(12.5), look.on_accent);
+    }
+}
+
+/// Pictures that are not on the disk yet.
+static UNSAVED: AtomicUsize = AtomicUsize::new(0);
+
 #[derive(Clone, Copy)]
 struct Progress {
     scene: usize,
@@ -2554,11 +2675,21 @@ pub fn tick(app: &mut App, ctx: &Context) {
     let mut progress = ctx.data(|d| d.get_temp(id)).unwrap_or_else(|| Progress { scene: first(), due: None });
     let now = ctx.input(|i| i.time);
     let Some((name, step, wait)) = SCENES.get(progress.scene).filter(|_| progress.scene <= last()) else {
+        // The last picture may still be on its way to the disk.
+        if UNSAVED.load(Ordering::Relaxed) > 0 {
+            return ctx.request_repaint();
+        }
         let icon = crate::icon();
         save(&target.join("icon.png"), icon.width, icon.height, &icon.rgba);
         app.quit(ctx);
         return;
     };
+    // The picture is of the frame after the one that asks for it. By then, the next scene is about to begin.
+    match progress.due {
+        Some(due) if due.is_finite() => write_numbers(ctx, name),
+        Some(_) if progress.scene > 0 => write_numbers(ctx, SCENES[progress.scene - 1].0),
+        _ => {}
+    }
     match progress.due {
         None => {
             // Wherever the pictures begin, projects that they make never go to the real folder.
@@ -2568,10 +2699,14 @@ pub fn tick(app: &mut App, ctx: &Context) {
         }
         Some(due) if now >= due => {
             let file = target.join(format!("{name}.png"));
+            UNSAVED.fetch_add(1, Ordering::Relaxed);
             ctx.request_screenshot(move |image| {
                 let [w, h] = image.resolution();
                 let bytes: Vec<u8> = image.pixels().iter().flat_map(|p| p.to_array()).collect();
-                std::thread::spawn(move || save(&file, w as u32, h as u32, &bytes));
+                std::thread::spawn(move || {
+                    save(&file, w as u32, h as u32, &bytes);
+                    UNSAVED.fetch_sub(1, Ordering::Relaxed);
+                });
             });
             progress = Progress { scene: progress.scene + 1, due: None };
             // Leave a moment for the picture before the next scene changes anything.
