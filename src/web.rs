@@ -71,6 +71,11 @@ enum Part {
     More(Vec<u8>),
 }
 
+/// After how many seconds the server wants to be asked again, from the text of its headers.
+fn seconds_to_wait(headers: &str) -> Option<u64> {
+    headers.lines().find_map(|l| l.to_lowercase().strip_prefix("retry-after:")?.trim().parse().ok())
+}
+
 /// An answer that is read while the server still writes it. Letting go of it ends the connection.
 pub struct Stream {
     pub status: u16,
@@ -139,7 +144,7 @@ mod system {
     use std::ptr::{null, null_mut};
     use std::sync::mpsc::Sender;
 
-    use super::{Address, Part, Reply};
+    use super::{Address, Part, Reply, seconds_to_wait};
 
     #[link(name = "winhttp", kind = "raw-dylib")]
     unsafe extern "system" {
@@ -231,7 +236,7 @@ mod system {
         const LOG_ON: u32 = 77;
         const AS_NUMBER: u32 = 0x2000_0000;
         const STATUS: u32 = 19;
-        const RETRY_AFTER: u32 = 36;
+        const ALL_HEADERS: u32 = 22;
         let length = u32::try_from(body.len()).map_err(|_| "it is too large")?;
         let headers = wide(&headers.iter().map(|(name, value)| format!("{name}: {value}\r\n")).collect::<String>());
         let milliseconds = seconds as i32 * 1000;
@@ -250,12 +255,16 @@ mod system {
             }
             done(WinHttpSendRequest(request.0, headers.as_ptr(), headers.len() as u32 - 1, body.as_ptr().cast(), length, length, 0))?;
             done(WinHttpReceiveResponse(request.0, null_mut()))?;
-            let number = |what: u32| {
-                let (mut value, mut size) = (0u32, 4u32);
-                done(WinHttpQueryHeaders(request.0, what | AS_NUMBER, null(), (&raw mut value).cast(), &mut size, null_mut())).map(|()| value)
-            };
-            let status = number(STATUS)?;
-            if !take(Part::Head { status: status as u16, later: number(RETRY_AFTER).ok().map(u64::from) }) {
+            let (mut status, mut size) = (0u32, 4u32);
+            done(WinHttpQueryHeaders(request.0, STATUS | AS_NUMBER, null(), (&raw mut status).cast(), &mut size, null_mut()))?;
+            // The seconds to wait come from the text, because Windows does not give them out as a number.
+            // The first call only says how many bytes there are.
+            let mut size = 0u32;
+            WinHttpQueryHeaders(request.0, ALL_HEADERS, null(), null_mut(), &mut size, null_mut());
+            let mut text = vec![0u16; size as usize / 2];
+            let there = done(WinHttpQueryHeaders(request.0, ALL_HEADERS, null(), text.as_mut_ptr().cast(), &mut size, null_mut()));
+            let later = there.ok().and_then(|()| seconds_to_wait(&String::from_utf16_lossy(&text)));
+            if !take(Part::Head { status: status as u16, later }) {
                 return Ok(());
             }
             loop {
@@ -286,7 +295,7 @@ mod system {
     use std::sync::mpsc::Sender;
     use std::sync::{Arc, Mutex, PoisonError};
 
-    use super::{Address, Part, Reply};
+    use super::{Address, Part, Reply, seconds_to_wait};
 
     /// What to send, in a file that no other user may look into. It goes away together with this.
     struct Upload(PathBuf);
@@ -415,8 +424,7 @@ mod system {
             let status: u16 = text.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
             // “Go on” is not the answer yet.
             if !(100..200).contains(&status) {
-                let later = text.lines().find_map(|l| l.to_lowercase().strip_prefix("retry-after:")?.trim().parse().ok());
-                return Some((status, later, all.to_vec()));
+                return Some((status, seconds_to_wait(&text), all.to_vec()));
             }
         }
     }
@@ -767,6 +775,19 @@ pub mod tests {
         assert_eq!((stream.status, stream.later), (429, Some(7)));
         next.send(()).unwrap();
         assert_eq!(stream.rest().unwrap(), b"busy");
+    }
+
+    #[test]
+    fn the_seconds_to_wait_are_found_in_the_headers() {
+        for (headers, seconds) in [
+            ("HTTP/1.1 429 Too Many\r\nRetry-After: 7\r\nContent-Length: 4\r\n\r\n\0", Some(7)),
+            ("HTTP/1.1 503 x\r\nretry-after:120", Some(120)),
+            ("HTTP/1.1 503 x\r\nRetry-After: Fri, 01 Jan 2027 00:00:00 GMT\r\n", None),
+            ("HTTP/1.1 200 OK\r\nX-Retry-After: 7\r\n", None),
+            ("", None),
+        ] {
+            assert_eq!(seconds_to_wait(headers), seconds, "{headers}");
+        }
     }
 
     #[test]
