@@ -3,7 +3,8 @@
 //! Reading comes first: R and Python say whether they understand the new code, and nothing of it runs. The tests of
 //! the project do run it, so they start only when the user wants that, for one change or for a project from then on.
 //! They run on a copy of the project that has the changes in it. Tests that fail there run once more on a copy
-//! without the changes, which tells apart what the agent broke and what was broken before.
+//! without the changes, which tells apart what the agent broke and what was broken before. On a Mac they are kept in,
+//! see `locked`.
 //!
 //! Rust has a file of its own, because it compiles everything first and Chevron has no session for it.
 
@@ -27,6 +28,7 @@ use crate::chunks;
 use crate::delivery;
 use crate::document::file_name;
 use crate::explorer::name_of;
+use crate::locked::{self, Room};
 use crate::machine::{Machine, hidden};
 use crate::memory::same_path;
 use crate::notebook;
@@ -42,6 +44,8 @@ const MAX_FILE: u64 = 50 * 1024 * 1024;
 const MAX_ALL: u64 = 1024 * 1024 * 1024;
 /// More than this is nothing to read.
 const MAX_TESTS: usize = 20_000;
+/// So that an agent does not look for a mistake where there is none.
+const KEPT_IN: &str = "The tests ran without the network, and with no files but a copy of the project.";
 const LANGUAGES: [Language; 2] = [Language::R, Language::Python];
 
 /// What is known about the changes of a task.
@@ -74,6 +78,8 @@ pub struct Tests {
     /// What does not compile, and whether that was so before.
     pub broken: Vec<Fault>,
     pub broken_before: bool,
+    /// Without the network, and without other files.
+    pub locked: bool,
     /// All of it could be compiled, for a language that needs that.
     compiles: bool,
     /// So many of all parts are built, while that goes on.
@@ -184,6 +190,11 @@ impl Tests {
         self.count(|t| t.outcome == Outcome::Skipped)
     }
 
+    /// Whether something went wrong that may only be missing because the tests are kept in.
+    pub fn may_miss_something(&self) -> bool {
+        matches!(self.state, State::Failed(_)) || !self.broken.is_empty() || self.count(|t| t.outcome == Outcome::Failed) > 0
+    }
+
     /// What does not compile because of the changes.
     fn newly_broken(&self) -> &[Fault] {
         if self.broken_before { &[] } else { &self.broken }
@@ -213,6 +224,7 @@ impl Report {
             out.extend(tests.newly_broken().iter().map(|b| format!("{}, line {}: {}", b.file, b.line, b.text)));
             out.extend(tests.failures().iter().filter(|t| !t.before).map(|t| format!("Fails: {} ({})", t.name, t.place())));
             out.extend(tests.remarks.iter().map(|r| format!("{}, line {}: {}", r.file, r.line, r.text)));
+            out.extend(Some(KEPT_IN.to_owned()).filter(|_| tests.locked && tests.may_miss_something()));
         }
         (!out.is_empty()).then(|| out.join("\n"))
     }
@@ -293,6 +305,8 @@ pub struct Job {
     pub copy: Option<PathBuf>,
     pub project: String,
     pub lines: Vec<String>,
+    /// What it can reach. `None` for everything.
+    pub room: Option<Room>,
 }
 
 /// Does a job, and passes on every line that comes back. Tests put something of their own here.
@@ -369,6 +383,10 @@ pub fn runner(scripts: PathBuf) -> Runner {
         command.env("CHEVRON_PROJECT", &job.project).env("RENV_CONFIG_AUTOLOADER_ENABLED", "FALSE").env("TESTTHAT_PARALLEL", "FALSE");
         command.env("NOT_CRAN", "true").env("NO_COLOR", "1").env("PYTHONUTF8", "1");
         command.current_dir(job.copy.as_ref().unwrap_or(&scripts));
+        if let Some(mut room) = job.room.clone() {
+            room.also_read(&script);
+            command = room.shut(&command);
+        }
         run(command, &job.lines.join("\n"), brake, hear).map_err(|e| format!("{}: {e}", job.language.name()))
     })
 }
@@ -458,24 +476,30 @@ struct Order {
     rust: Option<rust::Hands>,
     /// Copy files with data as well.
     data: bool,
+    /// Keep the tests in.
+    locked: bool,
     folder: PathBuf,
 }
 
 /// A project that only the tests know. It goes away with this.
 struct Copy {
     at: PathBuf,
+    /// For files that programs keep for a while.
+    spare: PathBuf,
     names: Vec<String>,
     left_out: Vec<String>,
 }
 
 impl Drop for Copy {
     fn drop(&mut self) {
-        // The last program may need a moment to let go of its folder.
-        for _ in 0..20 {
-            if fs::remove_dir_all(&self.at).is_ok() || !self.at.exists() {
-                return;
+        for folder in [&self.at, &self.spare] {
+            // The last program may need a moment to let go of its folder.
+            for _ in 0..20 {
+                if fs::remove_dir_all(folder).is_ok() || !folder.exists() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
             }
-            thread::sleep(Duration::from_millis(100));
         }
     }
 }
@@ -488,17 +512,19 @@ fn is_test(language: Language, name: &str) -> bool {
     }
 }
 
-/// Every file of a project, without the folders of tools.
-fn files(root: &str) -> impl Iterator<Item = (String, PathBuf)> {
+/// Every file of a project, without the folders of tools. The copies can be inside of a project, too, if that is
+/// somebody's whole home, and must not copy each other.
+fn files(root: &str, copies: Option<&Path>) -> impl Iterator<Item = (String, PathBuf)> {
     const SKIPPED: [&str; 13] =
         [".git", ".svn", ".chevron", "node_modules", "target", "__pycache__", "venv", ".venv", "packrat", ".Rproj.user", ".ipynb_checkpoints", ".pytest_cache", "_targets"];
+    let copies = copies.map(Path::to_path_buf);
     let walk = ignore::WalkBuilder::new(root)
         .standard_filters(false)
-        .filter_entry(|e| {
+        .filter_entry(move |e| {
             let is_dir = e.file_type().is_some_and(|t| t.is_dir());
             // Packages stay where they are. The files right in renv only say which ones there are.
             let packages = e.path().parent().and_then(Path::file_name).is_some_and(|p| p == "renv");
-            !is_dir || !packages && !SKIPPED.contains(&&*e.file_name().to_string_lossy())
+            !is_dir || !packages && copies.as_deref() != Some(e.path()) && !SKIPPED.contains(&&*e.file_name().to_string_lossy())
         })
         .build();
     let root = root.to_owned();
@@ -528,18 +554,27 @@ fn goes_along(name: &str, package: bool) -> Option<bool> {
     }
 }
 
+/// The project with the changes, or without them.
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    Before,
+    After,
+}
+
 impl Copy {
-    fn make(order: &Order, brake: &Brake) -> Result<Self, String> {
+    /// Each use needs a copy of its own. Code that ran in one may have left anything there, such as a link to a file
+    /// somewhere else, and Chevron would write through it.
+    fn make(order: &Order, side: Side, brake: &Brake) -> Result<Self, String> {
         let problem = |e: std::io::Error| format!("The project could not be copied: {e}");
         let root = Path::new(&order.root);
-        let at = order.folder.join(&crate::ssh::random_hex()[..12]);
-        fs::create_dir_all(&at).map_err(problem)?;
-        let mut copy = Self { at, names: Vec::new(), left_out: Vec::new() };
+        let name = &crate::ssh::random_hex()[..12];
+        let mut copy = Self { at: order.folder.join(name), spare: order.folder.join(format!("{name}.t")), names: Vec::new(), left_out: Vec::new() };
+        fs::create_dir_all(&copy.at).and_then(|()| fs::create_dir_all(&copy.spare)).map_err(problem)?;
         let package = root.join("DESCRIPTION").exists();
         // Cargo compares times to see what is new. What it has built last may come from other changes than these.
         let (is_rust, now) = (root.join("Cargo.toml").exists(), SystemTime::now());
         let mut size = 0;
-        for (name, path) in files(&order.root) {
+        for (name, path) in files(&order.root, Some(&order.folder)) {
             if brake.is_pulled() {
                 return Ok(copy);
             }
@@ -570,8 +605,8 @@ impl Copy {
                 copy.names.push(name);
             }
         }
-        copy.put(&order.pieces, |p| Some(p.after.clone())).map_err(problem)?;
-        for piece in &order.pieces {
+        copy.put(&order.pieces, side).map_err(problem)?;
+        for piece in order.pieces.iter().filter(|p| side == Side::After || p.before.is_some()) {
             if !copy.names.contains(&piece.name) {
                 copy.names.push(piece.name.clone());
             }
@@ -584,10 +619,10 @@ impl Copy {
     }
 
     /// Write one side of the changes.
-    fn put(&self, pieces: &[Piece], side: impl Fn(&Piece) -> Option<String>) -> std::io::Result<()> {
+    fn put(&self, pieces: &[Piece], side: Side) -> std::io::Result<()> {
         for piece in pieces {
             let path = self.at.join(&piece.name);
-            match side(piece) {
+            match if side == Side::After { Some(&piece.after) } else { piece.before.as_ref() } {
                 Some(text) => {
                     fs::create_dir_all(path.parent().unwrap_or(&self.at))?;
                     fs::write(&path, text)?;
@@ -653,9 +688,41 @@ fn news(line: &str) -> Option<News> {
     })
 }
 
+/// What a program needs from outside of the copy, and the kind of place that is.
+fn needs(runner: &Runner, language: Language, program: &str, root: &str) -> Vec<(String, String)> {
+    let job = Job { language, program: program.to_owned(), copy: None, project: root.to_owned(), lines: vec!["places".into()], room: None };
+    let mut out = Vec::new();
+    // If this goes wrong, the tests say what they miss.
+    _ = runner(&job, &Brake::default(), &mut |line| {
+        if let Some((kind, place)) = line.split_once('\t') {
+            out.push((kind.to_owned(), unescape(place)));
+        }
+    });
+    out
+}
+
+/// A room for tests in R or Python.
+fn room(order: &Order, copy: &Copy, program: &str, needs: &[(String, String)]) -> Room {
+    let mut room = Room::new(Path::new(&order.root), &copy.spare, &copy.at);
+    let program = Path::new(program);
+    for path in [program.to_path_buf()].into_iter().chain(fs::canonicalize(program).ok()) {
+        room.also_read(&path);
+        path.parent().and_then(Path::parent).into_iter().for_each(|installed| room.also_run(installed));
+    }
+    let of = |kind: &str| needs.iter().filter(|n| n.0 == kind).map(|n| n.1.clone()).collect::<Vec<_>>();
+    of("installed").iter().for_each(|place| room.also_run(Path::new(place)));
+    of("home").iter().chain(&of("packages")).for_each(|place| room.also_read(Path::new(place)));
+    let libraries = of("library");
+    libraries.iter().for_each(|place| room.also_read_library(Path::new(place)));
+    if !libraries.is_empty() {
+        room.set("CHEVRON_LIBRARIES", libraries.join(":"));
+    }
+    room
+}
+
 /// Everything between the click and the result.
 fn perform(order: &Order, runner: &Runner, brake: &Brake, tell: &dyn Fn(News)) -> Result<(), String> {
-    let copy = Copy::make(order, brake)?;
+    let copy = Copy::make(order, Side::After, brake)?;
     if brake.is_pulled() {
         return Ok(());
     }
@@ -665,19 +732,27 @@ fn perform(order: &Order, runner: &Runner, brake: &Brake, tell: &dyn Fn(News)) -
         tell(News::Nothing);
         return Ok(());
     }
-    let program = |language| order.programs.iter().find(|p| p.0 == language).and_then(|p| p.1.clone());
+    let program = |language: Language| order.programs.iter().find(|p| p.0 == language).and_then(|p| p.1.clone());
     if let Some(language) = languages.iter().find(|l| program(**l).is_none()) {
         tell(News::Needs(*language));
         return Ok(());
     }
     tell(News::LeftOut(copy.left_out.clone()));
     tell(News::State(State::Running));
-    let job = |language, lines| Job { language, program: program(language).unwrap_or_default(), copy: Some(copy.at.clone()), project: order.root.clone(), lines };
+    let needs: Vec<Vec<(String, String)>> = languages.iter().map(|l| if order.locked { needs(runner, *l, &program(*l).unwrap_or_default(), &order.root) } else { Vec::new() }).collect();
+    let job = |copy: &Copy, number: usize, lines| {
+        let (language, needs) = (languages[number], &needs[number]);
+        // What was chosen may only be a short program that starts the right Python.
+        let real = needs.iter().find(|n| n.0 == "program").map(|n| n.1.clone());
+        let program = real.or_else(|| program(language)).unwrap_or_default();
+        let room = order.locked.then(|| room(order, copy, &program, needs));
+        Job { language, program, copy: Some(copy.at.clone()), project: order.root.clone(), lines, room }
+    };
     let mut failed: Vec<(Language, String)> = Vec::new();
-    for language in &languages {
+    for (number, language) in languages.iter().enumerate() {
         let changed = order.pieces.iter().map(|p| format!("changed\t{}", p.name));
         let lines = std::iter::once("tests".to_owned()).chain(changed).collect();
-        runner(&job(*language, lines), brake, &mut |line| {
+        runner(&job(&copy, number, lines), brake, &mut |line| {
             let Some(news) = news(line) else { return };
             if let News::Test(test) = &news && test.outcome == Outcome::Failed && !failed.contains(&(*language, test.file.clone())) {
                 failed.push((*language, test.file.clone()));
@@ -694,15 +769,15 @@ fn perform(order: &Order, runner: &Runner, brake: &Brake, tell: &dyn Fn(News)) -
     let mut before = Vec::new();
     if !failed.is_empty() {
         tell(News::State(State::Comparing));
-        copy.put(&order.pieces, |p| p.before.clone()).map_err(|e| e.to_string())?;
-        for language in &languages {
+        let copy = Copy::make(order, Side::Before, brake)?;
+        for (number, language) in languages.iter().enumerate() {
             let files: Vec<String> = failed.iter().filter(|f| f.0 == *language).map(|f| format!("only\t{}", f.1)).collect();
             if files.is_empty() || brake.is_pulled() {
                 continue;
             }
             let lines = std::iter::once("tests".to_owned()).chain(files).collect();
             // If this goes wrong, the failures simply count as new.
-            _ = runner(&job(*language, lines), brake, &mut |line| {
+            _ = runner(&job(&copy, number, lines), brake, &mut |line| {
                 if let Some(News::Test(test)) = news(line) && test.outcome == Outcome::Failed {
                     before.push((test.file, test.name));
                 }
@@ -711,10 +786,8 @@ fn perform(order: &Order, runner: &Runner, brake: &Brake, tell: &dyn Fn(News)) -
         tell(News::Before(before));
     }
     if let Some(hands) = rust.filter(|_| !brake.is_pulled()) {
-        if !failed.is_empty() {
-            copy.put(&order.pieces, |p| Some(p.after.clone())).map_err(|e| e.to_string())?;
-        }
         tell(News::State(State::Running));
+        let copy = if languages.is_empty() { copy } else { Copy::make(order, Side::After, brake)? };
         rust::test(hands, order, &copy, brake, tell)?;
     }
     Ok(())
@@ -823,7 +896,7 @@ impl App {
             for (language, program) in programs {
                 let lines: Vec<String> = code.iter().filter(|c| c.0 == language).map(|(_, name, text)| format!("{name}\t{}", escape(text).replace('\t', "\\t"))).collect();
                 let (Some(program), false) = (program, lines.is_empty()) else { continue };
-                let job = Job { language, program, copy: None, project: root.clone(), lines: std::iter::once("syntax".to_owned()).chain(lines).collect() };
+                let job = Job { language, program, copy: None, project: root.clone(), lines: std::iter::once("syntax".to_owned()).chain(lines).collect(), room: None };
                 // Not to know is no reason to bother anybody.
                 _ = runner(&job, &Brake::default(), &mut |line| {
                     let mut fields = line.split('\t').map(unescape);
@@ -838,7 +911,7 @@ impl App {
                     wrong.extend((rust.read)(&edition, text).into_iter().map(|fault| Fault { file: name.clone(), ..fault }));
                 }
             }
-            let has_tests = rust.is_some() && Path::new(&root).join("Cargo.toml").exists() || files(&root).any(|(name, _)| LANGUAGES.iter().any(|l| is_test(*l, &name)));
+            let has_tests = rust.is_some() && Path::new(&root).join("Cargo.toml").exists() || files(&root, None).any(|(name, _)| LANGUAGES.iter().any(|l| is_test(*l, &name)));
             Event::Checked(Happened::Read { task: id, about, wrong, has_tests })
         });
     }
@@ -861,6 +934,22 @@ impl App {
         self.save_settings(ctx);
     }
 
+    /// Whether the tests of a project have no network and no other files.
+    pub fn tests_are_locked(&self, root: &str) -> bool {
+        locked::CAN && !self.settings.unlocked.iter().any(|p| same_path(p, root))
+    }
+
+    /// Keep the tests of a project in, or let them reach everything, and try again.
+    pub fn lock_tests(&mut self, ctx: &Context, id: u64, locked: bool) {
+        let Some(root) = self.agents.task(id).map(|t| t.root.clone()) else { return };
+        self.settings.unlocked.retain(|p| !same_path(p, &root));
+        if !locked {
+            self.settings.unlocked.push(root);
+        }
+        self.save_settings(ctx);
+        self.test_changes(ctx, id);
+    }
+
     /// Copy files with data for the tests of a project as well, and try again.
     pub fn copy_data_too(&mut self, ctx: &Context, id: u64) {
         let Some(root) = self.agents.task(id).map(|t| t.root.clone()) else { return };
@@ -877,6 +966,7 @@ impl App {
         let Some(root) = self.agents.task(id).map(|t| t.root.clone()) else { return };
         let programs = self.test_programs(&root);
         let data = self.settings.copied.iter().any(|p| same_path(p, &root));
+        let locked = self.tests_are_locked(&root);
         let rust = self.checks.rust.clone();
         self.checks.last += 1;
         let run = self.checks.last;
@@ -897,13 +987,14 @@ impl App {
             lacks: Vec::new(),
             broken: Vec::new(),
             broken_before: false,
+            locked,
             compiles: false,
             built: None,
             began: Instant::now(),
             took: Duration::ZERO,
             brake: brake.clone(),
         });
-        let order = Order { root, pieces, programs, rust, data, folder };
+        let order = Order { root, pieces, programs, rust, data, locked, folder };
         let post = self.posting(ctx);
         thread::spawn(move || {
             let tell = |news| _ = post(Event::Checked(Happened::News { task: id, run, news }));
@@ -1010,10 +1101,11 @@ impl App {
     /// What to say to an agent about what does not work, for the user to read and send.
     pub fn complaint(&self, id: u64) -> Option<String> {
         let task = self.agents.tasks.iter().find(|t| t.id == id)?;
-        let (hidden, mut broken) = (task.hidden(), false);
+        let (hidden, mut broken, mut kept_in) = (task.hidden(), false, false);
         let mut lines: Vec<String> = task.checks.wrong.iter().chain(&hidden).map(|w| format!("{}, line {}: {}", w.file, w.line, w.text)).collect();
         if let Some(tests) = task.checks.fits(&task.stands()) {
             broken = !tests.newly_broken().is_empty();
+            kept_in = tests.locked && tests.may_miss_something();
             lines.extend(tests.newly_broken().iter().map(|b| format!("{}, line {}: {}", b.file, b.line, b.text)));
             for test in tests.failures().into_iter().filter(|t| !t.before) {
                 let message: Vec<&str> = test.message.lines().take(8).collect();
@@ -1026,7 +1118,8 @@ impl App {
             (true, false) => "Your change has characters in it that don't show:",
             _ => "Your change has mistakes in it:",
         };
-        (!lines.is_empty()).then(|| format!("{first}\n\n{}\n\nPlease correct it.", lines.join("\n\n")))
+        let last = if kept_in { format!("{KEPT_IN} Please correct it.") } else { "Please correct it.".to_owned() };
+        (!lines.is_empty()).then(|| format!("{first}\n\n{}\n\n{last}", lines.join("\n\n")))
     }
 
     /// Put that into the box for writing to the agent, or hand it over for one that works elsewhere.

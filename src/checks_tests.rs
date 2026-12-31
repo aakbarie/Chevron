@@ -31,7 +31,7 @@ fn project() -> TempDir {
 
 fn order(dir: &TempDir, copies: &TempDir, pieces: Vec<Piece>) -> Order {
     let programs = LANGUAGES.map(|l| (l, Some("pretend".to_owned()))).into();
-    Order { root: dir.0.to_string_lossy().into_owned(), pieces, programs, rust: None, data: false, folder: copies.0.clone() }
+    Order { root: dir.0.to_string_lossy().into_owned(), pieces, programs, rust: None, data: false, locked: false, folder: copies.0.clone() }
 }
 
 fn piece(name: &str, before: Option<&str>, after: &str) -> Piece {
@@ -39,7 +39,7 @@ fn piece(name: &str, before: Option<&str>, after: &str) -> Piece {
 }
 
 fn all_names(root: &Path) -> Vec<String> {
-    let mut out: Vec<String> = files(&root.to_string_lossy()).map(|f| f.0).collect();
+    let mut out: Vec<String> = files(&root.to_string_lossy(), None).map(|f| f.0).collect();
     out.sort();
     out
 }
@@ -49,7 +49,7 @@ fn the_copy_has_the_changes_but_no_data_and_no_passwords() {
     let (dir, copies) = (project(), TempDir::new());
     let before = fs::read_to_string(dir.0.join("R/weeks.R")).unwrap();
     let mut order = order(&dir, &copies, vec![piece("R/weeks.R", Some(&before), "new\n"), piece("R/sub/more.R", None, "more\n")]);
-    let copy = Copy::make(&order, &Brake::default()).unwrap();
+    let copy = Copy::make(&order, Side::After, &Brake::default()).unwrap();
     assert_eq!(copy.left_out, ["data/visits.csv", "notes.xlsx"]);
     let mut there = all_names(&copy.at);
     there.retain(|n| n != ".here");
@@ -58,16 +58,26 @@ fn the_copy_has_the_changes_but_no_data_and_no_passwords() {
     assert_eq!(copy.names, expected);
     assert_eq!(fs::read_to_string(copy.at.join("R/weeks.R")).unwrap(), "new\n");
     assert_eq!(fs::read_to_string(dir.0.join("R/weeks.R")).unwrap(), before, "the project stays as it is");
-    copy.put(&order.pieces, |p| p.before.clone()).unwrap();
+    copy.put(&order.pieces, Side::Before).unwrap();
     assert_eq!(fs::read_to_string(copy.at.join("R/weeks.R")).unwrap(), before);
     assert!(!copy.at.join("R/sub/more.R").exists());
     drop(copy);
     assert_eq!(fs::read_dir(&copies.0).unwrap().count(), 0, "nothing stays behind");
 
     order.data = true;
-    let copy = Copy::make(&order, &Brake::default()).unwrap();
+    let copy = Copy::make(&order, Side::After, &Brake::default()).unwrap();
     assert!(copy.left_out.is_empty() && copy.names.iter().any(|n| n == "data/visits.csv"));
     assert!(!copy.at.join(".env").exists() && !copy.at.join(".Renviron").exists(), "passwords never go along");
+}
+
+#[test]
+fn copies_inside_the_project_do_not_copy_each_other() {
+    let dir = project();
+    let copies = TempDir(dir.0.join("cache"));
+    let order = order(&dir, &copies, vec![]);
+    let first = Copy::make(&order, Side::After, &Brake::default()).unwrap();
+    let second = Copy::make(&order, Side::Before, &Brake::default()).unwrap();
+    assert!(!second.names.is_empty() && first.names == second.names, "{:?}", second.names);
 }
 
 #[test]
@@ -142,6 +152,30 @@ fn what_failed_before_is_told_apart() {
     assert_eq!(fs::read_dir(&copies.0).unwrap().count(), 0);
 }
 
+/// What ran in a copy may have put a link in the place of a file. The old text must not go through it.
+#[cfg(unix)]
+#[test]
+fn nothing_is_written_through_what_tests_leave_behind() {
+    let (dir, copies, elsewhere) = (project(), TempDir::new(), TempDir::new());
+    let (target, pretend) = (elsewhere.0.join("settings"), pretend(Arc::default()));
+    fs::write(&target, "mine").unwrap();
+    let link = target.clone();
+    let runner: Runner = Arc::new(move |job, brake, hear| {
+        pretend(job, brake, hear)?;
+        if job.language == Language::R {
+            return Ok(());
+        }
+        let code = job.copy.as_ref().unwrap().join("src/count.py");
+        fs::remove_file(&code).unwrap();
+        std::os::unix::fs::symlink(&link, code).unwrap();
+        Ok(())
+    });
+    let order = order(&dir, &copies, vec![piece("src/count.py", Some("def count(): return 1\n"), "def test_count(): pass\n")]);
+    let (_, tests, _) = tell_of(&order, &runner);
+    assert!(tests.iter().any(|t| t.outcome == Outcome::Failed), "it was compared with the old text: {tests:?}");
+    assert_eq!(fs::read_to_string(target).unwrap(), "mine");
+}
+
 #[test]
 fn a_new_test_cannot_have_failed_before() {
     let (dir, copies, jobs) = (project(), TempDir::new(), Arc::default());
@@ -163,7 +197,7 @@ fn the_sentence_says_what_matters() {
     let (good, bad, old, skip) = (test(Outcome::Passed, false), test(Outcome::Failed, false), test(Outcome::Failed, true), test(Outcome::Skipped, false));
     let say = |state: State, all: &[&Test]| {
         let mut tests = Tests {
-            id: 1, about: vec![], state, tools: vec![], all: all.iter().map(|t| (*t).clone()).collect(), remarks: vec![], left_out: vec![], lacks: vec![], broken: vec![], broken_before: false, compiles: false, built: None, began: Instant::now(), took: Duration::ZERO, brake: Arc::default(),
+            id: 1, about: vec![], state, tools: vec![], all: all.iter().map(|t| (*t).clone()).collect(), remarks: vec![], left_out: vec![], lacks: vec![], broken: vec![], broken_before: false, locked: false, compiles: false, built: None, began: Instant::now(), took: Duration::ZERO, brake: Arc::default(),
         };
         if all.is_empty() {
             tests.lacks = vec!["pytest".into()];
@@ -268,6 +302,32 @@ fn rust_tests_that_fail_have_a_place_and_a_past() {
 }
 
 #[test]
+fn packages_come_before_the_door_is_shut() {
+    let run = |more: Vec<Piece>| {
+        let (dir, copies, jobs) = (rust_project(), TempDir::new(), Jobs::default());
+        write(&dir, &[("core/src/lib.rs", "fine")]);
+        let mut order = order(&dir, &copies, [vec![piece("core/src/lib.rs", Some("fine"), "wrong")], more].concat());
+        let (hands, rooms) = (pretend_rust(SAID, &jobs), Arc::new(Mutex::new(Vec::new())));
+        let (inner, seen) = (hands.run.clone(), Arc::clone(&rooms));
+        let run = Arc::new(move |job: &rust::Job, brake: &Brake, hear: &mut dyn FnMut(&str)| {
+            seen.lock().unwrap().push(job.room.is_some());
+            inner(job, brake, hear)
+        });
+        (order.rust, order.locked) = (Some(rust::Hands { run, ..hands }), true);
+        tell_of(&order, &pretend(Arc::default()));
+        let steps: Vec<(String, bool)> = jobs.lock().unwrap().iter().map(|j| (j.0[0].clone(), j.1)).collect();
+        (steps, rooms.lock().unwrap().clone())
+    };
+    let step = |what: &str, offline| (what.to_owned(), offline);
+    assert_eq!(run(vec![]), (vec![step("fetch", false), step("test", true), step("test", true)], vec![false, true, true]));
+    // Nothing that an agent has chosen is fetched, and no Rust either.
+    for name in ["core/Cargo.toml", "rust-toolchain.toml"] {
+        let old = (name == "core/Cargo.toml").then_some("[package]\nname = \"project-core\"\nversion = \"0.1.0\"\nedition.workspace = true\n");
+        assert_eq!(run(vec![piece(name, old, "[package]\n")]), (vec![step("test", true), step("test", true)], vec![true, true]), "{name}");
+    }
+}
+
+#[test]
 fn rust_code_that_does_not_compile_is_told_apart_as_well() {
     let broken = |told: &[String]| told.iter().filter(|t| t.starts_with("Broken")).cloned().collect::<Vec<_>>();
     let (told, tests, _, jobs) = core_becomes("fine", "odd", vec![], SAID);
@@ -295,7 +355,7 @@ fn the_copy_of_a_rust_project_is_new_for_cargo() {
     let (dir, copies) = (rust_project(), TempDir::new());
     let long_ago = SystemTime::now() - Duration::from_secs(7 * 24 * 3600);
     fs::File::options().append(true).open(dir.0.join("core/src/lib.rs")).unwrap().set_modified(long_ago).unwrap();
-    let copy = Copy::make(&order(&dir, &copies, vec![]), &Brake::default()).unwrap();
+    let copy = Copy::make(&order(&dir, &copies, vec![]), Side::After, &Brake::default()).unwrap();
     assert_eq!(copy.names, [".cargo/config.toml", "Cargo.toml", "core/Cargo.toml", "core/src/lib.rs", "core/tests/agrees_with_r.rs"]);
     let changed = copy.at.join("core/src/lib.rs").metadata().unwrap().modified().unwrap();
     assert!(changed.elapsed().unwrap() < Duration::from_secs(60), "or it would test what it has built for other changes");
@@ -355,21 +415,21 @@ fn tests_with_cargo() {
     let linker = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/app/cargo-config.toml")).unwrap();
     write(&dir, &[(".cargo/config.toml", &linker)]);
     let copies = TempDir::new();
-    let with = |after: &str| {
+    let with = |after: &str, locked: bool| {
         let mut order = order(&dir, &copies, vec![piece("core/src/lib.rs", Some(one), after)]);
-        order.rust = Some(rust::Hands::real());
+        (order.rust, order.locked) = (Some(rust::Hands::real()), locked);
         tell_of(&order, &pretend(Arc::default()))
     };
     // One after the other, so that each would find what the last one has built.
-    for _ in 0..2 {
-        let (told, tests, before) = with(&one.replace("1.0 }", "2.0 }\nfn unused() {}"));
+    for locked in [false, locked::CAN, locked::CAN] {
+        let (told, tests, before) = with(&one.replace("1.0 }", "2.0 }\nfn unused() {}"), locked);
         let failed: Vec<String> = tests.iter().filter(|t| t.outcome == Outcome::Failed).map(|t| format!("{} {}", t.name, t.place())).collect();
         assert_eq!(failed, ["tests::it_was_wrong_before core/src/lib.rs:9", "it_is_one core/tests/agrees.rs:2"], "{told:?}");
         assert_eq!(before, [("core/src/lib.rs".to_owned(), "tests::it_was_wrong_before".to_owned())]);
         assert!(told.iter().any(|t| t.contains("Remark") && t.contains("`unused` is never used")) && told.iter().any(|t| t.starts_with("Tool(\"Cargo 1.")), "{told:?}");
-        let (_, tests, _) = with(&format!("{one}\n"));
+        let (_, tests, _) = with(&format!("{one}\n"), locked);
         assert_eq!(tests.iter().filter(|t| t.outcome == Outcome::Passed).count(), 2, "nothing is left of the last change");
-        let (told, tests, _) = with(&one.replace("1.0 }", "\"one\" }"));
+        let (told, tests, _) = with(&one.replace("1.0 }", "\"one\" }"), locked);
         assert!(tests.is_empty() && told.iter().any(|t| t.contains("Broken(Fault { file: \"core/src/lib.rs\", line: 1, text: \"mismatched types\"")), "{told:?}");
     }
     assert_eq!(fs::read_dir(&copies.0).unwrap().count(), 0);
@@ -392,12 +452,24 @@ fn write(dir: &TempDir, files: &[(&str, &str)]) {
     }
 }
 
+/// R wants no space in the name of the folder for what it keeps for a while.
+fn without_space() -> TempDir {
+    let dir = TempDir(std::env::temp_dir().join(crate::ssh::random_hex()));
+    fs::create_dir(&dir.0).unwrap();
+    dir
+}
+
 fn with(language: Language, program: String, files: &[(&str, &str)], pieces: Vec<Piece>) -> (Vec<String>, Vec<Test>, Vec<(String, String)>) {
-    let (dir, copies, scripts) = (TempDir::new(), TempDir::new(), TempDir::new());
+    let (dir, copies, scripts) = (TempDir::new(), without_space(), TempDir::new());
     write(&dir, files);
     let mut order = order(&dir, &copies, pieces);
     order.programs = vec![(language, Some(program))];
     let out = tell_of(&order, &runner(scripts.0.clone()));
+    if locked::CAN {
+        // Being kept in changes nothing for tests that need nothing else.
+        order.locked = true;
+        assert_eq!(tell_of(&order, &runner(scripts.0.clone())), out);
+    }
     assert_eq!(fs::read_dir(&copies.0).unwrap().count(), 0, "the copy is gone");
     out
 }
@@ -406,7 +478,7 @@ fn reads(language: Language, program: String, files: &[(&str, &str)]) -> Vec<Str
     let scripts = TempDir::new();
     let lines = std::iter::once("syntax".to_owned()).chain(files.iter().map(|(name, text)| format!("{name}\t{}", escape(text).replace('\t', "\\t")))).collect();
     let mut out = Vec::new();
-    let job = Job { language, program, copy: None, project: String::new(), lines };
+    let job = Job { language, program, copy: None, project: String::new(), lines, room: None };
     runner(scripts.0.clone())(&job, &Brake::default(), &mut |line| out.push(line.to_owned())).unwrap();
     assert_eq!(out.pop().as_deref(), Some("done"));
     out
@@ -446,6 +518,64 @@ fn tests_without_pytest() {
     assert_eq!(brief, [("This file could not be read", Outcome::Failed, None), ("Old › test_right", Outcome::Passed, None), ("Old › test_wrong", Outcome::Failed, Some(10))]);
     assert_eq!(before.len(), 2);
     assert!(told.iter().any(|t| t == "Lacks(\"pytest\")"), "{told:?}");
+}
+
+/// A test in R or Python that needs what only the user has.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "starts the installed R and Python"]
+fn tests_that_are_kept_in_reach_nothing_else() {
+    let (dir, copies, scripts, elsewhere) = (TempDir::new(), without_space(), TempDir::new(), TempDir::new());
+    let (port, new) = (std::net::TcpListener::bind("127.0.0.1:0").unwrap(), elsewhere.0.join("new.txt"));
+    let (at, project) = (port.local_addr().unwrap().port(), dir.0.display());
+    write(&dir, &[
+        ("data/visits.csv", "made up\n"),
+        ("tests/test_all.py", &format!(
+            "import os, socket, unittest\nclass T(unittest.TestCase):\n    def test_home(self): os.listdir(os.path.expanduser('~'))\n    def test_data(self): open('{project}/data/visits.csv').read()\n    def test_net(self): socket.create_connection(('127.0.0.1', {at}), 5).close()\n    def test_new(self): open('{}', 'w').close()\n    def test_plain(self): open('here.txt', 'w').close()\n", new.display())),
+        ("tests/testthat/test-all.R", &format!(
+            "test_that('data', expect_equal(readLines('{project}/data/visits.csv'), 'made up'))\ntest_that('net', close(socketConnection('127.0.0.1', {at}, open = 'r+', timeout = 5)))\ntest_that('new', file.create('{}') |> expect_true())\ntest_that('plain', {{ writeLines('a', f <- tempfile()); expect_equal(readLines(f), 'a') }})\n", new.display())),
+    ]);
+    let mut order = order(&dir, &copies, vec![]);
+    order.programs = LANGUAGES.map(|l| (l, crate::session::find(l, "").first().cloned())).into();
+    order.locked = true;
+    let (told, mut tests, _) = tell_of(&order, &runner(scripts.0.clone()));
+    tests.sort_by(|a, b| a.name.cmp(&b.name));
+    let passed: Vec<&str> = tests.iter().filter(|t| t.outcome == Outcome::Passed).map(|t| t.name.as_str()).collect();
+    assert_eq!((passed, tests.len()), (vec!["T › test_plain", "plain"], 9), "{told:?} {tests:?}");
+    assert!(!new.exists());
+}
+
+/// The environment of Python is in the project, and the library of R only points to a place for all projects.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "starts the installed R and Python"]
+fn packages_that_belong_to_a_project_are_found_from_inside() {
+    let (dir, copies, scripts, shared) = (TempDir::new(), without_space(), TempDir::new(), TempDir::new());
+    let done = |command: &mut Command| {
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let [r, python] = LANGUAGES.map(|l| crate::session::find(l, "").first().expect("it is installed").clone());
+    done(Command::new(&python).args(["-m", "venv", "--without-pip"]).arg(dir.0.join(".venv")));
+    let mut inside = fs::read_dir(dir.0.join(".venv/lib")).unwrap().flatten();
+    fs::write(inside.next().unwrap().path().join("site-packages/made_up.py"), "two = 2\n").unwrap();
+    let said = done(Command::new(&r).args(["--no-echo", "--vanilla", "-e", "cat(find.package('R6'), R.version$platform, paste(R.version$major, sub('[.].*', '', R.version$minor), sep = '.'), sep = '\\n')"]));
+    let [package, platform, version] = said.lines().collect::<Vec<_>>()[..] else { panic!("{said}") };
+    done(Command::new("/bin/cp").arg("-R").args([Path::new(package), &shared.0.join("R6")]));
+    let library = dir.0.join(format!("renv/library/macos/R-{version}/{platform}"));
+    fs::create_dir_all(&library).unwrap();
+    std::os::unix::fs::symlink(shared.0.join("R6"), library.join("R6")).unwrap();
+    write(&dir, &[
+        ("tests/test_all.py", "import unittest, made_up\nclass T(unittest.TestCase):\n    def test_two(self): self.assertEqual(made_up.two, 2)\n"),
+        ("tests/testthat/test-all.R", "test_that('linked', { expect_match(find.package('R6'), 'chevron test'); expect_true(is.function(R6::R6Class)) })\n"),
+    ]);
+    let mut order = order(&dir, &copies, vec![]);
+    order.programs = vec![(Language::R, Some(r)), (Language::Python, Some(dir.0.join(".venv/bin/python").to_string_lossy().into_owned()))];
+    order.locked = true;
+    let (told, tests, _) = tell_of(&order, &runner(scripts.0.clone()));
+    let brief: Vec<_> = tests.iter().map(|t| (t.name.as_str(), t.outcome)).collect();
+    assert_eq!(brief, [("linked", Outcome::Passed), ("T › test_two", Outcome::Passed)], "{told:?} {tests:?}");
 }
 
 const WEEKS: &str = "week_of <- function(day) as.integer(format(as.Date(day), \"%V\"))\n";
@@ -501,6 +631,7 @@ fn tests_without_end_can_be_stopped() {
     write(&dir, &[("tests/test_long.py", "import time, unittest\nclass Long(unittest.TestCase):\n    def test_a(self): pass\n    def test_b(self): time.sleep(600)\n")]);
     let mut order = order(&dir, &copies, vec![]);
     order.programs = vec![(Language::Python, Some(crate::session::find(Language::Python, "").first().expect("Python is installed").clone()))];
+    order.locked = locked::CAN;
     let (brake, began, runner) = (Brake::default(), Instant::now(), runner(scripts.0.clone()));
     thread::scope(|scope| {
         scope.spawn(|| {

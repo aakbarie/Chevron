@@ -523,6 +523,8 @@ impl App {
         let tests = task.checks.tests.as_ref().map(|t| t.all.as_slice()).unwrap_or_default();
         let count = |outcome| tests.iter().filter(|t| t.outcome == outcome).count();
         let note = Note::new(Sort::Code, "Tested what an agent proposed").about(&task.title).of(&task.root).with("agent", task.who.name());
+        let locked = task.checks.tests.as_ref().is_some_and(|t| t.locked);
+        let note = note.with("could reach", if locked { "only the copy" } else { "the network and all files" });
         let note = note.with("passed", count(checks::Outcome::Passed)).with("failed", count(checks::Outcome::Failed)).with("skipped", count(checks::Outcome::Skipped));
         vec![note.list("those that failed", tests.iter().filter(|t| t.outcome == checks::Outcome::Failed).map(|t| t.name.clone())).ended(outcome)]
     }
