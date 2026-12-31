@@ -18,6 +18,8 @@ use dataflow::{Flow, LEFT_OUT, Sort, To};
 use serde_json::{Value, json};
 
 use crate::agent::inside;
+use crate::audit::Log;
+use crate::audited::used_tool;
 use crate::board::{self, Board, Idea, Item, State};
 use crate::delivery;
 use crate::folder::Folder;
@@ -57,6 +59,7 @@ pub struct Server {
     flow: Flow,
     mailbox: Mailbox,
     history: Option<History>,
+    log: Log,
     /// Read again for every call, as the user may change their mind while an agent works.
     settings: Box<dyn Fn() -> Settings + Send + Sync>,
     index: Mutex<Option<(Instant, Arc<Index>)>>,
@@ -113,12 +116,18 @@ impl Server {
         self
     }
 
+    /// Write down what agents do with these tools.
+    pub fn with_log(mut self, log: Log) -> Self {
+        self.log = log;
+        self
+    }
+
     pub fn new(project: Result<(Folder, Mailbox), String>, flow: Flow, settings: impl Fn() -> Settings + Send + Sync + 'static) -> Self {
         let (place, mailbox, trouble) = match project {
             Ok((place, mailbox)) => (place, mailbox, None),
             Err(why) => (Folder::default(), Mailbox { folder: PathBuf::new() }, Some(why)),
         };
-        Self { root: place.key(), place, by: None, trouble, flow, mailbox, history: None, settings: Box::new(settings), index: Mutex::new(None), skips: Skips::default(), client: Mutex::new("An agent".into()), closed: AtomicBool::new(false) }
+        Self { root: place.key(), place, by: None, trouble, flow, mailbox, history: None, log: Log::default(), settings: Box::new(settings), index: Mutex::new(None), skips: Skips::default(), client: Mutex::new("An agent".into()), closed: AtomicBool::new(false) }
     }
 
     /// Work for a task in the window. What the agent proposes belongs to it.
@@ -251,8 +260,17 @@ impl Server {
 
     // ---- Tools
 
-    /// `None` if there is no such tool.
+    /// Do what an agent asks for, and write it down before the agent gets its answer. `None` if there is no such tool.
     fn call(&self, agent: &str, tool: &str, given: &Value) -> Option<Said> {
+        let said = self.act(agent, tool, given);
+        if self.log.listens() {
+            self.log.add(used_tool(agent, &self.root, tool, given, said.as_ref()));
+            self.log.finish(Duration::from_secs(5));
+        }
+        said
+    }
+
+    fn act(&self, agent: &str, tool: &str, given: &Value) -> Option<Said> {
         let to = To::new(dataflow::Kind::Agent, agent);
         let act: &dyn Fn() -> Said = match tool {
             "list_files" => &|| self.list_files(&to, given),
@@ -1306,6 +1324,27 @@ mod tests {
         assert!(desk.tool("read_memory", json!({ "name": "Flu/data/visits.csv" })).is_err(), "data is never read");
         desk.settings.lock().unwrap().use_memory = false;
         assert!(desk.tool("search_memory", json!({ "question": "drop duplicate" })).is_err(), "it can be switched off while the agent works");
+    }
+
+    #[test]
+    fn everything_an_agent_does_is_in_the_audit_log() {
+        use crate::audit::{self, Question};
+        let mut desk = Desk::new();
+        let place = TempDir::new();
+        desk.server.log = audit::tests::log_in(&place);
+        desk.tool("read_file", json!({ "path": "README.md" })).unwrap();
+        assert!(!audit::tests::book_in(&place).file.exists(), "nobody has turned it on");
+        desk.server.log.turn(true);
+        let text = desk.tool("read_file", json!({ "path": "README.md" })).unwrap().concat();
+        _ = desk.tool("read_file", json!({ "path": "../secret.txt" })).unwrap_err();
+        desk.tool("propose_file", json!({ "path": "new.R", "text": "password = 'hunter2'\nplot(1)\n", "why": "It is needed." })).unwrap();
+        let mut entries = audit::tests::book_in(&place).find(&Question::default(), 100).unwrap().entries;
+        entries.reverse();
+        let short: Vec<String> = entries[1..].iter().map(|e| format!("{}: {} ({})", e.what, e.about, e.outcome)).collect();
+        assert_eq!(short, ["Used the tool read_file: README.md (Done)", "Used the tool read_file: ../secret.txt (Failed)", "Used the tool propose_file: new.R (Done)"]);
+        assert!(entries[1..].iter().all(|e| e.project == desk.server.root && e.who != "Ana"), "{entries:?}");
+        assert_eq!(entries[1].details()["bytes in the answer"], text.len());
+        assert!(entries[3].details.contains("plot(1)") && entries[3].details.contains("It is needed.") && !entries[3].details.contains("hunter2"), "{}", entries[3].details);
     }
 
     #[test]

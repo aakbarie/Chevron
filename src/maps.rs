@@ -747,6 +747,7 @@ impl App {
         if let Some(id) = self.maps.iter().find(|m| m.layers.first().is_some_and(|l| l.source == source)).map(|m| m.id) {
             return self.show_map(id);
         }
+        self.witness_map(&source);
         let (id, layer) = (self.new_id(), self.new_id());
         let post = self.posting(ctx);
         let painter = map_paint::painter(move |done| post(Event::Drawn(id, Box::new(done))));
@@ -769,6 +770,7 @@ impl App {
 
     /// Put one more layer on the map that is on show.
     pub fn add_layer(&mut self, ctx: &Context, source: Source) {
+        self.witness_map(&source);
         let id = self.new_id();
         let Some(map) = self.map() else { return };
         match map.layers.iter_mut().find(|l| l.source == source) {

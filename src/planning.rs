@@ -278,7 +278,10 @@ impl App {
     /// Change an item on screen at once, and in its file right after.
     pub fn change_item(&mut self, ctx: &Context, key: &str, act: impl Fn(&mut Item) + Send + 'static) {
         if let Some(item) = Arc::make_mut(&mut self.planning.board).items.iter_mut().find(|i| i.key == key) {
+            let before = item.clone();
             act(item);
+            let after = item.clone();
+            self.witness_item(&self.planning.root, &before, &after);
         }
         let (folder, key) = (self.planning.folder.clone(), key.to_owned());
         self.save_board(ctx, move || board::change(&folder, &key, |item| { act(item); Ok(()) }).map(|_| None));
@@ -422,7 +425,9 @@ impl App {
         if let Some(task) = self.talk_of(&letter) {
             // A conversation has one plan at a time: the latest one, which says everything.
             let older: Vec<usize> = self.planning.plans.iter().enumerate().filter(|(_, p)| p.letter.by == letter.by && same_path(&p.letter.root, &letter.root)).map(|(i, _)| i).collect();
-            let ids: Vec<String> = older.into_iter().rev().map(|i| self.planning.plans.remove(i).letter.id).collect();
+            let older: Vec<Letter> = older.into_iter().rev().map(|i| self.planning.plans.remove(i).letter).collect();
+            older.iter().for_each(|letter| self.witness_replaced(letter));
+            let ids: Vec<String> = older.into_iter().map(|letter| letter.id).collect();
             self.answer(ctx, &ids, &Answer::Failed("Your newer plan took its place.".into()));
             let room = self.room_at(&letter.root).unwrap_or(self.rooms.front());
             self.within(room, |app| app.planning.planners.iter_mut().filter(|p| p.task == task).for_each(|p| p.stage = Stage::Proposed));

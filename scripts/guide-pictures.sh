@@ -56,6 +56,8 @@ J0-terminal terminal
 K0-open-on-a-server server
 M3-tests-fail tests-fail
 O1-accepted history
+O6-audit-log audit-log
+O8-audit-checked audit-checked
 Q4-add-a-picture add-picture
 U2-request-problem ask-request
 LIST

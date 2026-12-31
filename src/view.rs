@@ -29,6 +29,7 @@ use crate::chain_view;
 use crate::guide_view;
 use crate::help::{Step, Tongue};
 use crate::help_view;
+use crate::audit_view;
 use crate::hub_view;
 use crate::history_view;
 use crate::document::{Document, file_name};
@@ -132,7 +133,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         agent_view::panel(app, ui);
     }
     status(app, ui);
-    if in_folder || !app.docs.is_empty() || app.memory.shown || app.exploring || app.overview.shown || app.requests.shown || app.integrations.shown || app.search.shown || app.past.shown || !app.tables.is_empty() || !app.maps.is_empty() {
+    if in_folder || !app.docs.is_empty() || app.memory.shown || app.exploring || app.overview.shown || app.requests.shown || app.integrations.shown || app.search.shown || app.past.shown || app.audit.shown || !app.tables.is_empty() || !app.maps.is_empty() {
         top(app, ui, show_files, show_agents);
     }
     if app.results_shown() {
@@ -149,6 +150,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         () if app.repo.shown => git_view::page(app, ui),
         () if app.search.shown => search_view::page(app, ui),
         () if app.past.shown => history_view::page(app, ui),
+        () if app.audit.shown => audit_view::page(app, ui),
         () if app.memory.shown => memory_view::page(app, ui),
         () if app.exploring => explorer_view::page(app, ui),
         () if app.table.is_some() => table_view::page(app, ui),
@@ -362,6 +364,7 @@ fn top(app: &mut App, ui: &mut Ui, files_shown: bool, agents_shown: bool) {
                 Some(Command::ShareProject),
                 Some(Command::Deploy),
                 Some(Command::WhatLeft),
+                Some(Command::ShowAuditLog),
                 Some(Command::Commands),
             ] {
                 match command {
@@ -485,6 +488,10 @@ fn tabs(app: &mut App, ui: &mut Ui) {
             }
             if app.past.shown {
                 let (tab, close) = tab(ui, look, "History", true, false);
+                done = close.clicked() || tab.middle_clicked();
+            }
+            if app.audit.shown {
+                let (tab, close) = tab(ui, look, "Audit Log", true, false);
                 done = close.clicked() || tab.middle_clicked();
             }
             if app.memory.shown {
@@ -634,6 +641,7 @@ fn status(app: &mut App, ui: &mut Ui) {
         if shown && app.active.is_some() {
             help_view::status(app, &mut right, look);
         }
+        audit_view::status(app, &mut right, look, &ctx);
         if let Some(text) = transfer_view::in_short(app) {
             ctx.request_repaint_after_secs(0.2);
             if quiet(&mut right, look, &text).clicked() && app.dialog.is_none() {

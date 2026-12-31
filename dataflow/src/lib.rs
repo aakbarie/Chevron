@@ -55,11 +55,36 @@ impl fmt::Display for Refused {
     }
 }
 
+/// Hears of everything that leaves or has to stay, right after it was written down.
+pub trait Witness: Send + Sync {
+    fn see(&self, entry: &Entry);
+}
+
+/// Where it is written down what leaves.
+#[derive(Clone, Default)]
+struct Record {
+    journal: Option<Journal>,
+    witness: Option<Arc<dyn Witness>>,
+}
+
+impl Record {
+    fn write(&self, entry: &mut Entry) -> Result<(), String> {
+        let result = self.journal.as_ref().map_or(Ok(()), |j| j.write(entry));
+        if let Some(witness) = &self.witness {
+            if let Err(e) = &result {
+                entry.refused.get_or_insert_with(|| format!("It could not be written down: {e}"));
+            }
+            witness.see(entry);
+        }
+        result
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Flow {
     rules: Rules,
     finders: Vec<Arc<dyn Finder>>,
-    journal: Option<Journal>,
+    record: Record,
 }
 
 /// Something that may leave, to one place only. Nothing outside this library can make one.
@@ -69,7 +94,7 @@ pub struct Cleared<T> {
     to: To,
     entry: Entry,
     left_out: BTreeMap<What, usize>,
-    journal: Option<Journal>,
+    record: Record,
 }
 
 /// Files to be copied as they are.
@@ -90,7 +115,13 @@ pub struct Parcel<'a> {
 impl Flow {
     /// Without a journal nothing is written down. Only tests should do that.
     pub fn new(rules: Rules, journal: Option<Journal>) -> Self {
-        Self { rules, finders: Vec::new(), journal }
+        Self { rules, finders: Vec::new(), record: Record { journal, witness: None } }
+    }
+
+    /// Tell somebody else as well from now on.
+    pub fn witnessed(mut self, by: Arc<dyn Witness>) -> Self {
+        self.record.witness = Some(by);
+        self
     }
 
     /// Look with more than patterns from now on.
@@ -100,7 +131,7 @@ impl Flow {
     }
 
     pub fn journal(&self) -> Option<&Journal> {
-        self.journal.as_ref()
+        self.record.journal.as_ref()
     }
 
     /// Why nothing at all may leave, if the rules from outside could not be understood.
@@ -149,7 +180,7 @@ impl Flow {
         let clean = self.clean(text);
         entry.size = clean.text.len() as u64;
         entry.left_out = clean.left_out.iter().map(|(what, n)| (what.name().to_owned(), *n)).collect();
-        Ok(Cleared { inside: clean.text, to: to.clone(), entry, left_out: clean.left_out, journal: self.journal.clone() })
+        Ok(Cleared { inside: clean.text, to: to.clone(), entry, left_out: clean.left_out, record: self.record.clone() })
     }
 
     /// Whether a file may go somewhere without anybody choosing it. If not, that is written down.
@@ -181,7 +212,7 @@ impl Flow {
         }
         let names: Vec<String> = files.iter().map(|f| f.0.clone()).collect();
         (entry.count, entry.what) = (names.len(), names.iter().map(|n| self.clean(n).text).collect());
-        Ok(Cleared { inside: Files { from: from.into(), names }, to: to.clone(), entry, left_out: BTreeMap::new(), journal: self.journal.clone() })
+        Ok(Cleared { inside: Files { from: from.into(), names }, to: to.clone(), entry, left_out: BTreeMap::new(), record: self.record.clone() })
     }
 
     /// Clear files that another program is going to send, such as the commits that Git pushes: their names and
@@ -200,7 +231,7 @@ impl Flow {
         let names: Vec<String> = files.iter().map(|f| f.0.clone()).collect();
         let mut entry = self.entry(to, project, names.clone());
         entry.size = files.iter().map(|f| f.1).sum();
-        Ok(Cleared { inside: names, to: to.clone(), entry, left_out: BTreeMap::new(), journal: self.journal.clone() })
+        Ok(Cleared { inside: names, to: to.clone(), entry, left_out: BTreeMap::new(), record: self.record.clone() })
     }
 
     pub fn parcel(&self, to: &To, project: &str) -> Parcel<'_> {
@@ -249,10 +280,8 @@ impl Flow {
     fn refuse(&self, mut entry: Entry, why: String) -> Refused {
         let what = entry.what.first().cloned().unwrap_or_default();
         entry.refused = Some(why.clone());
-        if let Some(journal) = &self.journal {
-            // Nothing leaves, so it does not matter much if this fails.
-            _ = journal.write(&mut entry);
-        }
+        // Nothing leaves, so it does not matter much if this fails.
+        _ = self.record.write(&mut entry);
         Refused { what, why }
     }
 }
@@ -282,7 +311,7 @@ impl Parcel<'_> {
         self.entry.count = self.files.len();
         self.entry.what = self.files.iter().map(|f| self.flow.clean(&f.0).text).collect();
         self.entry.size = self.files.iter().map(|f| f.1.len() as u64).sum();
-        Cleared { inside: self.files, to: self.to, entry: self.entry, left_out: BTreeMap::new(), journal: self.flow.journal.clone() }
+        Cleared { inside: self.files, to: self.to, entry: self.entry, left_out: BTreeMap::new(), record: self.flow.record.clone() }
     }
 }
 
@@ -298,11 +327,11 @@ impl<T> Cleared<T> {
 
     /// Put it into another form, or send less of it.
     pub fn map<U>(self, change: impl FnOnce(T) -> U) -> Cleared<U> {
-        Cleared { inside: change(self.inside), to: self.to, entry: self.entry, left_out: self.left_out, journal: self.journal }
+        Cleared { inside: change(self.inside), to: self.to, entry: self.entry, left_out: self.left_out, record: self.record }
     }
 
     pub fn try_map<U, E>(self, change: impl FnOnce(T) -> Result<U, E>) -> Result<Cleared<U>, E> {
-        Ok(Cleared { inside: change(self.inside)?, to: self.to, entry: self.entry, left_out: self.left_out, journal: self.journal })
+        Ok(Cleared { inside: change(self.inside)?, to: self.to, entry: self.entry, left_out: self.left_out, record: self.record })
     }
 
     /// Take it out in order to send it now. What cannot be written down does not leave.
@@ -311,9 +340,7 @@ impl<T> Cleared<T> {
         if self.to != *to {
             return Err(Refused { what, why: format!("This was meant for {}, and not for {}.", self.to.name, to.name) });
         }
-        if let Some(journal) = &self.journal {
-            journal.write(&mut self.entry).map_err(|e| Refused { what, why: format!("Nothing was sent, because Chevron could not write down what leaves this computer: {e}") })?;
-        }
+        self.record.write(&mut self.entry).map_err(|e| Refused { what, why: format!("Nothing was sent, because Chevron could not write down what leaves this computer: {e}") })?;
         Ok(self.inside)
     }
 }
@@ -470,6 +497,31 @@ mod tests {
         let flow = Flow::new(Rules::default(), Some(Journal { folder: folder.0.join("blocked") }));
         let refused = flow.text(&agent(), "Flu", vec![], "hello").unwrap().deliver(&agent()).unwrap_err();
         assert!(refused.why.starts_with("Nothing was sent"), "{refused}");
+    }
+
+    #[test]
+    fn a_witness_hears_what_left_and_what_did_not() {
+        #[derive(Default)]
+        struct Listener(std::sync::Mutex<Vec<Entry>>);
+        impl Witness for Listener {
+            fn see(&self, entry: &Entry) {
+                self.0.lock().unwrap().push(entry.clone());
+            }
+        }
+        let folder = Folder::new("witness");
+        folder.write("blocked", "");
+        let listener = Arc::new(Listener::default());
+        for (journal, works) in [("journal", true), ("blocked", false)] {
+            let flow = Flow::new(Rules::default(), Some(Journal { folder: folder.0.join(journal) })).witnessed(listener.clone());
+            let text = flow.text(&agent(), "Flu", vec!["Your message".into()], "hello, password = 'hunter2'").unwrap();
+            assert!(listener.0.lock().unwrap().is_empty(), "nothing has left yet");
+            assert_eq!(text.deliver(&agent()).is_ok(), works);
+            assert!(flow.may(&agent(), "Flu", "data/a.csv").is_err());
+            let heard = std::mem::take(&mut *listener.0.lock().unwrap());
+            let refused: Vec<bool> = heard.iter().map(|e| e.refused.is_some()).collect();
+            assert_eq!(refused, [!works, true]);
+            assert!(heard[0].to == "Claude Code" && heard[0].left_out.len() == 1 && !format!("{heard:?}").contains("hunter2"), "{heard:?}");
+        }
     }
 
     #[test]

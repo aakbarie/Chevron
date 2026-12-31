@@ -77,11 +77,18 @@ impl Drop for Door {
         self.shut.store(true, Ordering::Relaxed);
         _ = fs::remove_file(&self.file);
         for guest in hold(&self.guests).drain(..) {
-            _ = guest.shutdown(Shutdown::Both);
+            hang_up(&guest);
         }
         // The one that listens only looks up when somebody comes.
         _ = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port));
     }
+}
+
+/// End both directions, one after the other. A Mac refuses to do it in one go if the other side has ended one already,
+/// and then that side would wait for ever.
+fn hang_up(line: &TcpStream) {
+    _ = line.shutdown(Shutdown::Write);
+    _ = line.shutdown(Shutdown::Read);
 }
 
 /// Talk with whoever knows the secret, until they hang up.
@@ -102,7 +109,7 @@ fn attend(line: TcpStream, secret: &str, shut: &AtomicBool, guests: &Mutex<Vec<T
         guests.push(line.try_clone().ok()?);
     }
     server().serve(input, BufWriter::new(&line));
-    _ = line.shutdown(Shutdown::Both);
+    hang_up(&line);
     Some(())
 }
 

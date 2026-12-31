@@ -449,7 +449,26 @@ A proposal says at the top whether it works, in one sentence: "All 42 tests pass
 - **Rust** has to compile first. If it doesn't, the page shows the lines that are to blame, and says whether it compiled before the change. What is built stays in `target/checks` in your project, so the first time takes minutes and the next ones seconds.
 - If a change chooses other packages for Rust, the tests use only those that are on your computer already. Chevron doesn't fetch packages that an agent has chosen.
 
-Tests run on a copy of the project, on this computer, and the copy goes away afterwards. Files with passwords stay out of it, and so do data files outside the tests, unless you choose **Copy These Too**. Keys from Integrations and other variables that look like keys are not passed on. This is no locked room: tests can still use the network and other files, just as if you ran them yourself. Tests end after 15 minutes at the latest.
+Tests run on a copy of the project, on this computer, and the copy goes away afterwards. Files with passwords stay out of it, and so do data files outside the tests, unless you choose **Copy These Too**. Keys from Integrations and other variables that look like keys are not passed on. Tests end after 15 minutes at the latest.
+
+**On a Mac, the tests are kept in.** They run in the sandbox that macOS brings along, and so does everything that they start:
+
+| They can | They can't |
+|---|---|
+| Read and write in the copy, and in a folder for temporary files | Read or write any other file of yours, also not the data that the copy leaves out |
+| Read the programs and packages they need: R, Python, Rust, Homebrew, and those of the project | Change a program or a package |
+| Start other programs, and work together with them | Use the network, not even to reach another program on this computer |
+| | Ask other programs for something: open a page, read the clipboard or the keychain, control an app |
+
+- They can still find out whether a file with a certain name exists, but not what is in it.
+- Cargo first fetches packages that the project uses already. That happens outside, before any code runs. Building and testing happen inside. If the agent has changed which packages or which Rust the project uses, nothing is fetched.
+- `target/checks` in the project stays writable, because Rust builds there.
+- Python packages that you installed from a folder of your own (`pip install -e`) are not found, except for the project itself.
+- Some tests need more, such as a database, a web server or a cluster with `makePSOCKcluster`. If any fail, **Give Them Access** runs the tests of this project without the sandbox from then on, as if you ran them yourself. **Keep Them In** takes that back. The audit log says for each run what the tests could reach.
+
+**On Windows and Linux there is no sandbox yet.** Tests can use the network and all your files there, just as if you ran them yourself. The page says so before you press **Run Tests**.
+
+How far the sandbox is tested: with the real R, Python and Rust on a Mac with macOS 27. The tests try to read, write and connect to what they shouldn't, and also run ordinary ones. Apple calls the program behind it, `sandbox-exec`, outdated, but still ships it. If it is gone one day, tests don't run at all until you give them access.
 
 Projects on a server aren't checked. R tests have to be in `tests/testthat`, and Rust needs a `Cargo.toml` in the project's own folder. Tests of Rust may take up to 30 minutes with everything they build.
 
@@ -641,6 +660,61 @@ Everything that Chevron sends to an agent, to the team's folder, to Posit Connec
 - An organisation can make the rules stricter in `defaults.json`.
 
 It can't recognise people's names in a text. [dataflow/README.md](dataflow/README.md) has the full table, the rules and the limits.
+
+## Audit log
+
+If somebody may ask later who did what and when, turn on the audit log: select **Show or Hide Audit Log** in the menu, then **Turn On Audit Log**. From then on, Chevron writes down what happens in it, in an SQLite database of its own. It is off until you turn it on, and **Audit log on** at the bottom of the window shows that it is on.
+
+![The audit log with a morning's work: code, an agent, files, a commit and something that was refused](docs/images/audit-log.png)
+
+| Written down | Examples |
+|---|---|
+| Files | Opened, saved, created, moved, copied, binned, shared, searched, replaced in many files. Uploads and downloads, with what didn't come along and why. What was opened or saved has its size and SHA-256, and saving also the number of changed lines. |
+| Code | What ran, with its text, the program and the file, and whether it worked, failed or was stopped. Which terminals and programs in them were started. Tests of what an agent proposed. |
+| Agents | What they were asked, answered, did and proposed, each use of a tool of Chevron, and what you decided. Which model they used, if it is one from Microsoft Foundry. Why one was not asked. |
+| What left this computer | The same as under [What may leave this computer](#what-may-leave-this-computer), also what was refused |
+| Git | Commits with their number, message and files, pulls, pushes and switches |
+| Boards and requests | What changed on a board, specifications that you started, requests, decisions, approvals and plans |
+| Settings and sign-ins | Each setting with its old and its new value, and where you signed in: also GitHub with a key, and Microsoft Foundry |
+| Commands and projects | Every command, projects that were opened or closed, connections to servers that were made or lost, the start and the end of Chevron |
+
+Each entry also has the time to the millisecond, the user or the agent, the account, the computer and the version of Chevron. Click an entry to see all of it. You can search, choose one kind of entry or a time, and **Export…** saves everything that fits as a table for Excel.
+
+A project on a server is in the log under the name of the server and its folder, such as `ssh://lab/home/ana/flu`. An agent that works there uses Chevron's tools through the window, so all of it is in the same log.
+
+**What isn't in it:**
+
+- What other people or programs do on a server.
+- What you type in a terminal, and what a program there does.
+- What code prints, and which files it reads or writes by itself. If code fails, the log says so, but not what the error said, because an error can quote data. The same goes for tests that can't run.
+- Passwords, keys and labelled personal numbers. They are taken out first, as for agents. Names of people in code, questions or answers are not recognised, and stay.
+- What other programs do with your files. Chevron only notices if a file is open.
+- The own tools of an agent that you start elsewhere.
+- Texts of more than 20,000 letters are cut. Their full size and SHA-256 are kept.
+
+**Nobody can change it unnoticed.** Chevron only adds entries, and the database refuses to change or delete one. Someone who gets around that breaks the chain: each entry has a seal, which is a SHA-256 of the entry and of the seal before it. **Check for Changes** goes through all of them, and names the first one that is wrong or gone. Someone who may write in the file could still make all seals anew. To rule that out, note the number and the seal that the check shows somewhere else, such as in an email to a colleague.
+
+You don't need Chevron for this check. This does the same in Python:
+
+```python
+import hashlib, json, sqlite3, sys
+
+before = ""
+for number, *texts, seal in sqlite3.connect(sys.argv[1]).execute("SELECT * FROM entry ORDER BY number"):
+    entry = json.dumps([number, texts], ensure_ascii=False, separators=(",", ":"))
+    if texts[-1] != before or hashlib.sha256(entry.encode()).hexdigest() != seal:
+        sys.exit(f"Something is wrong at entry {number}.")
+    before = seal
+print(f"All entries fit. The last one is {number} with the seal {seal}.")
+```
+
+**Where it is:** `%LOCALAPPDATA%\Chevron\Audit Log\audit.sqlite`, or `~/.local/share/chevron/Audit Log/audit.sqlite` on a Mac and on Linux. There is one for each user of a computer. All windows write into it, and so do agents that use Chevron's tools elsewhere. Chevron never deletes anything from it and sends it nowhere, so copy it if you have to keep it for years. On a Mac and on Linux, only you can read the file.
+
+**For an organisation:** `{"audit": "always"}` in `defaults.json` turns it on for everyone who uses this copy, and nobody can turn it off in the window. A mistake in that file counts as a yes. This doesn't stop somebody who can change `defaults.json` or the database.
+
+If the log can't be written, for example because the disk is full, Chevron says so, keeps up to 10,000 entries in memory and tries again every five seconds. Your work goes on in the meantime. What is still waiting when Chevron closes is lost.
+
+Chevron uses the SQLite that Windows 10 and later, macOS and nearly every Linux bring along, so there is nothing to install. **How far this is tested:** in Chevron's window with made-up work, and with the real program for an agent, on a Mac with macOS 27. On Windows and Linux, only the tests have run. For servers, GitHub with a key and Microsoft Foundry, only with pretend ones.
 
 ## Projects
 
@@ -921,6 +995,8 @@ The Git tests need Git. They use settings and folders of their own, and no netwo
 `cargo test a_new_rust_program_works -- --ignored` and `cargo test tests_with_cargo -- --ignored` build a small project in `target/rust-check` with the installed Rust, and `cargo test a_new_app_works -- --ignored` a whole scientific app in `target/app-check`. That one needs the network, and takes some minutes the first time. On Linux, `scripts/linux.sh projects` runs all of them, and so does GitHub for every push.
 
 Tests that start real programs, such as R, Python or a shell, are left out of a plain `cargo test`, because security software may report them. `cargo test -- --ignored with_the_installed` runs them. The two with `with_the_installed_ssh` in their names need a `cargo build` before them. They make a key in an empty folder and look for a server that can't exist.
+
+`cargo test checks::tests -- --ignored` runs tests with the installed R, Python and Rust, on a Mac also in the sandbox. One of them needs pytest and Ruff in `target/checks/python`. A sandbox can't start inside another one, so the tests in `src/locked.rs` fail if you run them there.
 
 `cargo test the_real_rules -- --ignored` takes a request through your own rules. Set `CHEVRON_TEST_RULES` to their folder first. It works on a copy, and never touches real requests.
 

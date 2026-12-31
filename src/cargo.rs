@@ -78,8 +78,11 @@ pub fn analyzer(cargo: &Path, folder: &str) -> Option<PathBuf> {
 }
 
 /// Such as “1.95.0”, for the Rust that this project uses.
-pub fn version(cargo: &Path, folder: &str) -> Option<String> {
-    let said = hidden(command(cargo, folder).arg("--version")).output().ok()?;
+pub fn version(cargo: &Path, folder: &str, set: &dyn Fn(&mut Command)) -> Option<String> {
+    let mut command = command(cargo, folder);
+    command.arg("--version");
+    set(&mut command);
+    let said = hidden(&mut command).output().ok()?;
     Some(String::from_utf8_lossy(&said.stdout).split_whitespace().nth(1)?.to_owned())
 }
 

@@ -50,6 +50,8 @@ Put them under `flow` in `defaults.json`, next to the program:
 
 Each thing that left, or was refused, is one line in a file for the month. It holds the time, the place, the project, the names of the files, their size, and what kinds of things were taken out. It never holds the contents. On Windows the files are in `%APPDATA%\Chevron\What Left`, on Linux in `~/.config/chevron/What Left`. If a line can't be written, nothing is sent.
 
+A `Witness` hears about each of these lines, too. That is how they get into Chevron's audit log, if somebody has turned it on.
+
 ## How the code enforces it
 
 Code that sends something only accepts a `Cleared` value. Only this library can make one, it is good for one destination, and taking the content out writes the line in the record.

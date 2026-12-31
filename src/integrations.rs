@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
 use crate::app::{App, Dialog, Event};
+use crate::audit::{Note, Sort};
 use crate::memory::same_path;
 use crate::oauth::{self, Fault, Provider, Tokens};
 use crate::session::{Code, Language};
@@ -695,6 +696,8 @@ impl App {
         }
         self.integrations.tried.remove(&id);
         self.look_at_integrations();
+        self.record(Note::new(Sort::Settings, "Saved the keys of an integration").about(&name));
+        self.witness_settings();
         Ok(name)
     }
 

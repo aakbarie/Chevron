@@ -10,6 +10,7 @@ use eframe::egui::Context;
 use serde_json::{Value, json};
 
 use crate::app::{App, Dialog, Event};
+use crate::audit::{Note, Outcome, Sort};
 use crate::bundle::{self, Found, Kind, Plan, Programs, closest};
 use crate::explorer::name_of;
 use crate::explorer_view::how_large;
@@ -659,6 +660,7 @@ impl App {
         let Some(Ok(plan)) = &deploy.plan else { return };
         let target = if new { None } else { deploy.app().and_then(|f| self.earlier(f)) };
         let order = Order { plan: plan.clone(), title: deploy.title.trim().to_owned(), server, key, target, programs: self.programs_for(&deploy.root), flow: self.flow.clone() };
+        self.record(Note::new(Sort::Program, "Started to deploy an app").about(&order.title).of(&deploy.root).with("server", order.server.as_str()).with("in place of", order.target.as_ref().map(|t| t.url.clone())).ended(Outcome::Started));
         let progress = Arc::new(Mutex::new(Progress::default()));
         if let Some(deploy) = &mut self.deploy {
             deploy.running = Some(progress.clone());

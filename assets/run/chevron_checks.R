@@ -5,6 +5,9 @@
 # a test file to run alone ("only") or a file with changes ("changed"). R is started in the folder that the tests run
 # in, which is a copy of the project. CHEVRON_PROJECT has the path of the original, for the packages in there.
 #
+# Tests that are kept in cannot read the files that say where packages are. So "places" asks for that before, and
+# CHEVRON_LIBRARIES has the answer.
+#
 # What there is to say leaves on standard output, in lines that start with the character 036.
 
 local({
@@ -49,6 +52,8 @@ local({
 
   # R was started without the files that can hold passwords. Where packages are is all that counts from those.
   find_packages <- function() {
+    known <- Sys.getenv("CHEVRON_LIBRARIES")
+    if (nzchar(known)) return(.libPaths(strsplit(known, .Platform$path.sep, fixed = TRUE)[[1L]]))
     project <- Sys.getenv("CHEVRON_PROJECT")
     files <- c(Sys.getenv("R_ENVIRON_USER"), file.path(project, ".Renviron"), path.expand("~/.Renviron"))
     lines <- unlist(lapply(files[file.exists(files) & nzchar(files)], readLines, warn = FALSE))
@@ -65,8 +70,15 @@ local({
     .libPaths(c(own, places, .libPaths()))
   }
 
+  places <- function() {
+    find_packages()
+    tell("home", R.home())
+    for (place in .libPaths()) tell("library", place)
+  }
+
   # What lintr has to say, if the project uses it.
   remarks <- function(changed) {
+    changed <- as.character(changed)
     changed <- changed[grepl("[.][rR]$", changed) & file.exists(changed)]
     if (!file.exists(".lintr") || !requireNamespace("lintr", quietly = TRUE)) return(invisible())
     for (name in changed) {
@@ -135,6 +147,7 @@ local({
 
   options(cli.num_colors = 1L, crayon.enabled = FALSE, width = 100L)
   if (identical(asked[1L], "syntax")) syntax()
+  if (identical(asked[1L], "places")) places()
   if (identical(asked[1L], "tests")) tests()
   tell("done")
 })

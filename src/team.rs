@@ -400,7 +400,7 @@ impl App {
 
     /// What others call us.
     pub fn my_name(&self) -> String {
-        self.settings.name.clone().unwrap_or_else(user)
+        self.settings.my_name()
     }
 
     /// Look for the team's projects. One look at a time, as the drive may be slow or gone.
