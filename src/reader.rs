@@ -322,17 +322,17 @@ impl App {
         }
     }
 
-    /// Follow a link of a file on this computer that is not open, such as one in the preview.
-    pub fn follow_from(&mut self, ctx: &Context, page: &str, to: &str, note: bool) {
+    /// Follow a link of a file that is not open, such as one in the preview.
+    pub fn follow_from(&mut self, ctx: &Context, machine: Machine, page: &str, to: &str, note: bool) {
         if note {
             return self.follow(ctx, to);
         }
         if markdown::is_web(to) {
             return ctx.open_url(OpenUrl::new_tab(to.trim()));
         }
-        let path = if to.starts_with('#') { Some(page.to_owned()) } else { file_at(&Machine::Local, page, None, to) };
+        let path = if to.starts_with('#') { Some(page.to_owned()) } else { file_at(&machine, page, None, to) };
         match path {
-            Some(path) => self.open_part(ctx, Machine::Local, path, markdown::part_of(to)),
+            Some(path) => self.open_part(ctx, machine, path, markdown::part_of(to)),
             None => self.tell(ctx, "Chevron opens web pages, and files that are near this one. This link leads somewhere else."),
         }
     }

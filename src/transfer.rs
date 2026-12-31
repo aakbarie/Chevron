@@ -17,7 +17,7 @@ use dataflow::{Answer, Flow, To};
 use eframe::egui::Context;
 
 use crate::app::{App, Dialog, Event, Pick};
-use crate::explorer::{free, name_of};
+use crate::explorer::{Which, free, name_of};
 use crate::folder::{self, Folder};
 use crate::machine::{MAX_BYTES, Machine, hidden};
 use crate::project::{safe_name, usable};
@@ -133,8 +133,8 @@ pub struct Arrived {
 #[derive(Default)]
 pub struct Transfers {
     pub running: Option<Transfer>,
-    /// The folder for the files that the user is choosing.
-    folder: String,
+    /// The folder for the files that the user is choosing, and the project or folder that it is in.
+    to: Option<(Folder, String)>,
     /// The file or folder for which the user is choosing a place.
     wanted: Option<(Folder, String, bool)>,
 }
@@ -250,7 +250,7 @@ fn numbered(name: &str, number: usize) -> String {
 }
 
 /// What went wrong on the server, for somebody who does not know its programs.
-fn why(says: &str, host: &str) -> String {
+pub fn why(says: &str, host: &str) -> String {
     let has = |words: &[&str]| words.iter().any(|w| says.contains(w));
     if has(&["Permission denied", "Read-only file system", "Operation not permitted"]) && !says.contains("publickey") {
         format!("Your account may not write there on {host}.")
@@ -550,19 +550,41 @@ impl App {
     /// Ask which files should go to the server. `folder` is a path there.
     pub fn choose_upload(&mut self, ctx: &Context, folder: Option<String>) {
         let Some(place) = self.far_place(ctx) else { return };
-        self.transfers.folder = folder.and_then(|f| place.machine.relative(&place.root, &f)).unwrap_or_default();
+        let folder = folder.and_then(|f| place.machine.relative(&place.root, &f)).unwrap_or_default();
+        self.transfers.to = Some((place, folder));
         self.pick = Some(Pick::Upload);
+    }
+
+    /// The same for any folder on a server.
+    pub fn choose_upload_to(&mut self, ctx: &Context, place: Folder) {
+        if !self.is_moving(ctx) {
+            self.transfers.to = Some((place, String::new()));
+            self.pick = Some(Pick::Upload);
+        }
     }
 
     /// The user chose files on this computer.
     pub fn chose_upload(&mut self, ctx: &Context, chosen: Vec<String>) {
-        let folder = std::mem::take(&mut self.transfers.folder);
-        self.offer_upload(ctx, chosen, folder, false);
+        if let Some((place, folder)) = self.transfers.to.take() {
+            self.show_upload(ctx, place, chosen, folder, false);
+        }
     }
 
-    /// Show what would go to the server.
+    /// Show what would go to the project.
     pub fn offer_upload(&mut self, ctx: &Context, chosen: Vec<String>, folder: String, dropped: bool) {
-        let Some(place) = self.far_place(ctx) else { return };
+        if let Some(place) = self.far_place(ctx) {
+            self.show_upload(ctx, place, chosen, folder, dropped);
+        }
+    }
+
+    /// Show what would go to any folder on a server.
+    pub fn offer_upload_to(&mut self, ctx: &Context, place: Folder, chosen: Vec<String>) {
+        if !self.is_moving(ctx) {
+            self.show_upload(ctx, place, chosen, String::new(), false);
+        }
+    }
+
+    fn show_upload(&mut self, ctx: &Context, place: Folder, chosen: Vec<String>, folder: String, dropped: bool) {
         if chosen.is_empty() {
             return;
         }
@@ -579,7 +601,7 @@ impl App {
         }
         asked.folder = asked.folder.trim().replace('\\', "/").trim_matches('/').to_owned();
         if asked.folder.split('/').any(|p| p == "..") || asked.folder.chars().any(char::is_control) {
-            asked.trouble = Some("The folder has to be inside of the project.".into());
+            asked.trouble = Some(format!("The folder has to be inside of {}.", name_of(&asked.place.root)));
             self.dialog = Some(Dialog::Upload(asked));
             return;
         }
@@ -618,6 +640,14 @@ impl App {
         };
         self.transfers.wanted = Some((place, path, is_folder));
         self.pick = Some(Pick::Download);
+    }
+
+    /// The same for something in any folder on a server.
+    pub fn choose_download_from(&mut self, ctx: &Context, place: Folder, name: String, is_folder: bool) {
+        if !self.is_moving(ctx) {
+            self.transfers.wanted = Some((place, name, is_folder));
+            self.pick = Some(Pick::Download);
+        }
     }
 
     /// The same for the file on show.
@@ -678,6 +708,9 @@ impl App {
                 if let Some(room) = self.room_of(&place.machine, &place.root) {
                     self.within(room, |app| app.show_folder(ctx, &place, &folder));
                 }
+                if self.exploring && self.explorer.is_far() {
+                    self.look_by_the_way(ctx, Which::Page);
+                }
             }
             Happened::Downloaded { result, .. } => self.arrived(ctx, result),
         }
@@ -700,10 +733,16 @@ impl App {
         }
     }
 
-    /// Files were dropped into the window. If the project is on a server, they are probably meant for it.
+    /// Files were dropped into the window. If the project is on a server, or the folder on show in the explorer, they
+    /// are probably meant for it.
     pub fn take_dropped(&mut self, ctx: &Context, paths: Vec<String>) {
-        if self.host().is_some() && self.dialog.is_none() && self.transfers.running.is_none() {
-            return self.offer_upload(ctx, paths, String::new(), true);
+        if self.dialog.is_none() && self.transfers.running.is_none() {
+            if let Some(place) = self.explorer.far_place().filter(|_| self.exploring) {
+                return self.show_upload(ctx, place, paths, String::new(), true);
+            }
+            if self.host().is_some() {
+                return self.offer_upload(ctx, paths, String::new(), true);
+            }
         }
         paths.into_iter().for_each(|path| self.open_dropped(ctx, path));
     }

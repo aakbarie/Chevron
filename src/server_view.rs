@@ -69,34 +69,15 @@ pub fn sheet(app: &mut App, ui: &mut Ui, look: &Look, door: &mut Door) -> Reacti
         });
     }
     let ready = !door.going && !door.host.trim().is_empty();
-    let connect = |door: &Door| -> Action {
-        let door = door.clone();
+    let connect = |door: &Door, browses: bool| -> Action {
+        let door = Door { browses, ..door.clone() };
         Box::new(move |app, ctx| app.connect(ctx, door))
     };
     if enter && ready {
-        return Reaction::Do(connect(door));
+        return Reaction::Do(connect(door, false));
     }
-    buttons(ui, Some((if door.going { "Connecting…" } else { "Connect" }, ready, connect(door))), "Cancel", vec![])
-}
-
-/// Where a new page goes if the open folder is on a server.
-pub fn save_there(app: &mut App, ui: &mut Ui, look: &Look, id: u64, path: &mut String) -> Reaction {
-    let host = app.host().unwrap_or_default().to_owned();
-    heading(ui, look, "Save As", &format!("On {host}"));
-    ui.add_space(10.0);
-    let input = field(ui, look, "path on the server", path, "/folder/name.R");
-    let enter = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-    if !enter && ui.memory(|m| m.focused().is_none()) {
-        input.request_focus();
-    }
-    let typed = path.trim().to_owned();
-    let ready = typed.starts_with('/') && !typed.ends_with('/');
-    let save: Action = Box::new(move |app, ctx| app.save_there(ctx, id, typed));
-    if enter && ready {
-        return Reaction::Do(save);
-    }
-    let here: Action = Box::new(move |app, _| app.pick = Some(crate::app::Pick::SaveAs(id)));
-    buttons(ui, Some(("Save", ready, save)), "Cancel", vec![("This Computer…", Kind::Plain, here)])
+    let others = if ready { vec![("Browse…", Kind::Plain, connect(door, true))] } else { vec![] };
+    buttons(ui, Some((if door.going { "Connecting…" } else { "Connect" }, ready, connect(door, false))), "Cancel", others)
 }
 
 /// What `ssh` wants to know. It comes before everything else.

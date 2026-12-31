@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::{App, Dialog, Event};
 use crate::machine::Machine;
+use crate::places::Place;
 use crate::session::{escape, unescape};
 use crate::ssh::{Askpass, FOR_GIT, QUIET, Remote, configured_hosts, random_hex};
 use crate::steady::{Line, State};
@@ -45,6 +46,10 @@ pub struct Servers {
     pub lines: Vec<Line>,
     /// What `ssh` wants to know, the oldest first.
     pub questions: Vec<Question>,
+    /// Those that the explorer went to. Their connections stay for as long as Chevron runs.
+    pub visited: Vec<Arc<Remote>>,
+    /// The home of the account on each server, and the drives that it has.
+    pub drives: HashMap<String, Vec<Place>>,
     ask: Option<Askpass>,
     /// What was asked already, and by which `ssh`.
     asked: HashSet<(String, String)>,
@@ -63,6 +68,8 @@ struct Kept {
     answer: String,
     /// The `ssh` that wanted to know it.
     process: String,
+    /// The user knew that it stays until Chevron is closed.
+    for_long: bool,
 }
 
 /// What the sheet asks for.
@@ -72,6 +79,8 @@ pub struct Door {
     pub folder: String,
     /// Whether to stay connected, if the user said so here.
     pub stay: Option<bool>,
+    /// The user does not want to type the folder, but to look for it.
+    pub browses: bool,
     pub trouble: Option<String>,
     pub going: bool,
 }
@@ -281,17 +290,21 @@ impl App {
         self.stop_connecting();
         let spot = Spot { host: door.host.trim().into(), folder: if door.folder.trim().is_empty() { "~".into() } else { door.folder.trim().into() } };
         (door.going, door.trouble) = (true, None);
+        let browses = door.browses;
         self.dialog = Some(Dialog::Server(door));
         let stop = self.servers.stop.clone();
         // One connection is enough for every folder on a server.
-        let held = self.line(&spot.host).map(|l| l.remote.clone());
+        let held = self.known_remote(&spot.host);
         let remote = held.map_or_else(|| self.reach(ctx, &spot.host).map(Arc::new), Ok);
         let ticket = self.servers.ticket;
         self.job(ctx, move || {
             let result = remote.and_then(|remote| {
                 remote.connect(&stop)?;
                 let machine = Machine::Ssh(remote);
-                let root = machine.folder(&spot.folder).map_err(|e| format!("There is no folder {} that you can open.\n\n{e}", spot.folder))?;
+                let root = machine.folder(&spot.folder);
+                // Whoever looks for a folder may have typed only a part of it.
+                let root = if browses { root.or_else(|_| machine.folder("~")) } else { root };
+                let root = root.map_err(|e| format!("There is no folder {} that you can open.\n\n{e}", spot.folder))?;
                 Ok((machine, root))
             });
             Event::Server(Happened::Connected { ticket, spot, result })
@@ -332,14 +345,27 @@ impl App {
 
     /// Whether an answer is of use for as long as Chevron runs: for Git, and for servers that it stays connected to.
     pub fn is_needed_again(&self, process: &str) -> bool {
+        let is_visited = |host: &str| self.servers.visited.iter().any(|r| r.target == host);
+        self.is_for_always(process) || process.split_once('@').is_some_and(|(_, host)| is_visited(host))
+    }
+
+    fn is_for_always(&self, process: &str) -> bool {
         process.starts_with(FOR_GIT) || process.split_once('@').is_some_and(|(_, host)| self.stays_connected(host))
+    }
+
+    /// Put a folder at the top of those that were open before.
+    pub fn remember_spot(&mut self, ctx: &Context, spot: Spot) {
+        self.settings.servers.retain(|s| *s != spot);
+        self.settings.servers.insert(0, spot);
+        self.settings.servers.truncate(MANY);
+        self.save_settings(ctx);
     }
 
     /// Without anything open on a server, its password is not needed either.
     pub fn forget_passwords(&mut self) {
         if !self.is_on_a_server() {
             let mut kept = std::mem::take(&mut self.servers.kept);
-            kept.retain(|_, k| self.is_needed_again(&k.process));
+            kept.retain(|_, k| self.is_for_always(&k.process) || k.for_long && self.is_needed_again(&k.process));
             self.servers.kept = kept;
         }
     }
@@ -378,18 +404,21 @@ impl App {
             Happened::Connected { ticket, result, .. } if ticket != self.servers.ticket => drop(result),
             Happened::Connected { spot, result, .. } => match result {
                 Ok((machine, root)) => {
-                    let mut stay = None;
+                    let (mut stay, mut browses) = (None, false);
                     if let Some(Dialog::Server(door)) = &self.dialog {
-                        stay = door.stay;
+                        (stay, browses) = (door.stay, door.browses);
                         self.dialog = None;
                     }
                     let host = spot.host.clone();
-                    let spot = Spot { folder: root.clone(), ..spot };
-                    self.settings.servers.retain(|s| *s != spot);
-                    self.settings.servers.insert(0, spot);
-                    self.settings.servers.truncate(MANY);
-                    self.save_settings(ctx);
-                    self.enter(ctx, machine, root);
+                    if browses {
+                        if let Machine::Ssh(remote) = &machine {
+                            self.remember_visit(remote);
+                        }
+                        self.pick_folder_on(ctx, machine, root);
+                    } else {
+                        self.remember_spot(ctx, Spot { folder: root.clone(), ..spot });
+                        self.enter(ctx, machine, root);
+                    }
                     match stay {
                         Some(stay) if stay != self.stays_connected(&host) => self.stay_connected(ctx, &host, stay),
                         // The list may still say that it could not be reached.
@@ -399,7 +428,7 @@ impl App {
                 }
                 Err(said) => {
                     if let Some(Dialog::Server(door)) = &mut self.dialog {
-                        door.going = false;
+                        (door.going, door.browses) = (false, false);
                         door.trouble = Some(explain(&spot.host, &said));
                     }
                 }
@@ -413,8 +442,9 @@ impl App {
             return;
         }
         let question = self.servers.questions.remove(0);
+        let for_long = self.is_needed_again(&question.process);
         match &answer {
-            Some(answer) if question.keep && question.lasts() => _ = self.servers.kept.insert(question.text, Kept { answer: answer.clone(), process: question.process }),
+            Some(answer) if question.keep && question.lasts() => _ = self.servers.kept.insert(question.text, Kept { answer: answer.clone(), process: question.process, for_long }),
             Some(_) => {}
             None => {
                 let is_for_git = question.process.starts_with(FOR_GIT);

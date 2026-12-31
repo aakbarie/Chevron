@@ -1,5 +1,5 @@
-//! Chevron's own explorer: folders and files anywhere on this computer. The same list also takes the place of
-//! the system's dialogs for opening and saving.
+//! Chevron's own explorer: folders and files anywhere on this computer, and on servers. The same list also takes the
+//! place of the system's dialogs for opening and saving. What is different on a server is in `explorer_far`.
 //!
 //! Two rules: the window never waits for a disk, and nothing is ever replaced or deleted for good.
 
@@ -15,13 +15,16 @@ use std::time::UNIX_EPOCH;
 use eframe::egui::{ColorImage, Context, TextureHandle};
 
 use crate::app::{App, Dialog, Event, Pick};
+use crate::explorer_far;
+use crate::machine::Machine;
 use crate::memory::same_path;
 use crate::guide;
+use crate::folder::Folder;
 use crate::places::{self, BIN, Place};
 use crate::project::{safe_name, usable};
 
 /// How much of a file its preview shows.
-const PREVIEW: u64 = 64 * 1024;
+pub const PREVIEW: u64 = 64 * 1024;
 /// The largest picture to preview, in bytes.
 const PICTURE: u64 = 20 * 1024 * 1024;
 /// The most results of a search below a folder.
@@ -38,6 +41,52 @@ pub struct Item {
     pub hidden: bool,
     /// The name in lowercase, for sorting and filtering.
     key: String,
+}
+
+impl Item {
+    /// An item on a server. Without a time, only its name is known.
+    pub fn new(name: String, folder: bool, size: u64, changed: i64) -> Self {
+        let hidden = name.rsplit('/').next().is_some_and(|n| n.starts_with('.'));
+        Self { folder, size, changed, hidden, key: name.to_lowercase(), name }
+    }
+
+    /// Its name without the folders, if a search found it on a server.
+    pub fn last_part(&self) -> &str {
+        self.name.rsplit('/').next().unwrap_or_default()
+    }
+}
+
+/// What somebody sees who looks at a folder.
+#[derive(Default, Debug)]
+pub struct Seen {
+    /// Where it is, if the server knows better than we do.
+    pub folder: Option<String>,
+    pub items: Vec<Item>,
+    /// There may be more than these.
+    pub more: bool,
+}
+
+/// Why there is nothing to see.
+#[derive(Debug)]
+pub enum Amiss {
+    /// The folder is not there any more.
+    Gone,
+    /// The server can't be reached.
+    Away { host: String, said: String },
+    /// There is no connection, and nobody is there to make one.
+    NotNow,
+    Other(String),
+}
+
+impl Amiss {
+    pub fn text(&self) -> String {
+        match self {
+            Self::Gone => "This folder does not exist any more".into(),
+            Self::Away { host, said } => crate::server::explain(host, said),
+            Self::NotNow => "There is no connection to the server at the moment".into(),
+            Self::Other(why) => why.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -57,8 +106,12 @@ pub enum Which {
 
 #[derive(Default)]
 pub struct Explorer {
+    /// The computer that the folder is on.
+    pub machine: Machine,
     pub folder: String,
     items: Vec<Item>,
+    /// There may be more than these.
+    pub more: bool,
     /// What is on show, in order, as places in `items`.
     pub rows: Vec<usize>,
     pub error: Option<String>,
@@ -68,8 +121,8 @@ pub struct Explorer {
     ticket: Arc<AtomicU64>,
     /// If the folder does not exist, show the one above it.
     climb: bool,
-    back: Vec<String>,
-    forward: Vec<String>,
+    back: Vec<(Machine, String)>,
+    forward: Vec<(Machine, String)>,
     pub order: Order,
     pub reversed: bool,
     pub hidden: bool,
@@ -95,6 +148,10 @@ pub struct Explorer {
     pub focus: bool,
     pub previewing: bool,
     pub preview: Option<(String, Preview)>,
+    /// The number of the last preview that somebody wanted.
+    pub glances: Arc<AtomicU64>,
+    /// The project that was in front when the page was opened last.
+    project: Option<(Option<String>, String)>,
 }
 
 pub enum Preview {
@@ -136,8 +193,8 @@ pub enum Done {
 
 // ---- Folders
 
-fn read_folder(folder: &str) -> Result<Vec<Item>, String> {
-    let entries = fs::read_dir(folder).map_err(|e| if e.kind() == ErrorKind::NotFound { "This folder does not exist any more".into() } else { e.to_string() })?;
+fn read_folder(folder: &str) -> Result<Vec<Item>, Amiss> {
+    let entries = fs::read_dir(folder).map_err(|e| if e.kind() == ErrorKind::NotFound { Amiss::Gone } else { Amiss::Other(e.to_string()) })?;
     Ok(entries.flatten().filter_map(|e| item(e.file_name().to_string_lossy().into_owned(), &e)).collect())
 }
 
@@ -223,6 +280,16 @@ pub fn trail(folder: &str) -> Vec<Place> {
         })
         .collect();
     out.reverse();
+    out
+}
+
+/// The same for a folder on a server.
+fn far_trail(folder: &str) -> Vec<Place> {
+    let mut out = vec![Place { name: "/".into(), path: "/".into() }];
+    for part in folder.split('/').filter(|p| !p.is_empty()) {
+        let above = &out.last().expect("begins with one").path;
+        out.push(Place { name: part.to_owned(), path: format!("{}/{part}", above.trim_end_matches('/')) });
+    }
     out
 }
 
@@ -390,14 +457,7 @@ fn look_inside(path: &str) -> Preview {
     let nothing = |text: &str| Preview::Nothing(text.into());
     let Ok(meta) = fs::metadata(path) else { return nothing("This cannot be read") };
     if meta.is_dir() {
-        return match read_folder(path) {
-            Ok(mut items) => {
-                items.retain(|i| !i.hidden);
-                items.sort_by(|a, b| b.folder.cmp(&a.folder).then_with(|| natural(&a.key, &b.key)));
-                Preview::Folder(items.iter().take(200).map(|i| i.name.clone()).collect(), items.len())
-            }
-            Err(e) => Preview::Nothing(e),
-        };
+        return read_folder(path).map_or_else(|amiss| Preview::Nothing(amiss.text()), inside);
     }
     if crate::reader::is_picture(path) && meta.len() <= PICTURE {
         return match fs::read(path).ok().and_then(|bytes| crate::reader::decode(&bytes).ok()) {
@@ -409,16 +469,63 @@ fn look_inside(path: &str) -> Preview {
     if fs::File::open(path).and_then(|f| f.take(PREVIEW).read_to_end(&mut bytes)).is_err() {
         return nothing("This cannot be read");
     }
+    text_of(&bytes)
+}
+
+/// The preview of a folder with these in it.
+pub fn inside(mut items: Vec<Item>) -> Preview {
+    items.retain(|i| !i.hidden);
+    items.sort_by(|a, b| b.folder.cmp(&a.folder).then_with(|| natural(&a.key, &b.key)));
+    Preview::Folder(items.iter().take(200).map(|i| i.name.clone()).collect(), items.len())
+}
+
+/// The preview of a file that begins like this.
+pub fn text_of(bytes: &[u8]) -> Preview {
     match bytes.contains(&0) {
-        true => nothing("There is no preview for this kind of file"),
-        false if bytes.is_empty() => nothing("This file is empty"),
-        false => Preview::Text(String::from_utf8_lossy(&bytes).replace("\r\n", "\n")),
+        true => Preview::Nothing("There is no preview for this kind of file".into()),
+        false if bytes.is_empty() => Preview::Nothing("This file is empty".into()),
+        false => Preview::Text(String::from_utf8_lossy(bytes).replace("\r\n", "\n")),
     }
 }
 
 // ---- What is selected
 
 impl Explorer {
+    /// Show these for a picture, as if somebody had looked there.
+    #[cfg(feature = "shot")]
+    pub fn pretend(&mut self, machine: Machine, folder: &str, items: Vec<Item>) {
+        *self = Self { machine, folder: folder.to_owned(), items, ..Default::default() };
+        self.back.push((Machine::Local, String::new()));
+    }
+
+    pub fn is_far(&self) -> bool {
+        !self.machine.is_local()
+    }
+
+    /// Whether these are the same place on the computer on show.
+    pub fn same(&self, a: &str, b: &str) -> bool {
+        if self.is_far() { a.trim_end_matches('/') == b.trim_end_matches('/') } else { same_path(a, b) }
+    }
+
+    /// The folders from the top down to this one, with their names.
+    pub fn trail_to(&self, folder: &str) -> Vec<Place> {
+        if self.is_far() { far_trail(folder) } else { trail(folder) }
+    }
+
+    /// The folder on show, if it is on a server that said where it is.
+    pub fn far_place(&self) -> Option<Folder> {
+        (self.is_far() && self.folder.starts_with('/')).then(|| Folder::new(self.machine.clone(), self.folder.clone()))
+    }
+
+    fn above(&self) -> Option<String> {
+        if self.is_far() { far_trail(&self.folder).into_iter().rev().nth(1).map(|p| p.path) } else { parent(&self.folder) }
+    }
+
+    /// What stands between the folders of a path.
+    pub fn separator(&self) -> char {
+        if self.is_far() { '/' } else { std::path::MAIN_SEPARATOR }
+    }
+
     pub fn item(&self, row: usize) -> Option<&Item> {
         self.items.get(*self.rows.get(row)?)
     }
@@ -465,7 +572,7 @@ impl Explorer {
     }
 
     pub fn path(&self, name: &str) -> String {
-        Path::new(&self.folder).join(name).to_string_lossy().into_owned()
+        if self.is_far() { self.machine.join(&self.folder, name) } else { Path::new(&self.folder).join(name).to_string_lossy().into_owned() }
     }
 
     /// The full paths of everything selected, from top to bottom.
@@ -533,42 +640,74 @@ impl App {
     }
 
     pub fn show_explorer(&mut self, ctx: &Context) {
+        self.open_explorer(ctx);
+        let project = self.workspace.as_ref().map(|w| (w.machine.clone(), w.root.clone()));
+        let key = project.as_ref().map(|(machine, root)| (machine.host().map(str::to_owned), root.clone()));
+        // Whoever comes from a project on another computer wants to look around there.
+        let is_new = key.is_some() && std::mem::replace(&mut self.explorer.project, key.clone()) != key;
+        let is_elsewhere = is_new && project.as_ref().is_some_and(|(machine, _)| !machine.same(&self.explorer.machine));
+        if self.explorer.folder.is_empty() || is_elsewhere {
+            let (machine, folder) = project.unwrap_or_else(|| (Machine::Local, places::home().to_string_lossy().into_owned()));
+            self.browse_on(ctx, Which::Page, machine, folder);
+        } else {
+            self.look_again(ctx, Which::Page);
+        }
+    }
+
+    fn open_explorer(&mut self, ctx: &Context) {
         self.front();
         self.exploring = true;
         self.find_places(ctx);
-        if self.explorer.folder.is_empty() {
-            let folder = self.workspace.as_ref().filter(|w| w.machine.is_local()).map(|w| w.root.clone());
-            let folder = folder.unwrap_or_else(|| places::home().to_string_lossy().into_owned());
-            self.explorer.folder = folder;
-        }
-        self.look_again(ctx, Which::Page);
     }
 
-    /// Show a file or folder where it is.
+    /// Show a folder in the explorer, whatever was on show there before.
+    pub fn show_in_explorer(&mut self, ctx: &Context, machine: Machine, folder: String) {
+        self.open_explorer(ctx);
+        self.browse_on(ctx, Which::Page, machine, folder);
+    }
+
+    /// Show a file or folder of this computer where it is.
     pub fn reveal(&mut self, ctx: &Context, path: &str) {
-        let Some(folder) = parent(path) else { return };
-        self.show_explorer(ctx);
-        self.browse(ctx, Which::Page, folder);
+        self.reveal_on(ctx, Machine::Local, path);
+    }
+
+    pub fn reveal_on(&mut self, ctx: &Context, machine: Machine, path: &str) {
+        let there = Explorer { machine: machine.clone(), folder: path.to_owned(), ..Default::default() };
+        let Some(folder) = there.above() else { return };
+        self.show_in_explorer(ctx, machine, folder);
         self.explorer.arriving = Some((vec![name_of(path).to_owned()], false));
     }
 
     pub fn find_places(&mut self, ctx: &Context) {
+        self.read_server_names();
+        self.look_for_drives(ctx);
         self.quietly(ctx, || Event::Places(places::usual()));
     }
 
-    /// Go to a folder, and remember where we were.
+    /// Go to a folder on the same computer, and remember where we were.
     pub fn browse(&mut self, ctx: &Context, which: Which, folder: String) {
+        if let Some(machine) = self.explorer(which).map(|e| e.machine.clone()) {
+            self.browse_on(ctx, which, machine, folder);
+        }
+    }
+
+    /// The same for a folder that may be on another computer.
+    pub fn browse_on(&mut self, ctx: &Context, which: Which, machine: Machine, folder: String) {
+        if let Machine::Ssh(remote) = &machine {
+            self.remember_visit(remote);
+        }
         let Some(e) = self.explorer(which) else { return };
-        if !e.folder.is_empty() && !same_path(&e.folder, &folder) {
+        let stays = e.machine.same(&machine);
+        if !e.folder.is_empty() && !(stays && e.same(&e.folder, &folder)) {
             // Going up leaves the cursor on the folder we came from.
-            if parent(&e.folder).is_some_and(|p| same_path(&p, &folder)) {
+            if stays && e.above().is_some_and(|p| e.same(&p, &folder)) {
                 e.arriving = Some((vec![name_of(&e.folder).to_owned()], false));
             }
-            let before = std::mem::replace(&mut e.folder, folder);
+            let before = (std::mem::replace(&mut e.machine, machine), std::mem::replace(&mut e.folder, folder));
             e.back.push(before);
             e.forward.clear();
         } else {
-            e.folder = folder;
+            (e.machine, e.folder) = (machine, folder);
         }
         self.arrive_in(ctx, which);
     }
@@ -576,13 +715,13 @@ impl App {
     pub fn go(&mut self, ctx: &Context, which: Which, forward: bool) {
         let Some(e) = self.explorer(which) else { return };
         let (from, to) = if forward { (&mut e.forward, &mut e.back) } else { (&mut e.back, &mut e.forward) };
-        let Some(folder) = from.pop() else { return };
-        to.push(std::mem::replace(&mut e.folder, folder));
+        let Some((machine, folder)) = from.pop() else { return };
+        to.push((std::mem::replace(&mut e.machine, machine), std::mem::replace(&mut e.folder, folder)));
         self.arrive_in(ctx, which);
     }
 
     pub fn go_up(&mut self, ctx: &Context, which: Which) {
-        if let Some(up) = self.explorer(which).and_then(|e| parent(&e.folder)) {
+        if let Some(up) = self.explorer(which).and_then(|e| e.above()) {
             self.browse(ctx, which, up);
         }
     }
@@ -600,36 +739,63 @@ impl App {
 
     /// Read the folder, or search below it. What is on show stays until the answer is there.
     pub fn look_again(&mut self, ctx: &Context, which: Which) {
+        self.look(ctx, which, true);
+    }
+
+    /// The same for news that can wait. A server without a connection is left alone, so that nobody gets a question.
+    pub fn look_by_the_way(&mut self, ctx: &Context, which: Which) {
+        self.look(ctx, which, false);
+    }
+
+    fn look(&mut self, ctx: &Context, which: Which, asks: bool) {
         static TICKETS: AtomicU64 = AtomicU64::new(0);
-        let Some(e) = self.explorer(which) else { return };
+        // Searching a whole server again is too much for something that nobody asked for.
+        let Some(e) = self.explorer(which).filter(|e| asks || !(e.is_far() && e.deep)) else { return };
         let ticket = TICKETS.fetch_add(1, Atomic::Relaxed) + 1;
         e.ticket.store(ticket, Atomic::Relaxed);
         // Gone once the explorer is closed.
         let latest = Arc::downgrade(&e.ticket);
         e.waiting = Some(ctx.input(|i| i.time));
-        let folder = e.folder.clone();
+        let (machine, folder) = (e.machine.clone(), e.folder.clone());
         let words = Some(e.filter.trim().to_owned()).filter(|w| e.deep && !w.is_empty());
         self.job(ctx, move || {
-            let result = match words {
-                Some(words) => Ok(search(&folder, &words, || latest.upgrade().is_none_or(|t| t.load(Atomic::Relaxed) != ticket))),
-                None => read_folder(&folder),
+            let is_old = || latest.upgrade().is_none_or(|t| t.load(Atomic::Relaxed) != ticket);
+            let all = |items| Seen { items, ..Default::default() };
+            let result = match (&machine, words) {
+                (Machine::Local, Some(words)) => Ok(all(search(&folder, &words, is_old))),
+                (Machine::Local, None) => read_folder(&folder).map(all),
+                (Machine::Ssh(remote), Some(words)) => explorer_far::search(remote, &folder, &words, is_old),
+                (Machine::Ssh(remote), None) => explorer_far::look(remote, &folder, asks),
             };
             Event::Browsed { which, ticket, result }
         });
     }
 
-    pub fn finish_browsing(&mut self, ctx: &Context, which: Which, ticket: u64, result: Result<Vec<Item>, String>) {
+    pub fn finish_browsing(&mut self, ctx: &Context, which: Which, ticket: u64, result: Result<Seen, Amiss>) {
         let folders = which == Which::Sheet && self.picker.as_ref().is_some_and(|p| p.pick.wants_folder());
         let Some(e) = self.explorer(which).filter(|e| e.ticket.load(Atomic::Relaxed) == ticket) else { return };
         e.waiting = None;
-        if result.is_err() && e.climb && let Some(up) = parent(&e.folder) {
+        // A server that can't be reached has none of the folders above, either.
+        let may_climb = e.climb && matches!(result, Err(Amiss::Gone | Amiss::Other(_)));
+        if may_climb && let Some(up) = e.above() {
             e.folder = up;
             return self.look_again(ctx, which);
         }
+        // What is on show says more than that nobody looked again.
+        if matches!(result, Err(Amiss::NotNow)) && (!e.items.is_empty() || e.error.is_some()) {
+            return;
+        }
         e.climb = false;
-        (e.items, e.error) = match result {
-            Ok(items) => (items, None),
-            Err(error) => (Vec::new(), Some(error)),
+        let mut reached = None;
+        (e.items, e.more, e.error) = match result {
+            Ok(seen) => {
+                if let (Some(folder), Machine::Ssh(remote)) = (seen.folder, &e.machine) {
+                    e.folder = folder;
+                    reached = Some(remote.clone());
+                }
+                (seen.items, seen.more, None)
+            }
+            Err(amiss) => (Vec::new(), false, Some(amiss.text())),
         };
         e.arranged = None;
         e.arrange(folders);
@@ -640,12 +806,16 @@ impl App {
             e.follow = true;
             e.renaming = e.cursor.clone().filter(|_| rename).map(|n| (n.clone(), n));
         }
+        if let Some(remote) = reached.filter(|r| !self.servers.drives.contains_key(&r.target)) {
+            self.look_for_drives_on(ctx, remote);
+        }
         ctx.request_repaint();
     }
 
     /// Open what is selected: a single folder here, files in the editor.
     pub fn open_chosen(&mut self, ctx: &Context, which: Which) {
         let Some(e) = self.explorer(which) else { return };
+        let machine = e.machine.clone();
         let all: Vec<(String, bool)> = e.selected().map(|i| (e.path(&i.name), i.folder)).collect();
         match &all[..] {
             // Pictures are looked at here.
@@ -655,7 +825,7 @@ impl App {
             _ if which == Which::Sheet => self.finish_picking(ctx),
             all => {
                 for (path, _) in all.iter().filter(|(_, folder)| !folder).take(20) {
-                    self.open_at(ctx, path.clone(), None);
+                    if machine.is_local() { self.open_at(ctx, path.clone(), None) } else { self.open_on(ctx, machine.clone(), path.clone()) }
                 }
             }
         }
@@ -671,13 +841,20 @@ impl App {
             Some(path) => {
                 // Holds the place, so that it is asked for only once.
                 e.preview = Some((path.clone(), Preview::Nothing(String::new())));
-                self.quietly(ctx, move || Event::Previewed { preview: look_inside(&path), path });
+                let (machine, is_old) = (e.machine.clone(), e.next_glance());
+                self.quietly(ctx, move || {
+                    let preview = match &machine {
+                        Machine::Local => look_inside(&path),
+                        Machine::Ssh(remote) => explorer_far::look_inside(remote, &path, is_old),
+                    };
+                    Event::Previewed { machine, path, preview }
+                });
             }
         }
     }
 
-    pub fn finish_preview(&mut self, path: String, preview: Preview) {
-        if self.explorer.preview.as_ref().is_some_and(|(p, _)| *p == path) {
+    pub fn finish_preview(&mut self, machine: &Machine, path: String, preview: Preview) {
+        if self.explorer.machine.same(machine) && self.explorer.preview.as_ref().is_some_and(|(p, _)| *p == path) {
             self.explorer.preview = Some((path, preview));
         }
     }
@@ -685,7 +862,17 @@ impl App {
     // ---- Changing things
 
     pub fn work(&mut self, ctx: &Context, which: Which, work: Work) {
-        if let Work::Bin(paths) = &work {
+        let machine = self.explorer(which).map(|e| e.machine.clone()).unwrap_or_default();
+        self.work_on(ctx, which, machine, work);
+    }
+
+    fn work_on(&mut self, ctx: &Context, which: Which, machine: Machine, work: Work) {
+        if let (Work::Rename { path, .. }, false) = (&work, machine.is_local())
+            && self.is_open_below(&machine, path)
+        {
+            return self.fail(ctx, "This project is open. Close it before you give it another name.".into());
+        }
+        if let (Work::Bin(paths), true) = (&work, machine.is_local()) {
             let open = self.all_workspaces().filter(|w| w.machine.is_local()).any(|w| paths.iter().any(|p| within(p, &w.root)));
             if open {
                 return self.fail(ctx, "This project is open. Close it before you move it to the bin.".replace("the bin", &format!("the {BIN}")));
@@ -694,15 +881,23 @@ impl App {
         let undo = matches!(work, Work::Undo(_));
         self.working += 1;
         self.job(ctx, move || {
-            let (done, error) = self::work(work);
-            Event::Worked { which, undo, done, error }
+            let (done, error) = match &machine {
+                Machine::Local => self::work(work),
+                Machine::Ssh(remote) => explorer_far::work(remote, work),
+            };
+            Event::Worked { which, machine, undo, done, error }
         });
     }
 
     /// Take the marked files along to the folder on show.
     pub fn paste(&mut self, ctx: &Context, which: Which) {
         let Some((cut, from)) = self.carried.clone() else { return };
-        let Some(to) = self.explorer(which).map(|e| e.folder.clone()) else { return };
+        let Some(e) = self.explorer(which) else { return };
+        if e.is_far() {
+            // They were taken on this computer, so this is an upload.
+            return e.far_place().into_iter().for_each(|place| self.offer_upload_to(ctx, place, from.clone()));
+        }
+        let to = e.folder.clone();
         if cut {
             self.carried = None;
         }
@@ -711,12 +906,12 @@ impl App {
 
     pub fn undo_work(&mut self, ctx: &Context, which: Which) {
         match self.undo.pop() {
-            Some(done) => self.work(ctx, which, Work::Undo(done)),
+            Some((machine, done)) => self.work_on(ctx, which, machine, Work::Undo(done)),
             None => self.tell(ctx, "There is nothing to undo here"),
         }
     }
 
-    pub fn finish_work(&mut self, ctx: &Context, which: Which, undo: bool, done: Option<Done>, error: Option<String>) {
+    pub fn finish_work(&mut self, ctx: &Context, which: Which, machine: Machine, undo: bool, done: Option<Done>, error: Option<String>) {
         self.working -= 1;
         let count = |n: usize| if n == 1 { "1 item".to_owned() } else { format!("{n} items") };
         let mut arriving = Vec::new();
@@ -724,7 +919,7 @@ impl App {
         match &done {
             Some(Done::Moved(all)) => {
                 for (from, to) in all {
-                    self.follow_move(ctx, from, to);
+                    if machine.is_local() { self.follow_move(ctx, from, to) } else { self.follow_move_on(&machine, from, to) }
                 }
                 arriving = all.iter().map(|(_, to)| name_of(to).to_owned()).collect();
                 told = match &all[..] {
@@ -745,12 +940,14 @@ impl App {
                 arriving = all.iter().map(|(_, to)| name_of(to).to_owned()).collect();
                 told = (!all.is_empty()).then(|| format!("Copied {}", count(all.len())));
             }
+            Some(Done::Made(path)) if undo => told = Some(format!("{} is gone again", name_of(path))),
             Some(Done::Made(path)) => arriving = vec![name_of(path).to_owned()],
             Some(Done::Binned(all)) => told = Some(format!("Moved {} to the {BIN}", count(all.len()))),
             None => {}
         }
         let rename = matches!(done, Some(Done::Made(_)));
-        if let Some(e) = self.explorer(which).filter(|_| !arriving.is_empty()) {
+        // The user may be somewhere else by now.
+        if let Some(e) = self.explorer(which).filter(|e| !arriving.is_empty() && e.machine.same(&machine)) {
             e.arriving = Some((arriving, rename));
         }
         match (error, told) {
@@ -761,7 +958,7 @@ impl App {
         if let Some(done) = done.filter(|d| !undo && !matches!(d, Done::Binned(_))) {
             let empty = matches!(&done, Done::Moved(all) | Done::Copied(all) if all.is_empty());
             if !empty {
-                self.undo.push(done);
+                self.undo.push((machine.clone(), done));
             }
         }
         if self.exploring {
@@ -771,8 +968,10 @@ impl App {
             self.look_again(ctx, Which::Sheet);
         }
         self.refresh(ctx);
-        self.look_for_projects(ctx);
-        self.learn(ctx, None);
+        if machine.is_local() {
+            self.look_for_projects(ctx);
+            self.learn(ctx, None);
+        }
         self.finish_leaving(ctx);
     }
 
@@ -813,6 +1012,8 @@ impl App {
 
     pub fn start_picking(&mut self, ctx: &Context, pick: Pick) {
         let open = self.workspace.as_ref().filter(|w| w.machine.is_local()).map(|w| w.root.clone());
+        let there = self.workspace.as_ref().filter(|w| !w.machine.is_local() && matches!(pick, Pick::File | Pick::SaveAs(_)));
+        let there = there.map(|w| (w.machine.clone(), w.root.clone()));
         let home = places::home().to_string_lossy().into_owned();
         let start = match pick {
             Pick::File | Pick::SaveAs(_) | Pick::WebPage | Pick::AuditLog => open,
@@ -835,10 +1036,21 @@ impl App {
             Pick::AuditLog => self.log_file_name(),
             _ => String::new(),
         };
+        let (machine, folder) = there.unwrap_or_else(|| (Machine::Local, start.unwrap_or(home)));
+        self.pick_from(ctx, pick, machine, folder, name);
+    }
+
+    /// Ask for a file or folder, beginning in this one.
+    fn pick_from(&mut self, ctx: &Context, pick: Pick, machine: Machine, folder: String, name: String) {
         // The folder may not exist yet, but one above it does.
-        self.picker = Some(Picker { pick, room: self.rooms.here(), explorer: Explorer { folder: start.unwrap_or(home), climb: true, ..Default::default() }, name });
+        self.picker = Some(Picker { pick, room: self.rooms.here(), explorer: Explorer { machine, folder, climb: true, ..Default::default() }, name });
         self.find_places(ctx);
         self.look_again(ctx, Which::Sheet);
+    }
+
+    /// Ask for a folder on a server that is connected.
+    pub fn pick_folder_on(&mut self, ctx: &Context, machine: Machine, folder: String) {
+        self.pick_from(ctx, Pick::Folder, machine, folder, String::new());
     }
 
     /// What the sheet would return now.
@@ -846,10 +1058,12 @@ impl App {
         let picker = self.picker.as_ref()?;
         let e = &picker.explorer;
         match picker.pick {
+            // A server first has to say where its folder is.
+            _ if e.is_far() && e.far_place().is_none() => None,
             pick if pick.names_a_file() => {
                 let name = picker.name.trim();
-                let taken = e.items.iter().any(|i| i.folder && same_path(&i.name, name));
-                (usable(name) && !taken).then(|| e.path(name))
+                let taken = e.items.iter().any(|i| i.folder && e.same(&i.name, name));
+                (usable(name) && !taken && !(e.is_far() && e.error.is_some())).then(|| e.path(name))
             }
             Pick::Upload => e.selected().next().map(|i| e.path(&i.name)),
             pick if pick.wants_folder() => Some(e.selected().next().map_or_else(|| e.folder.clone(), |i| e.path(&i.name))).filter(|_| e.error.is_none()),
@@ -860,7 +1074,7 @@ impl App {
     /// Whether saving would replace a file. The user has to say so.
     pub fn would_replace(&self) -> bool {
         let Some(picker) = self.picker.as_ref().filter(|p| p.pick.names_a_file()) else { return false };
-        picker.explorer.items.iter().any(|i| same_path(&i.name, picker.name.trim()))
+        picker.explorer.items.iter().any(|i| picker.explorer.same(&i.name, picker.name.trim()))
     }
 
     pub fn finish_picking(&mut self, ctx: &Context) {
@@ -871,7 +1085,7 @@ impl App {
             if picker.pick == Pick::Upload {
                 return self.chose_upload(ctx, picker.explorer.paths());
             }
-            self.use_pick(ctx, picker.pick, path, replace);
+            self.use_pick_on(ctx, picker.pick, picker.explorer.machine, path, replace);
         }
     }
 
@@ -883,7 +1097,10 @@ impl App {
 
     /// Ask for the name of a new file in the folder on show.
     pub fn offer_new_file(&mut self) {
-        self.dialog = Some(Dialog::Create { parent: self.explorer.folder.clone(), folder: false, name: String::new() });
+        if self.explorer.is_far() && self.explorer.far_place().is_none() {
+            return;
+        }
+        self.dialog = Some(Dialog::Create { machine: self.explorer.machine.clone(), parent: self.explorer.folder.clone(), folder: false, name: String::new() });
     }
 }
 
@@ -891,6 +1108,11 @@ impl Pick {
     /// The user types the name of a file that may not exist yet.
     pub fn names_a_file(self) -> bool {
         matches!(self, Self::SaveAs(_) | Self::WebPage | Self::AuditLog)
+    }
+
+    /// What can also be on a server. Everything else is something that this computer needs itself.
+    pub fn may_be_far(self) -> bool {
+        matches!(self, Self::File | Self::Folder | Self::SaveAs(_))
     }
 
     pub fn wants_folder(self) -> bool {
@@ -1015,6 +1237,10 @@ mod tests {
             assert_eq!(names(r"C:\my tools\x"), ["C:", "my tools", "x"]);
             assert_eq!(names(r"\\server\share\x").last().unwrap(), "x");
         }
+        // On a server only a slash means anything.
+        let far = |p: &str| far_trail(p).into_iter().map(|p| (p.name, p.path)).collect::<Vec<_>>();
+        assert_eq!(far("/"), [("/".into(), "/".into())]);
+        assert_eq!(far(r"/mnt/a\b: c/x/").into_iter().map(|p| p.1).collect::<Vec<_>>(), ["/", "/mnt", r"/mnt/a\b: c", r"/mnt/a\b: c/x"]);
     }
 
     /// Prints how long a large folder takes.
@@ -1024,7 +1250,7 @@ mod tests {
         let dir = TempDir::new();
         (0..20_000).for_each(|i| fs::write(dir.0.join(format!("file {i}.txt")), "x").unwrap());
         let start = std::time::Instant::now();
-        let items = read_folder(&at(&dir, "")).unwrap();
+        let items = read_folder(&at(&dir, "")).unwrap_or_default();
         let read = start.elapsed();
         let mut e = Explorer { items, ..Default::default() };
         let start = std::time::Instant::now();

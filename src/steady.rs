@@ -12,7 +12,6 @@ use std::time::Duration;
 use eframe::egui::Context;
 
 use crate::app::{App, Dialog, Event};
-use crate::machine::Machine;
 use crate::server::{Door, Happened, explain};
 use crate::ssh::Remote;
 
@@ -125,6 +124,7 @@ impl App {
             self.settings.steady.retain(|h| h != host);
             // Folders that are open there keep their connection until they are closed.
             self.servers.lines.retain(|l| l.host != host);
+            self.servers.visited.retain(|r| r.target != host);
             self.forget_passwords();
         }
         self.save_settings(ctx);
@@ -133,10 +133,7 @@ impl App {
 
     fn hold_server(&mut self, ctx: &Context, host: &str) {
         let stop = Arc::new(AtomicBool::new(false));
-        let open = self.all_workspaces().find_map(|w| match &w.machine {
-            Machine::Ssh(remote) if remote.target == host => Some(remote.clone()),
-            _ => None,
-        });
+        let open = self.known_remote(host);
         let remote = match open.map_or_else(|| self.reach(ctx, host).map(Arc::new), Ok) {
             Ok(remote) => remote,
             Err(why) => return self.fail(ctx, explain(host, &why)),

@@ -18,7 +18,7 @@ use crate::app::{App, Command, Event, Purpose};
 use crate::audit::{Book, Checked, Found, Log, Note, Outcome, Question, Sort, how_many};
 use crate::board::Item;
 use crate::connect::State as LinkState;
-use crate::explorer::{Done, Preview, name_of};
+use crate::explorer::{Amiss, Done, Preview, name_of};
 use crate::folder::Folder;
 use crate::foundry::{self, Foundry};
 use crate::history::{self, Decision};
@@ -243,18 +243,29 @@ impl App {
                 let note = if both.is_some() { note.with("together with", "what somebody else has changed").file(path) } else { note.sum(written.clone()) };
                 vec![if result.is_ok() { note.lines(before, both.as_ref().unwrap_or(text)) } else { note }]
             }
-            Event::Created { path, folder, result } => vec![self.note(Sort::Files, if *folder { "Created a folder" } else { "Created a file" }).about(path).ended(ended(result))],
-            Event::Previewed { path, preview } => match preview {
-                Preview::Text(_) | Preview::Picture(..) => vec![self.note(Sort::Files, "Looked at a file in the explorer").about(path).file(path)],
+            Event::Created { machine, path, folder, result } => vec![self.note(Sort::Files, if *folder { "Created a folder" } else { "Created a file" }).about(path).on(machine).ended(ended(result))],
+            Event::Previewed { machine, path, preview } => match preview {
+                Preview::Text(_) | Preview::Picture(..) => {
+                    let note = self.note(Sort::Files, "Looked at a file in the explorer").about(path).on(machine);
+                    // Of a file on a server only the beginning came here.
+                    vec![if machine.is_local() { note.file(path) } else { note }]
+                }
                 Preview::Folder(..) | Preview::Nothing(_) => nothing(),
             },
+            // The explorer connects by itself when somebody goes to a server there.
+            Event::Browsed { result: Err(Amiss::Away { host, said }), .. } => vec![Note::new(Sort::Program, "Connected to another computer").about(host).ended(Outcome::Failed(said.clone()))],
+            Event::Drives { host, places } => {
+                let is_first = !places.is_empty() && !self.servers.drives.contains_key(host);
+                let is_known = self.line(host).is_some() || self.all_workspaces().any(|w| w.machine.host() == Some(host));
+                if is_first && !is_known { vec![Note::new(Sort::Program, "Connected to another computer").about(host).with("for", "the explorer")] } else { nothing() }
+            }
             Event::Picture { path, result } => vec![self.note(Sort::Files, "Opened a picture").about(path).file(path).ended(Outcome::of(result))],
             // One that is missing is looked for again and again, and nobody has seen it.
             Event::Hung { doc, file, result } => match self.docs.iter().find(|d| d.id == *doc) {
                 Some(page) if result.is_ok() => vec![self.note(Sort::Files, "Showed a picture on a page").about(page.path.clone().unwrap_or_else(|| page.title())).on(&page.machine).with("picture", file.as_str())],
                 _ => nothing(),
             },
-            Event::Worked { undo, done, error, .. } => self.worked(*undo, done.as_ref(), error.as_deref()),
+            Event::Worked { machine, undo, done, error, .. } => self.worked(*undo, done.as_ref(), error.as_deref()).into_iter().map(|n| n.on(machine)).collect(),
             Event::Noted { name, body, result } => vec![Note::new(Sort::Files, "Wrote a note").about(result.as_deref().unwrap_or(name)).text("text", body).ended(ended(result))],
             Event::Shared(result) => vec![self.note(Sort::Files, "Shared the project with the team").about(result.as_deref().unwrap_or_default()).ended(Outcome::of(result))],
             Event::Search(what) => match what {

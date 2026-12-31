@@ -57,6 +57,7 @@ mod editor;
 mod errand;
 mod errand_view;
 mod explorer;
+mod explorer_far;
 mod explorer_view;
 mod flow_view;
 mod checks;

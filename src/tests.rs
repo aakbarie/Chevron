@@ -474,7 +474,7 @@ fn smoke_every_screen_at_every_size() {
         ui.settle();
         ui.press(Modifiers::NONE, Key::Escape);
         assert!(ui.app.review.is_none());
-        for dialog in [Dialog::Close(id), Dialog::Quit, Dialog::Conflict(id), Dialog::Create { parent: "x".into(), folder: true, name: String::new() }, Dialog::Wish(Default::default()), Dialog::AskWho { plan: Default::default() }] {
+        for dialog in [Dialog::Close(id), Dialog::Quit, Dialog::Conflict(id), Dialog::Create { machine: Machine::Local, parent: "x".into(), folder: true, name: String::new() }, Dialog::Wish(Default::default()), Dialog::AskWho { plan: Default::default() }] {
             ui.app.dialog = Some(dialog);
             ui.settle();
             ui.app.dialog = None;
@@ -4531,7 +4531,7 @@ fn renaming_the_open_project_keeps_it_open() {
     assert_eq!(ui.app.workspace.as_ref().unwrap().root, two);
     assert_eq!(ui.app.settings.recent, [two.clone()]);
     assert!(ui.app.docs[0].path.as_ref().unwrap().starts_with(&two), "{:?}", ui.app.docs[0].path);
-    assert_eq!(ui.app.undo, [Done::Moved(vec![(one, two)])]);
+    assert!(matches!(&ui.app.undo[..], [(Machine::Local, Done::Moved(all))] if *all == [(one, two)]));
 }
 
 #[test]
@@ -6857,7 +6857,7 @@ fn a_notebook_is_edited_run_and_saved() {
 fn a_new_notebook_starts_with_an_empty_page() {
     let mut ui = Ui::new();
     let root = ui.dir.0.to_string_lossy().into_owned();
-    ui.app.create(&ui.ctx.clone(), &root, "new.ipynb", false);
+    ui.app.create(&ui.ctx.clone(), Machine::Local, &root, "new.ipynb", false);
     ui.wait_for(|ui| !ui.app.docs.is_empty());
     ui.typing("# New");
     ui.ctrl(Key::S);
@@ -6875,6 +6875,7 @@ impl Ui {
         let mut ui = Self::empty();
         ui.app.servers.pretend = Some(|host| match host {
             "lab" => crate::ssh::fake(host).ok_or("no shell".into()),
+            "away" => crate::ssh::fake_away(host).ok_or("no shell".into()),
             _ => Err(format!("ssh: Could not resolve hostname {host}: No such host is known.")),
         });
         ui.make("trial/plot.R", "x <- 1\nx\n");
@@ -6955,7 +6956,10 @@ fn new_pages_are_saved_on_the_server() {
     ui.typing("b");
     ui.ctrl(Key::S);
     let folder = ui.there("trial");
-    assert!(matches!(&ui.app.dialog, Some(Dialog::SaveThere { path, .. }) if *path == format!("{folder}/")));
+    let picker = ui.app.picker.as_ref().unwrap();
+    assert_eq!((picker.explorer.machine.host(), &picker.explorer.folder), (Some("lab"), &folder));
+    assert!(ui.sees("notes") && ui.sees("plot.R"), "it shows the folder on the server");
+    ui.ctrl(Key::A);
     ui.typing("new.R");
     ui.press(Modifiers::NONE, Key::Enter);
     assert_eq!((ui.disk("trial/new.R"), ui.message()), ("a\nb".into(), "Saved new.R"));
@@ -6964,9 +6968,380 @@ fn new_pages_are_saved_on_the_server() {
     ui.ctrl(Key::N);
     ui.typing("c");
     ui.ctrl(Key::S);
+    ui.ctrl(Key::A);
     ui.typing("new.R");
+    assert!(ui.sees("Replace"));
     ui.press(Modifiers::NONE, Key::Enter);
-    assert_eq!((ui.disk("trial/new.R"), ui.message()), ("a\nb".into(), "A file with that name already exists"));
+    assert!(ui.app.picker.is_some(), "that takes a click");
+    ui.app.picker.as_mut().unwrap().name = "late.R".into();
+    ui.make("trial/late.R", "late");
+    ui.settle();
+    ui.click("Save");
+    assert_eq!((ui.disk("trial/late.R"), ui.message()), ("late".into(), "A file with that name already exists"));
+    // Any other folder of the server will do, and so will this computer.
+    ui.make("shared/old.txt", "");
+    ui.ctrl(Key::S);
+    ui.click("Up");
+    ui.click("shared");
+    ui.click("shared");
+    ui.ctrl(Key::A);
+    ui.app.picker.as_mut().unwrap().name = "far.R".into();
+    ui.settle();
+    ui.click("Save");
+    assert_eq!((ui.disk("shared/far.R"), ui.app.active_doc().unwrap().path.clone()), ("c".into(), Some(ui.there("shared/far.R"))));
+    ui.ctrl(Key::N);
+    ui.typing("d");
+    ui.ctrl(Key::S);
+    let here = ui.at("shared");
+    ui.app.browse_on(&ui.ctx.clone(), Which::Sheet, Machine::Local, here);
+    ui.settle();
+    ui.app.picker.as_mut().unwrap().name = "near.R".into();
+    ui.settle();
+    ui.click("Save");
+    assert!(ui.app.active_doc().unwrap().machine.is_local());
+    assert_eq!(ui.disk("shared/near.R"), "d");
+}
+
+impl Ui {
+    /// The explorer, with the project on the server in front.
+    fn exploring_there() -> Option<Self> {
+        let mut ui = Self::on_a_server()?;
+        ui.app.settings.show_files = false;
+        ui.ctrl(Key::E);
+        ui.wait_for(|ui| ui.app.servers.drives.contains_key("lab"));
+        Some(ui)
+    }
+
+    /// Where this is in the list. A tab may have the same name, but it is higher up.
+    fn in_list(&self, label: &str) -> egui::Pos2 {
+        self.nodes.iter().filter(|(l, _)| l == label).map(|n| n.1.center()).max_by(|a, b| a.y.total_cmp(&b.y)).unwrap()
+    }
+
+    fn menu_for(&mut self, label: &str) {
+        self.right_click(self.in_list(label));
+    }
+
+    fn there_now(&self) -> (Option<&str>, &str) {
+        (self.app.explorer.machine.host(), &self.app.explorer.folder)
+    }
+}
+
+#[test]
+fn the_explorer_shows_everything_on_a_server() {
+    let Some(mut ui) = Ui::exploring_there() else { return };
+    ui.make("elsewhere/data.csv", "a,b\n");
+    ui.make("elsewhere/code.R", "y <- 2\n");
+    let (trial, above, elsewhere) = (ui.there("trial"), ui.there("x").trim_end_matches("/x").to_owned(), ui.there("elsewhere"));
+    // It begins with the project, but doesn't end there.
+    assert_eq!(ui.there_now(), (Some("lab"), trial.as_str()));
+    assert_eq!(ui.listed(), ["notes", "plot.R"]);
+    ui.click("Up");
+    assert_eq!((ui.there_now(), ui.listed()), ((Some("lab"), above.as_str()), vec!["elsewhere".to_owned(), "trial".into()]));
+    assert_eq!(ui.chosen(), ["trial"], "the one that we came from");
+    ui.click("elsewhere");
+    ui.click("elsewhere");
+    assert_eq!(ui.listed(), ["code.R", "data.csv"]);
+    ui.click("Back");
+    assert_eq!(ui.there_now().1, above);
+    // The top of the server, and the home of the account.
+    ui.click("All Folders on lab");
+    assert_eq!(ui.there_now(), (Some("lab"), "/"));
+    assert!(!ui.listed().is_empty() && !ui.sees("Open as Project"), "{:?}", ui.app.explorer.error);
+    ui.click("Home on lab");
+    let home = ui.app.servers.drives["lab"][0].path.clone();
+    assert_eq!(ui.there_now().1, home);
+    ui.click("trial on lab");
+    assert_eq!(ui.there_now().1, trial);
+    // A path can be typed as well.
+    ui.typing(&elsewhere);
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert_eq!((ui.there_now().1, ui.listed().len()), (elsewhere.as_str(), 2));
+    // A file from there opens and is saved there, although it is in no project.
+    ui.click("code.R");
+    ui.click("code.R");
+    assert_eq!((ui.text(), ui.app.active_doc().unwrap().machine.host()), ("y <- 2\n".into(), Some("lab")));
+    ui.go(0);
+    ui.typing("# ");
+    ui.ctrl(Key::S);
+    assert_eq!(ui.disk("elsewhere/code.R"), "# y <- 2\n");
+    // This computer is one click away, and so is the way back.
+    ui.ctrl(Key::E);
+    assert_eq!(ui.there_now().1, elsewhere, "it stays where it was");
+    ui.click("This Computer");
+    assert_eq!(ui.there_now().0, None);
+    ui.click("lab");
+    assert_eq!(ui.there_now(), (Some("lab"), home.as_str()));
+}
+
+#[test]
+fn any_folder_on_a_server_can_become_a_project() {
+    let Some(mut ui) = Ui::exploring_there() else { return };
+    ui.make("elsewhere/code.R", "y <- 2\n");
+    let elsewhere = ui.there("elsewhere");
+    ui.click("Up");
+    ui.click("elsewhere");
+    ui.click("Open as Project");
+    assert_eq!((ui.app.host(), ui.root()), (Some("lab"), elsewhere.as_str()));
+    assert_eq!(ui.app.project_tabs().len(), 2, "the other one stays open");
+    assert_eq!(ui.app.settings.servers[0], crate::server::Spot { host: "lab".into(), folder: elsewhere.clone() });
+    assert_eq!(ui.app.settings.servers.len(), 2);
+
+    // Whoever doesn't know the path looks for it.
+    let Some(mut ui) = Ui::with_a_server() else { return };
+    ui.make("elsewhere/code.R", "y <- 2\n");
+    for typed in [ui.there("trial"), "/no/such/folder".into()] {
+        ui.app.dialog = Some(Dialog::Server(crate::server::Door { host: "lab".into(), folder: typed.clone(), ..Default::default() }));
+        ui.settle();
+        ui.click("Browse…");
+        assert_eq!(ui.asked_for(), Some(Pick::Folder));
+        assert!(ui.app.dialog.is_none() && ui.app.workspace.is_none());
+        assert_eq!(ui.app.picker.as_ref().unwrap().explorer.folder == typed, typed.ends_with("trial"));
+        ui.press(Modifiers::NONE, Key::Escape);
+    }
+    let elsewhere = ui.there("elsewhere");
+    ui.app.dialog = Some(Dialog::Server(crate::server::Door { host: "lab".into(), folder: ui.there("trial"), ..Default::default() }));
+    ui.settle();
+    ui.click("Browse…");
+    ui.click("Up");
+    ui.click("elsewhere");
+    assert!(ui.sees("Open") && ui.app.picked().unwrap() == elsewhere);
+    ui.click("Open");
+    assert_eq!((ui.app.host(), ui.root()), (Some("lab"), elsewhere.as_str()));
+    assert_eq!(ui.app.settings.servers.len(), 1, "only what was opened is remembered");
+}
+
+#[test]
+fn files_come_and_go_from_any_folder_on_a_server() {
+    let Some(mut ui) = Ui::exploring_there() else { return };
+    let ctx = ui.ctx.clone();
+    ui.make("elsewhere/code.R", "y <- 2\n");
+    ui.make("here/new.R", "z <- 3\n");
+    ui.click("Up");
+    ui.click("elsewhere");
+    ui.click("elsewhere");
+    // To the server.
+    ui.click("Add to This Folder");
+    ui.click("Upload Files…");
+    assert_eq!(ui.asked_for(), Some(Pick::Upload));
+    assert!(ui.app.picker.as_ref().unwrap().explorer.machine.is_local());
+    let here = ui.at("here");
+    ui.app.browse(&ctx, Which::Sheet, here);
+    ui.settle();
+    ui.click("new.R");
+    ui.click("Choose");
+    assert!(ui.sees("Upload to lab") && ui.sees("Folder in elsewhere"));
+    ui.click("Upload");
+    assert_eq!(ui.disk("elsewhere/new.R"), "z <- 3\n");
+    assert_eq!(ui.listed(), ["code.R", "new.R"], "it shows up at once");
+    // And back.
+    ui.menu_for("code.R");
+    ui.click("Download…");
+    assert_eq!(ui.asked_for(), Some(Pick::Download));
+    let here = ui.at("here");
+    ui.app.browse(&ctx, Which::Sheet, here);
+    ui.settle();
+    ui.click("Download");
+    assert_eq!(ui.disk("here/code.R"), "y <- 2\n");
+    ui.click("Done");
+    // What was copied on this computer can be pasted there.
+    ui.app.carried = Some((false, vec![ui.at("here/new.R")]));
+    ui.app.paste(&ctx, Which::Page);
+    ui.settle();
+    assert!(ui.sees("Upload to lab"));
+    ui.press(Modifiers::NONE, Key::Escape);
+    // So can files that are dropped into the window.
+    ui.make("here/drop.R", "d\n");
+    ui.app.take_dropped(&ctx, vec![ui.at("here/drop.R")]);
+    ui.settle();
+    ui.click("Upload");
+    assert_eq!(ui.disk("elsewhere/drop.R"), "d\n");
+    assert!(!ui.dir.0.join("trial/drop.R").exists(), "it goes to the folder on show and not to the project");
+}
+
+#[test]
+fn files_on_a_server_get_names_but_are_never_deleted() {
+    let Some(mut ui) = Ui::exploring_there() else { return };
+    let ctx = ui.ctx.clone();
+    ui.make("elsewhere/code.R", "y <- 2\n");
+    ui.click("Up");
+    ui.click("elsewhere");
+    ui.click("elsewhere");
+    ui.click("code.R");
+    ui.click("code.R");
+    ui.ctrl(Key::E);
+    ui.click_at(ui.in_list("code.R"));
+    ui.press(Modifiers::NONE, Key::F2);
+    ui.typing("model");
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert_eq!((ui.disk("elsewhere/model.R"), ui.message()), ("y <- 2\n".into(), "Renamed to model.R"));
+    assert_eq!((ui.titles(), ui.chosen()), (vec!["model.R".to_owned()], vec!["model.R".to_owned()]), "the open page knows");
+    ui.ctrl(Key::Z);
+    assert_eq!((ui.disk("elsewhere/code.R"), ui.titles()), ("y <- 2\n".into(), vec!["code.R".to_owned()]));
+    // A new folder, and a new file in it.
+    ui.click("Add to This Folder");
+    ui.click("New Folder");
+    ui.typing("plots");
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert_eq!(ui.listed(), ["plots", "code.R"]);
+    ui.app.browse(&ctx, Which::Page, ui.there("elsewhere/plots"));
+    ui.settle();
+    ui.click("Add to This Folder");
+    ui.click("New File…");
+    ui.typing("first.R");
+    ui.press(Modifiers::NONE, Key::Enter);
+    assert_eq!((ui.disk("elsewhere/plots/first.R"), ui.titles().last().cloned()), (String::new(), Some("first.R".into())));
+    // Everything else is for a terminal, whichever key it is.
+    ui.ctrl(Key::E);
+    ui.click_at(ui.in_list("first.R"));
+    for keys in [(Modifiers::NONE, Key::Delete), (Modifiers::COMMAND | Modifiers::CTRL, Key::D)] {
+        ui.app.notice = None;
+        ui.press(keys.0, keys.1);
+        assert_eq!(ui.message(), "Chevron doesn't move, copy or delete files on lab. Use a terminal for that.");
+    }
+    for event in [Event::Copy, Event::Cut] {
+        ui.app.notice = None;
+        ui.frame(vec![event]);
+        ui.settle();
+        assert!(ui.message().starts_with("Chevron doesn't move") && ui.app.carried.is_none());
+    }
+    assert!(ui.dir.0.join("elsewhere/plots/first.R").exists());
+    ui.menu_for("first.R");
+    assert!(ui.sees_part("Rename") && ui.sees("Copy Path") && !ui.sees_part("Duplicate") && !ui.sees_part("Move to"), "{:?}", ui.nodes);
+    ui.press(Modifiers::NONE, Key::Escape);
+    // The open project keeps its name.
+    ui.app.browse(&ctx, Which::Page, ui.there("x").trim_end_matches("/x").to_owned());
+    ui.settle();
+    ui.app.work(&ctx, Which::Page, Work::Rename { path: ui.there("trial"), name: "other".into() });
+    ui.settle();
+    assert_eq!(ui.message(), "This project is open. Close it before you give it another name.");
+}
+
+#[test]
+fn a_server_that_is_away_says_so_and_can_be_tried_again() {
+    let Some(mut ui) = Ui::with_a_server() else { return };
+    let log = ui.keep_a_log();
+    ui.app.settings.show_files = false;
+    ui.app.settings.servers = vec![crate::server::Spot { host: "away".into(), folder: "~".into() }, crate::server::Spot { host: "lab".into(), folder: "~".into() }];
+    ui.ctrl(Key::E);
+    assert_eq!(ui.there_now().0, None);
+    assert!(ui.sees("This Computer") && ui.sees("away") && !ui.sees("Home on away"), "nothing connects by itself");
+    assert!(ui.app.servers.visited.is_empty());
+    ui.click("away");
+    assert!(ui.sees_part("away") && ui.sees("Try Again"), "{:?}", ui.app.explorer.error);
+    assert!(ui.app.explorer.error.as_ref().unwrap().contains("away"));
+    ui.click("Try Again");
+    assert!(ui.sees("Try Again"));
+    // News that can wait doesn't try it, and leaves the reason on show.
+    let before = ui.app.explorer.error.clone();
+    ui.app.check_files(&ui.ctx.clone());
+    ui.settle();
+    assert_eq!(ui.app.explorer.error, before);
+    ui.click("lab");
+    ui.wait_for(|ui| ui.app.servers.drives.contains_key("lab"));
+    assert!(ui.app.explorer.error.is_none() && ui.sees("Home on lab"));
+    ui.click("Back");
+    assert_eq!(ui.there_now().0, Some("away"));
+    let said = ui.logged("Program");
+    assert!(said.iter().any(|l| l.starts_with("Connected to another computer: away (")), "{said:?}");
+    assert_eq!(said.iter().filter(|l| l.starts_with("Connected to another computer: lab (")).count(), 1, "{said:?}");
+    drop(log);
+}
+
+#[test]
+fn only_what_can_be_on_a_server_is_asked_for_there() {
+    let Some(mut ui) = Ui::on_a_server() else { return };
+    ui.app.settings.show_files = false;
+    for (pick, is_far) in [(Pick::File, true), (Pick::Folder, true), (Pick::Home, false), (Pick::Upload, false), (Pick::Program(Language::R), false), (Pick::Notes, false)] {
+        ui.app.pick = Some(pick);
+        ui.settle();
+        assert_eq!(ui.sees("lab"), is_far, "{pick:?}");
+        assert_eq!(ui.sees("Choose a Computer"), is_far, "{pick:?}");
+        ui.press(Modifiers::NONE, Key::Escape);
+    }
+    // Open File… looks where the project is.
+    ui.ctrl(Key::O);
+    assert_eq!(ui.app.picker.as_ref().unwrap().explorer.machine.host(), Some("lab"));
+    ui.click("plot.R");
+    assert_eq!(ui.app.picked(), Some(ui.there("trial/plot.R")));
+    ui.click("Open");
+    assert_eq!((ui.titles(), ui.app.active_doc().unwrap().machine.host()), (vec!["plot.R".to_owned()], Some("lab")));
+}
+
+#[test]
+fn a_question_of_a_server_covers_the_sheet() {
+    let Some(mut ui) = Ui::on_a_server() else { return };
+    ui.app.pick = Some(Pick::Folder);
+    ui.settle();
+    assert!(ui.sees("Choose a Computer"));
+    let answer = ssh_asks(&mut ui, "1@other", "other's password: ");
+    assert!(ui.sees("Your Password on the Server") && !ui.sees("Choose a Computer"));
+    ui.typing("secret");
+    ui.click("Continue");
+    assert_eq!(answer.try_recv().unwrap().as_deref(), Some("secret"));
+    assert!(ui.sees("Choose a Computer") && ui.app.picker.as_ref().unwrap().explorer.filter.is_empty());
+}
+
+#[test]
+fn files_of_this_computer_can_be_dragged_to_a_server() {
+    let Some(mut ui) = Ui::exploring_there() else { return };
+    ui.make("here/new.R", "z <- 3\n");
+    let here = ui.at("here");
+    ui.app.show_in_explorer(&ui.ctx.clone(), Machine::Local, here);
+    ui.settle();
+    ui.drag("new.R", "trial on lab");
+    assert!(ui.sees("Upload to lab") && ui.sees("Folder in trial"), "{:?}", ui.nodes);
+    ui.click("Upload");
+    assert_eq!((ui.disk("trial/new.R"), ui.disk("here/new.R")), ("z <- 3\n".into(), "z <- 3\n".into()), "it stays here, too");
+}
+
+#[test]
+fn a_narrow_window_reaches_every_computer_too() {
+    let Some(mut ui) = Ui::exploring_there() else { return };
+    ui.size = vec2(460.0, 640.0);
+    ui.settle();
+    assert!(!ui.sees("Home on lab"), "no room for the list of places");
+    ui.click("Choose a Computer");
+    ui.click("All Folders");
+    assert_eq!(ui.there_now(), (Some("lab"), "/"));
+    ui.click("Choose a Computer");
+    ui.click("This Computer");
+    assert_eq!(ui.there_now().0, None);
+    ui.click("Choose a Computer");
+    ui.click("lab");
+    assert_eq!(ui.there_now().0, Some("lab"));
+}
+
+#[test]
+fn smoke_the_explorer_on_a_server_at_every_size() {
+    for size in [vec2(720.0, 460.0), vec2(1280.0, 800.0), vec2(3840.0, 2160.0), vec2(200.0, 120.0)] {
+        let Some(mut ui) = Ui::on_a_server() else { return };
+        ui.size = size;
+        for i in 0..60 {
+            ui.make(&format!("trial/a rather long name for a file, number {i}.txt"), "x");
+        }
+        ui.make("trial/README.md", "# Flu Watch\n\n![A plot](plot.png) and [more](notes/ideas.md)\n");
+        ui.ctrl(Key::E);
+        ui.app.explorer.previewing = true;
+        ui.press(Modifiers::NONE, Key::End);
+        ui.press(Modifiers::NONE, Key::PageUp);
+        ui.press(Modifiers::NONE, Key::F2);
+        ui.press(Modifiers::NONE, Key::Escape);
+        ui.app.explorer.filter = "number 1".into();
+        ui.settle();
+        ui.press(Modifiers::NONE, Key::Escape);
+        let nowhere = ui.there("gone");
+        ui.app.browse(&ui.ctx.clone(), Which::Page, nowhere);
+        ui.settle();
+        assert_eq!(ui.app.explorer.error.as_deref(), Some("This folder does not exist any more"));
+        ui.app.visit(&ui.ctx.clone(), Which::Page, "away", None);
+        ui.settle();
+        assert!(ui.app.explorer.error.is_some());
+        for pick in [Pick::File, Pick::Folder] {
+            ui.app.pick = Some(pick);
+            ui.settle();
+            ui.press(Modifiers::NONE, Key::Escape);
+        }
+    }
 }
 
 #[test]
@@ -7161,7 +7536,7 @@ fn files_go_to_a_server_and_come_back() {
     into(&mut ui, "../elsewhere");
     ui.settle();
     ui.click("Upload");
-    assert!(ui.sees("The folder has to be inside of the project."));
+    assert!(ui.sees("The folder has to be inside of trial."));
     into(&mut ui, "data/raw");
     ui.settle();
     ui.click("Upload");
@@ -7350,6 +7725,21 @@ fn passwords_for_git_and_steady_servers_are_kept_for_longer() {
     assert_eq!(ssh_asks(&mut ui, "~5@ana@lab", "Verification code: ").try_recv().unwrap(), None);
     assert!(ui.app.servers.questions.is_empty());
     assert!(ssh_asks(&mut ui, "+6@git", "Enter passphrase for key 'id_ed25519': ").try_recv().unwrap().is_some());
+    // The explorer goes to a server for as long as Chevron runs. But a promise for one folder is still kept.
+    let folder_only = ssh_asks(&mut ui, "8@lab", "lab's password: ");
+    ui.typing("first");
+    ui.click("Continue");
+    assert!(folder_only.try_recv().unwrap().is_some());
+    ui.app.servers.pretend = Some(|host| crate::ssh::fake_away(host).ok_or("no shell".into()));
+    ui.app.visit(&ui.ctx.clone(), Which::Page, "lab", None);
+    ui.settle();
+    ui.app.forget_passwords();
+    let explorer = ssh_asks(&mut ui, "9@lab", "lab's password: ");
+    assert!(explorer.try_recv().is_err() && ui.sees("Remember it until Chevron is closed"));
+    ui.typing("second");
+    ui.click("Continue");
+    ui.app.forget_passwords();
+    assert_eq!(ssh_asks(&mut ui, "10@lab", "lab's password: ").try_recv().unwrap().as_deref(), Some("second"));
     // Once it is switched off, its password goes too.
     ui.app.stay_connected(&ui.ctx.clone(), "ana@lab", false);
     let again = ssh_asks(&mut ui, "7@ana@lab", "ana@lab's password: ");
@@ -9280,12 +9670,13 @@ fn a_project_never_closes_by_itself_later() {
     ui.typing("idea");
     ui.keys_of(Command::CloseFolder);
     ui.click("Save All");
-    assert!(matches!(ui.app.dialog, Some(Dialog::SaveThere { .. })));
+    assert!(matches!(ui.asked_for(), Some(Pick::SaveAs(_))));
     ui.press(Modifiers::NONE, Key::Escape);
-    assert!(ui.app.dialog.is_none());
-    let (id, path) = (ui.app.active.unwrap(), ui.there("trial/idea.txt"));
-    ui.app.save_there(&ctx, id, path);
+    assert!(ui.app.dialog.is_none() && ui.app.picker.is_none());
+    ui.ctrl(Key::S);
+    ui.app.picker.as_mut().unwrap().name = "idea.txt".into();
     ui.settle();
+    ui.click("Save");
     assert_eq!((ui.projects().len(), ui.app.host(), ui.titles()), (2, Some("lab"), vec!["idea.txt".to_owned()]));
 }
 

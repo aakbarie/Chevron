@@ -251,19 +251,37 @@ impl Remote {
         Ok(connection)
     }
 
+    /// Whether it was possible to connect before.
+    pub fn was_reached(&self) -> bool {
+        self.home.get().is_some()
+    }
+
+    /// Whether there is a connection, as far as anybody knows. Whoever works with it right now has one.
+    pub fn has_connection(&self, slow: bool) -> bool {
+        match self.connections[usize::from(slow)].try_lock() {
+            Ok(slot) => slot.is_some(),
+            Err(_) => self.was_reached(),
+        }
+    }
+
     /// Run a line of shell, and return what it printed.
     pub fn script(&self, s: &Script<'_>) -> Result<Vec<u8>, String> {
-        let words: Vec<String> = s.words.iter().map(|w| word(w)).collect();
-        // In brackets, so that it can stop anywhere.
-        let command = format!("set -- {}; ( {} )", words.join(" "), s.text);
-        let size = s.input.len().to_string();
-        let request = Request { op: "run", path: s.folder, a: &command, b: &size, bytes: s.input, timeout: s.timeout, slow: s.slow };
-        let reply = if s.quiet { self.glance(&request)? } else { self.request(request)? };
+        let reply = self.answer(s)?;
         if reply.status == 0 {
             return Ok(reply.body);
         }
         let said = String::from_utf8_lossy(&reply.body).trim().to_owned();
         Err(if said.is_empty() { format!("it failed with exit code {}", reply.status) } else { said })
+    }
+
+    /// The same for whoever knows what its exit status means. Without an answer it is about the connection.
+    pub fn answer(&self, s: &Script<'_>) -> Result<Reply, String> {
+        let words: Vec<String> = s.words.iter().map(|w| word(w)).collect();
+        // In brackets, so that it can stop anywhere.
+        let command = format!("set -- {}; ( {} )", words.join(" "), s.text);
+        let size = s.input.len().to_string();
+        let request = Request { op: "run", path: s.folder, a: &command, b: &size, bytes: s.input, timeout: s.timeout, slow: s.slow };
+        if s.quiet { self.glance(&request) } else { self.request(request) }
     }
 
     /// Ask for something that can wait.
@@ -492,6 +510,24 @@ pub fn fake(name: &str) -> Option<Remote> {
                 #[cfg(not(windows))]
                 std::os::unix::process::CommandExt::process_group(&mut c, 0);
                 c.args(["-c", command]).env("XDG_DATA_HOME", FAKE_HOME.replace('\\', "/"));
+                c
+            }),
+        )
+    })
+}
+
+/// A "server" that nobody can reach.
+#[cfg(test)]
+pub fn fake_away(name: &str) -> Option<Remote> {
+    let sh = if cfg!(windows) { r"C:\Program Files\Git\bin\sh.exe" } else { "/bin/sh" };
+    let said = format!("echo 'ssh: connect to host {name} port 22: Connection timed out' >&2; exit 255");
+    std::path::Path::new(sh).exists().then(|| {
+        Remote::with_launcher(
+            name,
+            Box::new(move |_, _| {
+                let mut c = Command::new(sh);
+                hidden(&mut c);
+                c.args(["-c", &said]);
                 c
             }),
         )

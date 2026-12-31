@@ -28,8 +28,9 @@ const FIND_TEXT: &str = concat!(
 /// Identifies a version of a file, to notice when another program changed it.
 pub type Stamp = String;
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub enum Machine {
+    #[default]
     Local,
     Ssh(Arc<Remote>),
 }
@@ -135,7 +136,8 @@ impl Machine {
                 .filter(|e| e.name != ".chevron")
                 .collect(),
             Self::Ssh(r) => {
-                let body = text(ok(r.request(Request { op: "list", path: dir, ..Default::default() })?)?)?;
+                // One name in the letters of an old system is no reason to hide all others.
+                let body = String::from_utf8_lossy(&ok(r.request(Request { op: "list", path: dir, ..Default::default() })?)?).into_owned();
                 let entry = |l: &str| Some(Entry { dir: l.starts_with('d'), name: l.get(1..)?.to_owned() });
                 body.lines().filter_map(entry).collect()
             }

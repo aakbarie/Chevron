@@ -7,18 +7,21 @@ use eframe::egui::{
 };
 
 use crate::app::{App, Pick};
-use crate::explorer::{Explorer, Order, Preview, Which, Work, name_of, trail};
+use crate::explorer::{Explorer, Order, Preview, Which, Work, name_of};
+use crate::folder::Folder;
+use crate::machine::Machine;
 use crate::memory::same_path;
 use crate::memory_view::plural;
-use crate::places::{BIN, Place, has_bin};
+use crate::places::{self, BIN, Place, has_bin};
 use crate::document::ending;
 use crate::markdown::Taste;
 use crate::reader_view::{self, Click, Set};
 use crate::theme::{self, Icon, Kind, Look, button, describe, icon_button};
-use crate::view::{Action, context_menu, folder_name, menu, quiet, row};
+use crate::view::{Action, context_menu, folder_name, menu, quiet, quiet_within, row};
 
 const ROW: f32 = 30.0;
 const PLACES: f32 = 164.0;
+const HERE: &str = "This Computer";
 
 /// Files on their way to another folder.
 struct Dragged(Vec<String>);
@@ -49,7 +52,7 @@ pub fn page(app: &mut App, ui: &mut Ui) {
     filter(app, &mut right, look, Which::Page, (area.width() * 0.3).clamp(90.0, 210.0));
     steps(app, &mut right, Which::Page, &mut actions);
     let width = right.min_rect().left() - line.left() - 16.0;
-    theme::write(ui.painter(), pos2(line.left(), head.top() + 46.0), folder_name(&app.explorer.folder), theme::title(38.0), look.text, width);
+    theme::write(ui.painter(), pos2(line.left(), head.top() + 46.0), title(&app.explorer), theme::title(38.0), look.text, width);
     let crumbs = Rect::from_min_max(pos2(head.left() - 7.0, head.top() + 70.0), pos2(head.right(), head.top() + 94.0));
     way(app, ui, look, Which::Page, crumbs, &mut actions);
 
@@ -66,6 +69,15 @@ pub fn page(app: &mut App, ui: &mut Ui) {
         } else {
             app.back();
         }
+    }
+}
+
+/// The name of the folder on show. The top of a server is the server.
+fn title(e: &Explorer) -> &str {
+    match e.folder.as_str() {
+        "~" => "Home",
+        "/" => e.machine.host().unwrap_or("/"),
+        folder => folder_name(folder),
     }
 }
 
@@ -145,7 +157,7 @@ pub fn sheet(app: &mut App, ctx: &Context) {
             }
         } else {
             let (text, colour) = match &ready {
-                Some(path) => (path.clone(), look.text),
+                Some(path) => (picker.explorer.machine.host().map_or_else(|| path.clone(), |host| format!("{path} on {host}")), look.text),
                 None if pick.wants_folder() => (String::new(), look.soft),
                 None if pick == Pick::Upload => ("Hold Shift or Ctrl to choose several".into(), look.soft),
                 None => ("Choose a file".into(), look.soft),
@@ -178,7 +190,7 @@ fn select_stem(ui: &Ui, id: Id, name: &str) {
 /// Back, forward and up.
 fn steps(app: &mut App, ui: &mut Ui, which: Which, actions: &mut Vec<Action>) {
     let Some(e) = app.explorer(which) else { return };
-    let (back, forward, up) = (e.can_go(false), e.can_go(true), trail(&e.folder).len() > 1);
+    let (back, forward, up) = (e.can_go(false), e.can_go(true), e.trail_to(&e.folder).len() > 1);
     ui.add_space(6.0);
     ui.spacing_mut().item_spacing.x = 0.0;
     let mut step = |ui: &mut Ui, icon, label: &str, can: bool, action: Action| {
@@ -218,11 +230,15 @@ fn clear_filter(app: &mut App, ctx: &Context, which: Which) {
     ctx.memory_mut(|m| m.request_focus(list_id(which)));
 }
 
-/// Something that can only be the path of a folder.
-fn as_path(text: &str) -> Option<String> {
+/// Something that can only be the path of a folder, on this computer or on a server.
+fn as_path(text: &str, is_far: bool) -> Option<String> {
     let text = text.trim().trim_matches('"');
     let drive = text.len() > 2 && text.as_bytes()[0].is_ascii_alphabetic() && text[1..].starts_with(":\\");
-    let full = if cfg!(windows) { drive || text.starts_with(r"\\") } else { text.starts_with('/') };
+    let full = match is_far {
+        true => text.starts_with('/') || text == "~" || text.starts_with("~/"),
+        false if cfg!(windows) => drive || text.starts_with(r"\\"),
+        false => text.starts_with('/'),
+    };
     full.then(|| text.to_owned())
 }
 
@@ -247,7 +263,7 @@ fn filter(app: &mut App, ui: &mut Ui, look: &Look, which: Which, width: f32) {
     let enter = input.lost_focus() && ctx.input(|i| i.key_pressed(Key::Enter));
     if input.changed() && e.deep {
         app.look_again(&ctx, which);
-    } else if let Some(path) = as_path(&e.filter).filter(|_| enter) {
+    } else if let Some(path) = as_path(&e.filter, e.is_far()).filter(|_| enter) {
         app.browse(&ctx, which, path);
     } else if enter || down {
         e.step(0, false);
@@ -257,10 +273,12 @@ fn filter(app: &mut App, ui: &mut Ui, look: &Look, which: Which, width: f32) {
 
 /// The way to this folder. Every part of it can be clicked, and takes files that are dropped on it.
 fn way(app: &mut App, ui: &mut Ui, look: &Look, which: Which, rect: Rect, actions: &mut Vec<Action>) {
+    let others = other_computers(app, which);
     let Some(e) = app.explorer(which) else { return };
+    let (machine, mut parts) = (e.machine.clone(), e.trail_to(&e.folder));
     let mut start = rect.left();
     let mut end = rect.right();
-    if !e.filter.trim().is_empty() && as_path(&e.filter).is_none() {
+    if !e.filter.trim().is_empty() && as_path(&e.filter, e.is_far()).is_none() {
         let mut right = row(ui, rect, Layout::right_to_left(Align::Center));
         let label = if e.deep { "Search This Folder Only" } else { "Search Folders Below Too" };
         if quiet(&mut right, look, label).clicked() {
@@ -273,7 +291,15 @@ fn way(app: &mut App, ui: &mut Ui, look: &Look, which: Which, rect: Rect, action
         }
         end = right.min_rect().left() - 8.0;
     }
-    let mut parts = trail(&e.folder);
+    // Where there are several computers, the way begins with the one that this is.
+    if !machine.is_local() || !others.is_empty() {
+        let mut left = row(ui, Rect::from_min_size(pos2(start, rect.top()), vec2((end - start).max(0.0), rect.height())), Layout::left_to_right(Align::Center));
+        let name = machine.host().unwrap_or(HERE);
+        let button = quiet_within(&mut left, look, name, "Choose a Computer", ((end - start) * 0.4).clamp(40.0, 190.0));
+        theme::disclosure(ui.painter(), pos2(button.rect.right() + 3.0, rect.center().y + 0.5), 1.0, look.soft);
+        menu(&button, |ui| computers_menu(app, ui, which, machine.host(), &others, actions));
+        start = button.rect.right() + 17.0;
+    }
     // The folder itself is the title already.
     if which == Which::Page && parts.len() > 1 {
         parts.pop();
@@ -303,7 +329,7 @@ fn way(app: &mut App, ui: &mut Ui, look: &Look, which: Which, rect: Rect, action
         let spot = Rect::from_min_size(pos2(start, rect.top()), vec2((wide - 10.0).min(end - start).max(0.0), rect.height()));
         let response = ui.interact(spot, list_id(which).with(("way", i)), Sense::click());
         describe(&response, false, &format!("Go to {}", place.name));
-        let taking = takes(app, &response, which, &place.path, actions);
+        let taking = takes(app, &response, which, &machine, &place.path, actions);
         let near = response.hovered() || response.has_focus();
         if near || taking {
             ui.painter().rect_filled(spot, 6.0, look.fill);
@@ -319,8 +345,55 @@ fn way(app: &mut App, ui: &mut Ui, look: &Look, which: Which, rect: Rect, action
     }
 }
 
-/// Whether files are being dragged over this folder. Letting go moves them there, or copies them with Ctrl.
-fn takes(app: &App, response: &egui::Response, which: Which, folder: &str, actions: &mut Vec<Action>) -> bool {
+/// The computers that can be chosen: servers, unless this computer needs the file or folder for itself.
+fn other_computers(app: &App, which: Which) -> Vec<String> {
+    let is_wanted = which == Which::Page || app.picker.as_ref().is_some_and(|p| p.pick.may_be_far());
+    if is_wanted { app.computers() } else { Vec::new() }
+}
+
+fn go_there(app: &mut App, ctx: &Context, which: Which, host: Option<&str>, path: String) {
+    match host {
+        Some(host) => app.visit(ctx, which, host, Some(path)),
+        None => app.browse_on(ctx, which, Machine::Local, path),
+    }
+}
+
+/// Another computer, or a place on this one. A narrow window has no other list of them.
+fn computers_menu(app: &App, ui: &mut Ui, which: Which, here: Option<&str>, others: &[String], actions: &mut Vec<Action>) {
+    ui.set_min_width(200.0);
+    let home = places::home().to_string_lossy().into_owned();
+    entry(ui, actions, HERE, "", move |app, ctx| go_there(app, ctx, which, None, home));
+    for host in others {
+        let there = host.clone();
+        entry(ui, actions, host, "", move |app, ctx| go_there(app, ctx, which, Some(&there), "~".into()));
+    }
+    let (mut all, more) = match here {
+        Some(host) => (places_on(app, host), Vec::new()),
+        None => (own_places(app), app.places.clone()),
+    };
+    all.extend(more);
+    if !all.is_empty() {
+        ui.separator();
+    }
+    for place in all {
+        let host = here.map(str::to_owned);
+        entry(ui, actions, &place.name, "", move |app, ctx| go_there(app, ctx, which, host.as_deref(), place.path));
+    }
+}
+
+/// Whether files are being dragged over this folder. Letting go moves them there, or copies them with Ctrl. To a server
+/// they are uploaded.
+fn takes(app: &App, response: &egui::Response, which: Which, machine: &Machine, folder: &str, actions: &mut Vec<Action>) -> bool {
+    if !machine.is_local() {
+        if !folder.starts_with('/') || response.dnd_hover_payload::<Dragged>().is_none() {
+            return false;
+        }
+        if let Some(files) = response.dnd_release_payload::<Dragged>() {
+            let (from, to) = (files.0.clone(), Folder::new(machine.clone(), folder.to_owned()));
+            actions.push(Box::new(move |app, ctx| app.offer_upload_to(ctx, to, from)));
+        }
+        return true;
+    }
     let fits = |files: &Dragged| !files.0.iter().any(|f| same_path(f, folder) || crate::explorer::within(f, folder));
     if app.explorer.folder.is_empty() || !response.dnd_hover_payload::<Dragged>().is_some_and(|f| fits(&f)) {
         return false;
@@ -355,7 +428,7 @@ fn browser(app: &mut App, ui: &mut Ui, look: &Look, which: Which, area: Rect, ac
     }
     let folders = which == Which::Sheet && app.picker.as_ref().is_some_and(|p| p.pick.wants_folder());
     let free = which == Which::Sheet || app.palette.is_none() && app.dialog.is_none() && app.picker.is_none();
-    let shared = app.is_shared(&app.explorer.folder);
+    let shared = !app.explorer.is_far() && app.is_shared(&app.explorer.folder);
     let Some(e) = app.explorer(which) else { return };
     e.arrange(folders);
     let (head, body) = list.split_top_bottom_at_y(list.top() + 28.0f32.min(list.height()));
@@ -417,12 +490,27 @@ fn browser(app: &mut App, ui: &mut Ui, look: &Look, which: Which, area: Rect, ac
             (Some(error), _) => error.split(" (os error ").next().unwrap_or_default().to_owned(),
             // Quick answers need no announcement.
             (None, Some(waited)) if waited < 0.3 => String::new(),
+            (None, Some(_)) if e.is_connecting() => format!("Connecting to {}…", e.machine.host().unwrap_or_default()),
             (None, Some(_)) => "Looking…".into(),
             (None, None) if !e.filter.trim().is_empty() => "Nothing with this name".into(),
             (None, None) if folders => "There are no folders in here".into(),
             (None, None) => "Empty".into(),
         };
-        theme::write(ui.painter(), body.left_top() + vec2(6.0, 24.0), &text, theme::body(13.5), look.soft, body.width() - 12.0);
+        if since.is_some_and(|waited| waited < 0.3) {
+            ui.request_repaint_after_secs(0.3);
+        }
+        let text = ui.painter().layout(text, theme::body(13.5), look.soft, (body.width() - 12.0).clamp(20.0, 460.0));
+        let mut below = inside.new_child(UiBuilder::new().max_rect(Rect::from_min_max(body.left_top() + vec2(6.0, 15.0), body.right_bottom())));
+        let (rect, response) = below.allocate_exact_size(text.size(), Sense::hover());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text.text()));
+        below.painter().galley(rect.min, text, look.soft);
+        // A server may be back in a moment, and nothing else would look again.
+        if e.error.is_some() && e.is_far() && since.is_none() {
+            below.add_space(12.0);
+            if button(&mut below, "Try Again", Kind::Plain).clicked() {
+                actions.push(Box::new(move |app, ctx| app.look_again(ctx, which)));
+            }
+        }
     }
     let follow = std::mem::take(&mut e.follow).then(|| e.cursor_row()).flatten();
     let mut area = ScrollArea::vertical().id_salt(id.with("scroll")).auto_shrink(false);
@@ -466,17 +554,18 @@ fn line(app: &mut App, ui: &mut Ui, look: &Look, which: Which, at: usize, (chang
     let Some(e) = app.explorer(which) else { return };
     let Some(item) = e.item(at).cloned() else { return };
     let path = e.path(&item.name);
+    let (machine, separator) = (e.machine.clone(), e.separator());
     let chosen = e.chosen.contains(&item.name);
     let cursor = e.cursor.as_ref() == Some(&item.name);
     describe(&response, chosen, &item.name);
-    if which == Which::Page && response.drag_started() {
+    if which == Which::Page && machine.is_local() && response.drag_started() {
         if !chosen {
             e.select(at, false, false);
             e.follow = false;
         }
         response.dnd_set_drag_payload(Dragged(e.paths()));
     }
-    let taking = item.folder && takes(app, &response, which, &path, actions);
+    let taking = item.folder && takes(app, &response, which, &machine, &path, actions);
     let Some(e) = app.explorer(which) else { return };
     let listening = ui.memory(|m| m.has_focus(list_id(which)));
     let p = ui.painter();
@@ -521,12 +610,12 @@ fn line(app: &mut App, ui: &mut Ui, look: &Look, which: Which, at: usize, (chang
         return;
     }
 
-    let name = item.name.rsplit(std::path::MAIN_SEPARATOR).next().unwrap_or(&item.name);
+    let name = item.name.rsplit(separator).next().unwrap_or(&item.name);
     let end = theme::write(p, pos2(left, y), name, theme::body(13.5), ink(look.text), limit - left);
     // Found below this folder, so say where.
-    let below = item.name[..item.name.len() - name.len()].trim_end_matches(std::path::MAIN_SEPARATOR);
+    let below = item.name[..item.name.len() - name.len()].trim_end_matches(separator);
     if limit - end > 50.0 && !below.is_empty() {
-        theme::write(p, pos2(end + 10.0, y), &below.replace(std::path::MAIN_SEPARATOR, " › "), theme::body(12.0), ink(look.soft), limit - end - 10.0);
+        theme::write(p, pos2(end + 10.0, y), &below.replace(separator, " › "), theme::body(12.0), ink(look.soft), limit - end - 10.0);
     }
     if shared && let Some(company) = app.others_in(&path).first() {
         // Someone in the team has it open.
@@ -536,7 +625,9 @@ fn line(app: &mut App, ui: &mut Ui, look: &Look, which: Which, at: usize, (chang
     if changed > 0.0 {
         theme::write(p, pos2(rect.right() - size - changed, y), &when(item.changed), theme::body(12.0), ink(look.soft), changed - 8.0);
     }
-    if size > 0.0 && !item.folder {
+    // Of a file on a drive that doesn't answer, only the name is known.
+    let is_known = machine.is_local() || item.changed != 0;
+    if size > 0.0 && !item.folder && is_known {
         let galley = theme::set(p, &how_large(item.size), theme::body(12.0), ink(look.soft), size);
         p.galley(pos2(rect.right() - 8.0 - galley.size().x, y - galley.size().y / 2.0), galley, look.soft);
     }
@@ -565,7 +656,7 @@ fn line(app: &mut App, ui: &mut Ui, look: &Look, which: Which, at: usize, (chang
         e.follow = false;
     }
     if which == Which::Page {
-        context_menu(&response, |ui| item_menu(app, ui, item.folder, &path, actions));
+        context_menu(&response, |ui| if machine.is_local() { item_menu(app, ui, item.folder, &path, actions) } else { far_item_menu(app, ui, item.folder, &item.name, &path, actions) });
     }
     if response.dragged() && let Some(files) = egui::DragAndDrop::payload::<Dragged>(ui.ctx()) && let Some(at) = ui.ctx().pointer_latest_pos() {
         let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::unique("dragged files")));
@@ -645,7 +736,7 @@ fn as_text(app: &App) -> Option<String> {
 
 fn carry(app: &mut App, ctx: &Context, cut: bool) {
     let files = app.explorer.paths();
-    if files.is_empty() {
+    if files.is_empty() || !app.is_only_here(ctx) {
         return;
     }
     let text = if files.len() == 1 { name_of(&files[0]).to_owned() } else { plural(files.len(), "item") };
@@ -656,17 +747,18 @@ fn carry(app: &mut App, ctx: &Context, cut: bool) {
 
 fn put_in_bin(app: &mut App, ctx: &Context) {
     let files = app.explorer.paths();
+    if files.is_empty() || !app.is_only_here(ctx) {
+        return;
+    }
     if files.iter().any(|f| !has_bin(f)) {
         return app.fail(ctx, format!("There is no {BIN} on this drive. Chevron never deletes for good, so the files stay."));
     }
-    if !files.is_empty() {
-        app.work(ctx, Which::Page, Work::Bin(files));
-    }
+    app.work(ctx, Which::Page, Work::Bin(files));
 }
 
 fn duplicate(app: &mut App, ctx: &Context) {
     let from = app.explorer.paths();
-    if !from.is_empty() {
+    if !from.is_empty() && app.is_only_here(ctx) {
         let to = app.explorer.folder.clone();
         app.work(ctx, Which::Page, Work::Copy { from, to });
     }
@@ -692,9 +784,12 @@ fn entry(ui: &mut Ui, actions: &mut Vec<Action>, label: &str, keys: &str, action
     }
 }
 
-fn new_menu(_: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
+fn new_menu(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
     entry(ui, actions, "New Folder", "", |app, ctx| new_folder(app, ctx, Which::Page));
     entry(ui, actions, "New File…", "", |app, _| app.offer_new_file());
+    if let Some(place) = app.explorer.far_place() {
+        entry(ui, actions, "Upload Files…", "", move |app, ctx| app.choose_upload_to(ctx, place));
+    }
 }
 
 fn folder_menu(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
@@ -741,39 +836,133 @@ fn item_menu(app: &App, ui: &mut Ui, folder: bool, path: &str, actions: &mut Vec
     entry(ui, actions, &format!("Move to {BIN}"), if cfg!(target_os = "macos") { "Cmd+Delete" } else { "Del" }, put_in_bin);
 }
 
+/// The menu for something on a server.
+fn far_item_menu(app: &App, ui: &mut Ui, folder: bool, name: &str, path: &str, actions: &mut Vec<Action>) {
+    ui.set_min_width(200.0);
+    let several = app.explorer.chosen.len() > 1;
+    entry(ui, actions, "Open", "Enter", |app, ctx| app.open_chosen(ctx, Which::Page));
+    if several {
+        return;
+    }
+    if folder {
+        let (machine, project) = (app.explorer.machine.clone(), path.to_owned());
+        entry(ui, actions, "Open as Project", "", move |app, ctx| app.open_folder_on(ctx, machine, project));
+    }
+    if let Some(place) = app.explorer.far_place() {
+        let name = name.to_owned();
+        entry(ui, actions, "Download…", "", move |app, ctx| app.choose_download_from(ctx, place, name, folder));
+    }
+    ui.separator();
+    entry(ui, actions, "Rename", "F2", rename);
+    let path = path.to_owned();
+    entry(ui, actions, "Copy Path", "", move |_, ctx| ctx.copy_text(path));
+}
+
 // ---- Around the list
 
-fn places(app: &mut App, ui: &mut Ui, look: &Look, which: Which, area: Rect, actions: &mut Vec<Action>) {
+/// The folders of this computer that matter to Chevron.
+fn own_places(app: &App) -> Vec<Place> {
     let own = |name: &str, path: String| Place { name: name.into(), path };
     let mut all = vec![own("Projects", app.projects_folder())];
     // Before its first project, the team's folder may not be there.
     all.extend(app.settings.team.clone().filter(|_| !app.team.projects.is_empty()).map(|t| own("Team", t)));
     all.extend(app.settings.notes.clone().map(|n| own("Notes", n)));
-    let own = all.len();
-    all.extend(app.places.iter().cloned());
-    let folder = app.explorer(which).map(|e| e.folder.clone()).unwrap_or_default();
+    all
+}
+
+/// The places on a server: the projects that are open there, the home of the account, and the drives.
+fn places_on(app: &App, host: &str) -> Vec<Place> {
+    let drives = app.servers.drives.get(host).map_or(&[][..], |d| d);
+    let mut all: Vec<Place> = Vec::new();
+    for root in app.all_workspaces().filter(|w| w.machine.host() == Some(host)).map(|w| &w.root) {
+        if !all.iter().chain(drives).any(|p| p.path == *root) {
+            all.push(Place { name: folder_name(root).to_owned(), path: root.clone() });
+        }
+    }
+    all.extend(drives.iter().cloned());
+    all
+}
+
+fn places(app: &mut App, ui: &mut Ui, look: &Look, which: Which, area: Rect, actions: &mut Vec<Action>) {
+    let others = other_computers(app, which);
+    let Some((there, folder)) = app.explorer(which).map(|e| (e.machine.clone(), e.folder.clone())) else { return };
+    let (mine, usual) = (own_places(app), app.places.clone());
+    let servers: Vec<(String, Option<Machine>, Vec<Place>)> = others.into_iter().map(|h| (h.clone(), app.known_remote(&h).map(Machine::Ssh), places_on(app, &h))).collect();
+    // What is on show should be in sight here as well, also when a server has just said which drives it has.
+    let count: usize = servers.iter().map(|s| s.2.len()).sum();
+    let name = if which == Which::Page { "place on the page" } else { "place on the sheet" };
+    let is_new = theme::changed(ui.ctx(), name, (there.host().map(str::to_owned), folder.clone(), count));
     let mut inside = ui.new_child(UiBuilder::new().max_rect(area.with_min_y(area.top() + 4.0)));
     inside.spacing_mut().item_spacing.y = 0.0;
     ScrollArea::vertical().id_salt(list_id(which).with("places")).auto_shrink(false).show(&mut inside, |ui| {
-        for (i, place) in all.into_iter().enumerate() {
+        if !servers.is_empty() {
+            let home = places::home().to_string_lossy().into_owned();
+            if computer(ui, look, HERE, true).clicked() {
+                actions.push(Box::new(move |app, ctx| go_there(app, ctx, which, None, home)));
+            }
+        }
+        let own = mine.len();
+        for (i, place) in mine.into_iter().chain(usual).enumerate() {
             if i == own {
                 ui.add_space(12.0);
             }
-            let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 27.0), Sense::click());
-            let here = same_path(&place.path, &folder);
-            describe(&response, here, &place.name);
-            let taking = takes(app, &response, which, &place.path, actions);
-            let shape = rect.shrink2(vec2(0.0, 0.5)).translate(vec2(-10.0, 0.0));
-            if here || taking || response.hovered() || response.has_focus() {
-                ui.painter().rect_filled(shape, 7.0, if here || taking { look.fill } else { look.hover });
+            let here = there.is_local() && same_path(&place.path, &folder);
+            place_line(app, ui, look, which, None, &Machine::Local, place, here, here && is_new, actions);
+        }
+        let mut was_open = true;
+        for (host, machine, places) in servers {
+            if was_open || !places.is_empty() {
+                ui.add_space(14.0);
             }
-            let font = if here { theme::strong(13.0) } else { theme::body(13.0) };
-            theme::write(ui.painter(), rect.left_center(), &place.name, font, if here { look.text } else { look.soft }, shape.right() - rect.left() - 6.0);
-            if response.on_hover_text(&place.path).clicked() {
-                actions.push(Box::new(move |app, ctx| app.browse(ctx, which, place.path)));
+            was_open = !places.is_empty();
+            if computer(ui, look, &host, was_open).clicked() {
+                let host = host.clone();
+                actions.push(Box::new(move |app, ctx| go_there(app, ctx, which, Some(&host), "~".into())));
+            }
+            for place in places {
+                let here = there.host() == Some(&host) && place.path.trim_end_matches('/') == folder.trim_end_matches('/');
+                place_line(app, ui, look, which, Some(&host), machine.as_ref().unwrap_or(&Machine::Local), place, here, here && is_new, actions);
             }
         }
+        ui.add_space(8.0);
     });
+}
+
+/// The name of a computer above its places. Without any it is only a name to click.
+fn computer(ui: &mut Ui, look: &Look, name: &str, is_open: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 27.0), Sense::click());
+    describe(&response, false, name);
+    let shape = rect.shrink2(vec2(0.0, 0.5)).translate(vec2(-10.0, 0.0));
+    if response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(shape, 7.0, look.hover);
+    }
+    let (font, colour) = if is_open { (theme::strong(13.0), look.text) } else { (theme::body(13.0), look.soft) };
+    theme::write(ui.painter(), rect.left_center(), name, font, colour, shape.right() - rect.left() - 6.0);
+    response.on_hover_text(format!("Go to {name}"))
+}
+
+/// A place to go to, on this computer or on the server `host`.
+#[allow(clippy::too_many_arguments)]
+fn place_line(app: &App, ui: &mut Ui, look: &Look, which: Which, host: Option<&str>, machine: &Machine, place: Place, here: bool, show: bool, actions: &mut Vec<Action>) {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 27.0), Sense::click());
+    // Several computers have a “Home”.
+    let label = host.map_or_else(|| place.name.clone(), |host| format!("{} on {host}", place.name));
+    describe(&response, here, &label);
+    let is_reachable = host.is_none() || !machine.is_local();
+    let taking = is_reachable && takes(app, &response, which, machine, &place.path, actions);
+    let shape = rect.shrink2(vec2(0.0, 0.5)).translate(vec2(-10.0, 0.0));
+    if here || taking || response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(shape, 7.0, if here || taking { look.fill } else { look.hover });
+    }
+    let font = if here { theme::strong(13.0) } else { theme::body(13.0) };
+    theme::write(ui.painter(), rect.left_center(), &place.name, font, if here { look.text } else { look.soft }, shape.right() - rect.left() - 6.0);
+    if show {
+        ui.scroll_to_rect(rect, None);
+    }
+    if response.on_hover_text(&place.path).clicked() {
+        let host = host.map(str::to_owned);
+        actions.push(Box::new(move |app, ctx| go_there(app, ctx, which, host.as_deref(), place.path)));
+    }
 }
 
 fn preview(app: &mut App, ui: &mut Ui, look: &Look, area: Rect) {
@@ -781,6 +970,7 @@ fn preview(app: &mut App, ui: &mut Ui, look: &Look, area: Rect) {
     let area = area.with_max_y(area.bottom() - 4.0);
     ui.painter().rect_filled(area, 12.0, look.side);
     let area = area.shrink2(vec2(18.0, 14.0));
+    let machine = app.explorer.machine.clone();
     let Some((path, preview)) = &mut app.explorer.preview else {
         theme::write(ui.painter(), pos2(area.left(), area.top() + 10.0), "Select a file to look at it", theme::body(13.0), look.soft, area.width());
         return;
@@ -824,7 +1014,7 @@ fn preview(app: &mut App, ui: &mut Ui, look: &Look, area: Rect) {
             });
             for click in clicks {
                 if let Click::Link { to, note } = click {
-                    app.follow_from(&ctx, &place, &to, note);
+                    app.follow_from(&ctx, machine.clone(), &place, &to, note);
                 }
             }
         }
@@ -860,22 +1050,25 @@ fn status(app: &mut App, ui: &mut Ui, look: &Look, area: Rect, actions: &mut Vec
         (Some(item), None) => e.path(&item.name),
         _ => e.folder.clone(),
     };
-    let open = app.workspace.as_ref().is_some_and(|w| w.machine.is_local() && same_path(&w.root, &folder));
-    let root = trail(&folder).len() < 2;
-    if !open && !root && e.error.is_none() {
+    let open = app.workspace.as_ref().is_some_and(|w| w.machine.same(&e.machine) && e.same(&w.root, &folder));
+    let root = e.trail_to(&folder).len() < 2;
+    if !open && !root && e.error.is_none() && !folder.starts_with('~') {
         let hint = format!("Open {} as the project you work in", folder_name(&folder));
+        let machine = e.machine.clone();
         if button(&mut right, "Open as Project", Kind::Plain).on_hover_text(hint).clicked() {
-            actions.push(Box::new(move |app, ctx| app.open_folder(ctx, folder)));
+            actions.push(Box::new(move |app, ctx| app.open_folder_on(ctx, machine, folder)));
         }
     }
     let e = &app.explorer;
     let (count, size) = e.selected().fold((0, 0), |(n, s), i| (n + 1, s + if i.folder { 0 } else { i.size }));
     let text = match count {
         _ if e.error.is_some() => String::new(),
-        0 if e.deep => format!("{} found", e.rows.len()),
+        0 if e.deep => format!("{} found{}", e.rows.len(), if e.more { "  ·  There may be more" } else { "" }),
+        0 if e.rows.is_empty() && e.waiting.is_some() => String::new(),
         0 => {
             let hidden = e.hidden_count();
-            format!("{}{}", plural(e.rows.len(), "item"), if hidden > 0 { format!("  ·  {hidden} hidden") } else { String::new() })
+            let hidden = if hidden > 0 { format!("  ·  {hidden} hidden") } else { String::new() };
+            format!("{}{hidden}{}", plural(e.rows.len(), "item"), if e.more { "  ·  There may be more" } else { "" })
         }
         n => format!("{n} of {} selected{}", e.rows.len(), if size > 0 { format!("  ·  {}", how_large(size)) } else { String::new() }),
     };
@@ -924,11 +1117,14 @@ mod tests {
 
     #[test]
     fn only_full_paths_are_places_to_go_to() {
-        assert_eq!(as_path("plan c"), None);
+        assert_eq!(as_path("plan c", false), None);
         if cfg!(windows) {
-            assert_eq!(as_path("\"C:\\my tools\"").as_deref(), Some("C:\\my tools"));
-            assert_eq!(as_path(r"\\server\share").as_deref(), Some(r"\\server\share"));
-            assert_eq!(as_path("c:"), None);
+            assert_eq!(as_path("\"C:\\my tools\"", false).as_deref(), Some("C:\\my tools"));
+            assert_eq!(as_path(r"\\server\share", false).as_deref(), Some(r"\\server\share"));
+            assert_eq!(as_path("c:", false), None);
+            assert_eq!(as_path("/data", false), None);
         }
+        assert_eq!((as_path("/data/flu", true).as_deref(), as_path("~/flu", true).as_deref(), as_path("~", true).as_deref()), (Some("/data/flu"), Some("~/flu"), Some("~")));
+        assert_eq!((as_path("flu", true), as_path("~old", true), as_path(r"C:\flu", true)), (None, None, None));
     }
 }

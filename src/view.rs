@@ -163,12 +163,13 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
 
     results::enlarged(app, &ctx);
     palette(app, &ctx);
+    // A server's question comes before anything else. What it covers is there again afterwards.
     if asking {
         server_view::question(app, &ctx);
     } else {
         dialog(app, &ctx);
+        explorer_view::sheet(app, &ctx);
     }
-    explorer_view::sheet(app, &ctx);
     dial(app, &ctx);
     working_light(app, &ctx, window);
 
@@ -733,11 +734,12 @@ fn files(app: &mut App, ui: &mut Ui) {
     panel.frame(Frame::NONE.fill(look.side)).show(ui, |ui| {
         let Some(root) = app.workspace.as_ref().map(|w| w.root.clone()) else { return };
         let is_far = app.host().is_some();
+        let machine = app.workspace.as_ref().map(|w| w.machine.clone()).unwrap_or_default();
         let mut create = |ui: &mut Ui, parent: &str| {
             for (folder, label) in [(false, "New File…"), (true, "New Folder…")] {
                 if ui.button(label).clicked() {
-                    let parent = parent.to_owned();
-                    actions.push(Box::new(move |app, _| app.dialog = Some(Dialog::Create { parent, folder, name: String::new() })));
+                    let (machine, parent) = (machine.clone(), parent.to_owned());
+                    actions.push(Box::new(move |app, _| app.dialog = Some(Dialog::Create { machine, parent, folder, name: String::new() })));
                 }
             }
             if is_far && ui.button("Upload Files…").clicked() {
@@ -812,7 +814,6 @@ fn files(app: &mut App, ui: &mut Ui) {
         let active = if app.page_shown() { app.active_doc().and_then(|d| d.path.clone()) } else { None };
         let expanded = app.workspace.as_ref().map(|w| &w.expanded);
         let mut clicked = None;
-        let local = app.workspace.as_ref().is_some_and(|w| w.machine.is_local());
         let mut show: Vec<Action> = Vec::new();
         ui.spacing_mut().item_spacing.y = 0.0;
         let area = ui.available_rect_before_wrap();
@@ -877,9 +878,9 @@ fn files(app: &mut App, ui: &mut Ui) {
                         if ui.button("Copy Path").clicked() {
                             ui.ctx().copy_text(row.path.clone());
                         }
-                        if local && ui.button("Show in Explorer").clicked() {
-                            let path = row.path.clone();
-                            show.push(Box::new(move |app, ctx| app.reveal(ctx, &path)));
+                        if ui.button("Show in Explorer").clicked() {
+                            let (machine, path) = (machine.clone(), row.path.clone());
+                            show.push(Box::new(move |app, ctx| app.reveal_on(ctx, machine, &path)));
                         }
                     });
                 }
@@ -1381,7 +1382,7 @@ fn dialog(app: &mut App, ctx: &Context) {
                 let other: Action = Box::new(move |app, ctx| app.reload(ctx, id));
                 buttons(ui, ("Keep My Version", keep), true, false, vec![("Use the One on Disk", Kind::Danger, other)]);
             }
-            Dialog::Create { parent, folder, name } => {
+            Dialog::Create { machine, parent, folder, name } => {
                 heading(ui, if *folder { "New Folder" } else { "New File" }, &format!("In {}", folder_name(parent)));
                 ui.add_space(8.0);
                 let hint = RichText::new("Name").color(look.soft);
@@ -1391,9 +1392,9 @@ fn dialog(app: &mut App, ctx: &Context) {
                 if !enter && ui.memory(|m| m.focused().is_none()) {
                     input.request_focus();
                 }
-                let (parent, typed, folder) = (parent.clone(), name.trim().to_owned(), *folder);
+                let (machine, parent, typed, folder) = (machine.clone(), parent.clone(), name.trim().to_owned(), *folder);
                 let ready = !typed.is_empty();
-                let create: Action = Box::new(move |app, ctx| app.create(ctx, &parent, &typed, folder));
+                let create: Action = Box::new(move |app, ctx| app.create(ctx, machine, &parent, &typed, folder));
                 buttons(ui, ("Create", create), ready, enter, vec![]);
             }
             Dialog::Note { name, body } => {
@@ -1587,11 +1588,6 @@ fn dialog(app: &mut App, ctx: &Context) {
                 Reaction::Close => cancel = true,
                 Reaction::Do(act) => action = Some(act),
             },
-            Dialog::SaveThere { id, path } => match server_view::save_there(app, ui, look, *id, path) {
-                Reaction::Nothing => {}
-                Reaction::Close => cancel = true,
-                Reaction::Do(act) => action = Some(act),
-            },
             Dialog::Condition(to) => match debug_view::condition(ui, look, to) {
                 Reaction::Nothing => {}
                 Reaction::Close => cancel = true,
@@ -1718,9 +1714,6 @@ fn dialog(app: &mut App, ctx: &Context) {
         app.leave_foundry();
     } else if matches!(dialog, Dialog::Models(_)) {
         app.leave_models();
-    } else if let Dialog::SaveThere { id, .. } = dialog {
-        app.save_no_more(id);
-        app.activate(id);
     } else if matches!(dialog, Dialog::Deploy) {
         app.leave_deploy();
         if let Some(id) = app.active {

@@ -20,6 +20,7 @@ use crate::git::Look;
 use crate::help::{self, Tongue};
 use crate::history;
 use crate::integrations;
+use crate::machine::Machine;
 use crate::maps;
 use crate::mail::{Answer, Letter, What};
 use crate::oauth;
@@ -80,7 +81,7 @@ const SCENES: &[(&str, Step, f64)] = &[
         app.close(id);
     }, 0.6),
     ("12-conflict", |app, _| app.dialog = Some(Dialog::Conflict(app.active.unwrap())), 0.4),
-    ("13-new-file", |app, _| app.dialog = Some(Dialog::Create { parent: folder(), folder: false, name: "report.py".into() }), 0.4),
+    ("13-new-file", |app, _| app.dialog = Some(Dialog::Create { machine: Machine::Local, parent: folder(), folder: false, name: "report.py".into() }), 0.4),
     ("14-error", |app, ctx| {
         app.dialog = None;
         app.find = None;
@@ -1313,8 +1314,38 @@ const SCENES: &[(&str, Step, f64)] = &[
         app.settings.servers = vec![Spot { host: "server01".into(), folder: "/srv/projects/flu-watch".into() }, Spot { host: "server02".into(), folder: "/srv/projects/air-quality".into() }];
         app.run(ctx, Command::CloseFolder);
     }, 0.9),
+    // Nothing connects here. The server, its drives and its files are made up.
+    ("K7b-explorer-on-a-server", |app, ctx| {
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1280.0, 800.0)));
+        made_up_server(app, "/shared");
+    }, 0.9),
+    ("K7c-explorer-on-a-server-selected", |app, ctx| {
+        app.run(ctx, Command::DarkAppearance);
+        app.explorer.select(2, false, false);
+    }, 0.6),
+    ("K7d-explorer-on-a-server-narrow", |app, ctx| {
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(460.0, 640.0)));
+        app.run(ctx, Command::LightAppearance);
+    }, 0.9),
+    ("K7e-server-is-away", |app, ctx| {
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1280.0, 860.0)));
+        app.explorer.pretend(Machine::Ssh(std::sync::Arc::new(crate::ssh::fake("server02").expect("a shell"))), "~", Vec::new());
+        app.explorer.error = Some(crate::server::explain("server02", "ssh: connect to host server02 port 22: Connection timed out"));
+    }, 0.9),
+    ("K7f-save-on-a-server", |app, ctx| {
+        made_up_server(app, "/shared/public-health/flu-watch");
+        app.exploring = false;
+        app.run(ctx, Command::NewFile);
+        let id = app.active.expect("the new page");
+        app.picker = Some(crate::explorer::Picker { pick: Pick::SaveAs(id), room: app.rooms.here(), explorer: std::mem::take(&mut app.explorer), name: "weeks.R".into() });
+    }, 0.9),
     // The user guide shows two of these, so a page is behind them and not the list with folders of this computer.
     ("K8-connect-servers", |app, ctx| {
+        app.picker = None;
+        (app.explorer, app.exploring) = (Default::default(), false);
+        (app.servers.visited, app.servers.drives) = Default::default();
+        app.docs.clear();
+        app.active = None;
         app.open_folder(ctx, in_demo("Apps/Flu Watch"));
         app.open(ctx, in_demo("Apps/Flu Watch/R/plot_weeks.R"));
         app.settings.steady = vec!["server01".into(), "gpu-box".into(), "server02".into()];
@@ -3150,6 +3181,25 @@ const SHELL: &str = "PS C:\\Projects\\Flu Watch> \x1b[93mgit\x1b[0m status\r\nOn
 
 /// A program that draws: frames, bars and colours of its own.
 const PROGRAM: &str = "\x1b[2J\x1b[H\x1b[?25l\x1b[38;5;208m╭─ Tests ─────────────────────────────╮\x1b[0m\r\n\x1b[38;5;208m│\x1b[0m \x1b[1mweeks\x1b[0m     \x1b[32m██████████████████\x1b[90m░░\x1b[0m 90 % \x1b[38;5;208m│\x1b[0m\r\n\x1b[38;5;208m│\x1b[0m \x1b[1mclinics\x1b[0m   \x1b[34m████████████\x1b[90m░░░░░░░░\x1b[0m 60 % \x1b[38;5;208m│\x1b[0m\r\n\x1b[38;5;208m│\x1b[0m \x1b[1mforecast\x1b[0m  \x1b[31m████\x1b[90m░░░░░░░░░░░░░░░░\x1b[0m 20 % \x1b[38;5;208m│\x1b[0m\r\n\x1b[38;5;208m├─────────────────────────────────────┤\x1b[0m\r\n\x1b[38;5;208m│\x1b[0m ▁▂▃▄▅▆▇█▇▆▅▄▃▂▁  \x1b[3mper minute\x1b[0m         \x1b[38;5;208m│\x1b[0m\r\n\x1b[38;5;208m╰─────────────────────────────────────╯\x1b[0m\r\n\r\n\x1b[7m F1 \x1b[0m Help  \x1b[7m F10 \x1b[0m Quit   \x1b[30;43m warning \x1b[0m \x1b[97;41m failed \x1b[0m \x1b[4munderlined\x1b[0m \x1b[9mgone\x1b[0m \x1b[2mquiet\x1b[0m\r\n";
+
+/// The explorer on a server with drives on the network, although nothing is connected.
+fn made_up_server(app: &mut App, folder: &str) {
+    let place = |name: &str, path: &str| crate::places::Place { name: name.into(), path: path.into() };
+    app.places = [("Home", "/home/ana"), ("Desktop", "/home/ana/Desktop"), ("Documents", "/home/ana/Documents"), ("Downloads", "/home/ana/Downloads")].map(|(name, path)| place(name, path)).to_vec();
+    app.servers.names = vec!["gpu-box".into()];
+    let there = [("Home", "/home/ana"), ("All Folders", "/"), ("archive", "/mnt/archive"), ("scratch", "/scratch"), ("shared", "/shared")];
+    app.servers.drives.insert("server01".into(), there.map(|(name, path)| place(name, path)).to_vec());
+    let remote = Arc::new(crate::ssh::fake("server01").expect("a shell"));
+    app.servers.visited = vec![remote.clone()];
+    let now = chrono::Utc::now().timestamp();
+    let item = |name: &str, is_folder: bool, size: u64, days: i64| crate::explorer::Item::new(name.into(), is_folder, size, now - days * 86_400 - 3_000);
+    let items = vec![
+        item("air-quality", true, 0, 3), item("flu-watch", true, 0, 0), item("reports", true, 0, 12), item("vaccine-uptake", true, 0, 1),
+        item("README.md", false, 2_300, 5), item("clinics.csv", false, 18_400, 34), item("count-visits.R", false, 4_100, 0), item("visits-2026.csv", false, 48_800_000, 1), item("weekly-report.qmd", false, 6_900, 2),
+    ];
+    app.explorer.pretend(Machine::Ssh(remote), folder, items);
+    app.exploring = true;
+}
 
 /// What `ssh` would want to know. The answer goes nowhere.
 fn ssh_asks(app: &mut App, ctx: &Context, text: &str) {

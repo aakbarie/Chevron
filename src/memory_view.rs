@@ -184,10 +184,7 @@ fn contents(app: &mut App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) 
     let show = |ui: &mut Ui| quiet(ui, look, "Show in Explorer").on_hover_text("Every note is a file in this folder").clicked();
     let off = quiet(&mut right, look, "Turn Off Memory Alpha");
     if show(&mut right) {
-        actions.push(Box::new(move |app, ctx| {
-            app.show_explorer(ctx);
-            app.browse(ctx, crate::explorer::Which::Page, path);
-        }));
+        actions.push(Box::new(move |app, ctx| app.show_in_explorer(ctx, crate::machine::Machine::Local, path)));
     }
     if off.on_hover_text("Your notes stay where they are").clicked() {
         actions.push(Box::new(|app, ctx| app.turn_off_memory(ctx)));

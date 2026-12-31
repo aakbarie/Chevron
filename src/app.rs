@@ -37,7 +37,7 @@ use crate::integrations::{self, Integrations, Setup};
 use crate::machine::{Entry, Expect, Fault, Machine, Stamp};
 use crate::editor;
 use crate::errand::{self, Errands, Meeting, Packing};
-use crate::explorer::{Done, Explorer, Item, Picker, Preview, Which};
+use crate::explorer::{Amiss, Done, Explorer, Picker, Preview, Seen, Which};
 use crate::network::Network;
 use crate::places::Place;
 use crate::planner::Wish;
@@ -154,7 +154,7 @@ pub struct App {
     /// Files that were cut or copied. Cut ones will move.
     pub carried: Option<(bool, Vec<String>)>,
     /// What can be taken back in the explorer, the latest at the end.
-    pub undo: Vec<Done>,
+    pub undo: Vec<(Machine, Done)>,
     /// Files that are being copied or moved, which must not be cut short.
     pub working: usize,
     /// Close the window once that is done.
@@ -235,7 +235,7 @@ pub enum Dialog {
     Close(u64),
     Quit,
     Conflict(u64),
-    Create { parent: String, folder: bool, name: String },
+    Create { machine: Machine, parent: String, folder: bool, name: String },
     /// Asks before a program is started in a folder for the first time.
     Start(Starting),
     Note { name: String, body: String },
@@ -303,8 +303,6 @@ pub enum Dialog {
     Foundry(foundry::Joining),
     /// Models for Chevron's own agent.
     Models(models::Joining),
-    /// Where to save on the server that the folder is on.
-    SaveThere { id: u64, path: String },
     /// When to pause at a breakpoint.
     Condition(Condition),
 }
@@ -357,13 +355,15 @@ pub enum Event {
     Hung { doc: u64, file: String, result: Result<(std::sync::Arc<eframe::egui::ColorImage>, Stamp), String> },
     /// `written` is what went to the disk, unless it is `both`: this text together with somebody else's.
     Saved { id: u64, machine: Machine, path: String, text: String, crlf: bool, both: Option<String>, written: Vec<u8>, result: Result<Stamp, Fault> },
-    Created { path: String, folder: bool, result: Result<(), Fault> },
+    Created { machine: Machine, path: String, folder: bool, result: Result<(), Fault> },
     Places(Vec<Place>),
+    /// The home of the account on a server, and the drives that it has.
+    Drives { host: String, places: Vec<Place> },
     /// A folder was read, or searched.
-    Browsed { which: Which, ticket: u64, result: Result<Vec<Item>, String> },
-    Previewed { path: String, preview: Preview },
+    Browsed { which: Which, ticket: u64, result: Result<Seen, Amiss> },
+    Previewed { machine: Machine, path: String, preview: Preview },
     /// Files were copied, moved, renamed or put into the bin.
-    Worked { which: Which, undo: bool, done: Option<Done>, error: Option<String> },
+    Worked { which: Which, machine: Machine, undo: bool, done: Option<Done>, error: Option<String> },
     Team { folder: String, found: Option<Vec<String>> },
     Glanced { root: String, glance: Glance },
     Surveyed(Result<Sharing, String>),
@@ -454,7 +454,7 @@ impl Event {
     fn is_about_all(&self) -> bool {
         matches!(
             self,
-            Self::Places(_) | Self::Browsed { .. } | Self::Previewed { .. } | Self::Worked { .. } | Self::Team { .. } | Self::Past(_) | Self::WrittenDown(_) | Self::Mail(_)
+            Self::Places(_) | Self::Drives { .. } | Self::Browsed { .. } | Self::Previewed { .. } | Self::Worked { .. } | Self::Team { .. } | Self::Past(_) | Self::WrittenDown(_) | Self::Mail(_)
                 | Self::Opened { .. } | Self::Checked(_) | Self::Links(_) | Self::Linked { .. } | Self::BoardTouched(_) | Self::Boards { .. } | Self::BoardsTouched | Self::RulesFound(_)
                 | Self::RulesChosen(_) | Self::RequestsRead(_) | Self::RequestsTouched | Self::Requested { .. } | Self::Delivered { .. } | Self::Moved(_)
                 | Self::Services(_) | Self::Keys(_) | Self::Errand(_) | Self::Server(_) | Self::Hub(_) | Self::Foundry(_) | Self::Model(_) | Self::Transfer(_) | Self::Learned { .. } | Self::Projects(_) | Self::Searched { .. } | Self::Audit(_)
@@ -789,7 +789,13 @@ impl App {
     fn handle(&mut self, ctx: &Context, event: Event) {
         self.witness(&event);
         match event {
-            Event::Folder { machine, result: Ok(root) } => self.enter(ctx, machine, root),
+            Event::Folder { machine, result: Ok(root) } => {
+                if let Some(host) = machine.host() {
+                    let spot = server::Spot { host: host.to_owned(), folder: root.clone() };
+                    self.remember_spot(ctx, spot);
+                }
+                self.enter(ctx, machine, root);
+            }
             Event::Folder { result: Err(e), .. } => {
                 (self.planning.next, self.planning.next_card, self.planning.next_plan, self.requests.next) = (false, None, None, None);
                 self.fail(ctx, format!("Could not open the folder: {e}"));
@@ -806,14 +812,16 @@ impl App {
             }
             Event::Read { machine, path, result, purpose } => self.finish_read(ctx, machine, path, result, purpose),
             Event::Saved { id, machine, path, text, crlf, both, written: _, result } => self.finish_save(ctx, id, machine, path, (text, crlf, both), result),
-            Event::Created { path, folder, result } => match result {
+            Event::Created { machine, path, folder, result } => match result {
                 Ok(()) => {
                     self.refresh(ctx);
-                    self.noticed(ctx, &path);
+                    if machine.is_local() {
+                        self.noticed(ctx, &path);
+                    }
                     match self.workspace.as_mut() {
                         Some(w) if folder => _ = w.expanded.insert(path),
                         None if folder => {}
-                        _ => self.open(ctx, path),
+                        _ => self.open_on(ctx, machine, path),
                     }
                 }
                 Err(Fault::Exists) => self.fail(ctx, "Something with that name already exists".into()),
@@ -822,8 +830,9 @@ impl App {
             },
             Event::Places(places) => self.places = places,
             Event::Browsed { which, ticket, result } => self.finish_browsing(ctx, which, ticket, result),
-            Event::Previewed { path, preview } => self.finish_preview(path, preview),
-            Event::Worked { which, undo, done, error } => self.finish_work(ctx, which, undo, done, error),
+            Event::Drives { host, places } => self.finish_drives(host, places),
+            Event::Previewed { machine, path, preview } => self.finish_preview(&machine, path, preview),
+            Event::Worked { which, machine, undo, done, error } => self.finish_work(ctx, which, machine, undo, done, error),
             Event::Team { folder, found } => self.finish_looking_for_team(ctx, folder, found),
             Event::Glanced { root, glance } => self.finish_glance(ctx, root, glance),
             Event::Surveyed(result) => self.finish_survey(ctx, result),
@@ -905,12 +914,17 @@ impl App {
         self.closing.remove(&id);
     }
 
-    /// The user chose a file or folder, or changed their mind. `replace` is their yes to replacing a file.
+    /// The user chose a file or folder of this computer, or changed their mind.
     pub fn use_pick(&mut self, ctx: &Context, pick: Pick, path: Option<String>, replace: bool) {
+        self.use_pick_on(ctx, pick, Machine::Local, path, replace);
+    }
+
+    /// The same on any computer. `replace` is the user's yes to replacing a file.
+    pub fn use_pick_on(&mut self, ctx: &Context, pick: Pick, machine: Machine, path: Option<String>, replace: bool) {
         match (pick, path) {
-            (Pick::File, Some(path)) => self.open_on(ctx, Machine::Local, path),
-            (Pick::Folder, Some(path)) => self.open_folder(ctx, path),
-            (Pick::SaveAs(id), Some(path)) => self.write(ctx, id, Some((Machine::Local, path)), if replace { Expect::Anything } else { Expect::New }),
+            (Pick::File, Some(path)) => self.open_on(ctx, machine, path),
+            (Pick::Folder, Some(path)) => self.open_folder_on(ctx, machine, path),
+            (Pick::SaveAs(id), Some(path)) => self.write(ctx, id, Some((machine, path)), if replace { Expect::Anything } else { Expect::New }),
             (Pick::SaveAs(id), None) => {
                 self.save_no_more(id);
             }
@@ -1050,12 +1064,11 @@ impl App {
         }
     }
 
-    pub fn create(&mut self, ctx: &Context, parent: &str, name: &str, folder: bool) {
-        let machine = self.workspace.as_ref().map_or(Machine::Local, |w| w.machine.clone());
+    pub fn create(&mut self, ctx: &Context, machine: Machine, parent: &str, name: &str, folder: bool) {
         let path = machine.join(parent, name);
         self.job(ctx, move || {
             let result = if folder { machine.create_folder(&path) } else { machine.write(&path, b"", &Expect::New).map(drop) };
-            Event::Created { path, folder, result }
+            Event::Created { machine, path, folder, result }
         });
     }
 
@@ -1291,7 +1304,7 @@ impl App {
         self.check_tables();
         self.check_maps();
         if self.exploring && self.explorer.renaming.is_none() {
-            self.look_again(ctx, Which::Page);
+            self.look_by_the_way(ctx, Which::Page);
         }
         self.look_at_git(ctx);
         self.keep_files_listed(ctx);
@@ -1324,22 +1337,9 @@ impl App {
         self.write(ctx, id, None, expect);
     }
 
-    /// Ask where to save. A folder on a server is not one that the file picker can show.
+    /// Ask where to save.
     fn save_as(&mut self, id: u64) {
-        let there = self.workspace.as_ref().filter(|w| !w.machine.is_local()).map(|w| (w.machine.clone(), w.root.clone()));
-        let Some((machine, root)) = there else {
-            self.pick = Some(Pick::SaveAs(id));
-            return;
-        };
-        let Some(doc) = self.doc(id) else { return };
-        let known = doc.path.clone().filter(|_| doc.machine.same(&machine));
-        self.dialog = Some(Dialog::SaveThere { path: known.unwrap_or_else(|| machine.join(&root, "")), id });
-    }
-
-    pub fn save_there(&mut self, ctx: &Context, id: u64, path: String) {
-        let Some(machine) = self.workspace.as_ref().map(|w| w.machine.clone()) else { return };
-        self.write(ctx, id, Some((machine, path)), Expect::New);
-        self.activate(id);
+        self.pick = Some(Pick::SaveAs(id));
     }
 
     fn write(&mut self, ctx: &Context, id: u64, to: Option<(Machine, String)>, expect: Expect) {
