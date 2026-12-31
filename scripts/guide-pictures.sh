@@ -21,6 +21,7 @@ U6-request-decide request
 U7a-request-example example
 E2-integrations integrations
 K5a-upload upload
+E8a-foundry foundry
 K8a-some-need-you servers
 KA-connect-github github
 93-deploy-files deploy

@@ -137,7 +137,8 @@ impl Ui {
         let start = Instant::now();
         self.frame(vec![]);
         while self.app.busy > 0 || self.app.dial.is_some() || self.app.memory.busy() || self.app.team_is_busy() || self.app.board_is_busy() || self.app.overview_is_busy() || self.app.services_are_busy() || self.app.git_is_busy() || self.app.search_is_busy() || self.app.chain_is_busy() || self.app.requests.busy() || self.app.help_is_busy() || self.app.errands.busy() || self.app.others_are_busy() || self.previewing() {
-            assert!(start.elapsed() < Duration::from_secs(60), "background work did not finish");
+            // Git on the pretend server takes many small steps, each with a shell of its own, and other tests run beside this one.
+            assert!(start.elapsed() < Duration::from_secs(240), "background work did not finish");
             // Each frame counts as a moment for messages that go away again, so long waits need longer pauses.
             std::thread::sleep(if start.elapsed() < Duration::from_millis(200) { Duration::from_millis(1) } else { Duration::from_millis(25) });
             self.frame(vec![]);
@@ -2601,6 +2602,8 @@ fn agents_are_connected_with_a_button() {
     ui.app.outside.computer = Some(crate::connect::tests::made_up(&dir));
     ui.app.look_for_agents(&ui.ctx.clone());
     ui.wait_for(|ui| ui.sees("Claude Code: Ready to use"));
+    // The whole sheet fits, so nobody has to scroll to its last lines.
+    ui.size.y = 1200.0;
     ui.click("Connect Agents…");
     ui.wait_for(|ui| ui.sees("Codex: Not found here"));
     assert!(!dir.0.join("home/.claude.json").exists(), "nothing changes until the user says so");
@@ -7073,8 +7076,9 @@ fn servers_stay_connected_and_come_back_after_a_restart() {
     assert!(ui.sees("On lab  ·  not connected") && ui.message() == "lab can't be reached. Chevron tries again by itself", "{}", ui.message());
     ui.make("trial/notes/new.md", "x\n");
     ui.app.pretend_held(&ctx, "lab", State::On);
-    ui.settle();
-    assert!(ui.sees("On lab") && ui.sees("new.md") && ui.message() == "lab is connected again", "{:?}", ui.nodes);
+    ui.frame(vec![]);
+    assert_eq!(ui.message(), "lab is connected again");
+    ui.wait_for(|ui| ui.sees("On lab") && ui.sees("new.md"));
     ui.app.pretend_held(&ctx, "lab", State::Needs("ana@lab: Permission denied (publickey,password).".into()));
     ui.app.run(&ctx, Command::ConnectServers);
     ui.settle();

@@ -328,7 +328,7 @@ Agents can work in the window, you can start them elsewhere on this computer, or
 
 ### In the window
 
-GitHub Copilot and Claude Code can work here. They have to be installed, and they use your own account.
+GitHub Copilot and Claude Code can work here. They have to be installed, and they use your own account, or [models from Microsoft Foundry](#models-from-microsoft-foundry).
 
 1. Choose **Connect Agents…** and switch one on under **In this window**. The sheet shows the program that Chevron will start. **Ask an Agent…** (Ctrl+L) opens the same sheet if none is switched on yet.
 2. Write what you want in the agents' column and press Enter. The agent also learns which file is open and which lines you selected. The column shows what it is told, what it does and what it says.
@@ -350,6 +350,26 @@ The ring above the box where you write shows how the agent in this conversation 
 | The mark on the ring is amber | It waits for you: a question, or a change to review |
 
 The lights are soft, and the brightness of the whole cloud stays nearly the same, because quick flashes hurt some people. **Turn Animations On or Off** in the list of commands stops all movement. The words beside the ring say the same either way. Agents outside the window have no cloud, as Chevron doesn't hear them talk. The cloud has no voice: nothing is read aloud.
+
+#### Models from Microsoft Foundry
+
+**Connect Microsoft Foundry…** gives the two agents models from your organisation's own resource instead of those of your account. The programs stay the same, and so does everything around them: Chevron's tools, the data rules and your decision about each change.
+
+| You enter | What Chevron does with it |
+|---|---|
+| Resource | A name, or an address that ends with `services.ai.azure.com`, `openai.azure.com` or `cognitiveservices.azure.com` |
+| Key | Keeps it where the other keys are, see [Integrations](#integrations) |
+| Deployments for Claude Code | Uses one as its model, and the smaller one for quick steps |
+| Deployment for GitHub Copilot, and which model it is | Asks models from OpenAI over the Responses API from GPT-5 on, others over chat completions, and Claude models the way Anthropic does |
+
+- An agent without a deployment goes on with your own account.
+- Chevron tells the agent through the environment of its process, and never on its command line, where others could read the key. It writes nothing into the settings of Claude Code or Copilot. What those say about another provider doesn't count here.
+- Without a key, Claude Code signs in with Microsoft Entra ID, for example as the account of the Azure CLI (`az login`). It needs the role Foundry User for the resource. Copilot needs a key.
+- Before it connects, Chevron asks the resource for its list of models, with your key. That costs nothing. Whether a deployment exists shows with the first question.
+- **What Left This Computer…** names the agent, not the resource. The conversation says which deployment the agent uses.
+- Codex and other agents that you start elsewhere have settings of their own for this.
+
+**How far this is tested:** the real Claude Code and the real Copilot CLI ask a pretend resource on the same computer. They go there with the right key and deployment, and say what is wrong if it refuses them: `cargo test foundry -- --ignored`. It has not been tried with a real resource, and signing in without a key has not been tried at all.
 
 **With a Copilot licence from your organisation**, two of its policies have to be on: “Copilot CLI” and “MCP servers in Copilot”. If an agent works without Chevron's tools, Chevron tells you.
 
@@ -894,7 +914,7 @@ Tests that start real programs, such as R, Python or a shell, are left out of a 
 
 ## When Chevron uses the network
 
-Only for Posit Connect, GitHub, Azure DevOps, TeamDynamix, Wrike, your servers and the OAuth providers you enter, and only once you connect them. Servers that stay connected are the only ones that Chevron goes to by itself when it starts. Cargo fetches the libraries of a Rust project from crates.io when you build or test it, and when code help reads it. Installing code help uses the network too, after you choose Install. Agents use it by themselves. Drafting requirements uses a model on this computer and no network.
+Only for Posit Connect, GitHub, Microsoft Foundry, Azure DevOps, TeamDynamix, Wrike, your servers and the OAuth providers you enter, and only once you connect them. Servers that stay connected are the only ones that Chevron goes to by itself when it starts. Cargo fetches the libraries of a Rust project from crates.io when you build or test it, and when code help reads it. Installing code help uses the network too, after you choose Install. Agents use it by themselves. Drafting requirements uses a model on this computer and no network.
 
 ## Licence
 

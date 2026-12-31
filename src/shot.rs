@@ -748,7 +748,38 @@ const SCENES: &[(&str, Step, f64)] = &[
             setup.removing = true;
         }
     }, 0.6),
+    ("E8a-foundry", |app, _| {
+        app.dialog = Some(Dialog::Foundry(crate::foundry::Joining {
+            resource: "flu-models".into(),
+            key: "not a real key at all".into(),
+            claude: "claude-sonnet".into(),
+            small: "claude-haiku".into(),
+            ..Default::default()
+        }));
+    }, 0.6),
+    ("E8b-foundry-refuses", |app, ctx| {
+        app.run(ctx, Command::DarkAppearance);
+        if let Some(Dialog::Foundry(joining)) = &mut app.dialog {
+            (joining.copilot, joining.behind) = ("team-gpt".into(), "gpt-5.4".into());
+            joining.trouble = Some("flu-models does not accept this key. Copy it again from “Endpoints and keys” in the Foundry portal.\n\nAccess denied due to invalid subscription key or wrong API endpoint.".into());
+        }
+    }, 0.8),
+    ("E8c-agents-with-foundry", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        app.settings.foundry = Some(crate::foundry::Foundry { resource: "flu-models".into(), claude: "claude-sonnet".into(), ..Default::default() });
+        app.settings.inside = vec![crate::agent::Agent::Claude];
+        app.outside.links = crate::connect::Client::ALL.map(|client| crate::connect::Link { client, program: Some("C:/Programs/agent".into()), state: crate::connect::State::Off }).into();
+        app.dialog = Some(Dialog::Agents);
+    }, 0.8),
+    ("E8d-foundry-in-a-small-window", |app, ctx| {
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(720.0, 460.0)));
+        app.offer_foundry();
+    }, 0.9),
     ("E9-dark-integrations", |app, ctx| {
+        app.settings.foundry = None;
+        app.settings.inside.clear();
+        app.outside.links.clear();
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(1360.0, 860.0)));
         app.dialog = None;
         app.run(ctx, Command::DarkAppearance);
     }, 0.8),

@@ -40,6 +40,7 @@ Agents can read this guide too, so you can ask an agent in Chevron how something
 ### Work with agents
 
 - [How to ask an agent and let it change your code](#how-to-ask-an-agent-and-let-it-change-your-code)
+- [How to use models from Microsoft Foundry](#how-to-use-models-from-microsoft-foundry)
 - [How to use an agent that you start somewhere else](#how-to-use-an-agent-that-you-start-somewhere-else)
 - [How to see code, a terminal and agents side by side](#how-to-see-code-a-terminal-and-agents-side-by-side)
 - [How to check what agents did and what left this computer](#how-to-check-what-agents-did-and-what-left-this-computer)
@@ -491,6 +492,29 @@ The ring above the field shows how the agent is doing.
 | An amber mark on the ring | It waits for you: a question, or a change to review. |
 
 To stop it, select **Stop** beside the ring.
+
+## How to use models from Microsoft Foundry
+
+Use this if your organization has models in Microsoft Foundry, and the agents in the window should work with those instead of with your own account. What you tell the agent then goes to that resource.
+
+You need three things from the people who look after Foundry: the name of the resource, a key, and the name of a deployment. A deployment is a model that somebody has set up in the resource.
+
+1. Open the list of commands and select **Connect Microsoft Foundry…**.
+2. Under **Resource**, type the name, or paste the address from the portal.
+3. Paste the key under **Key**.
+4. For Claude Code, type the name of a deployment with a Claude model. A second one, for quick steps, is optional.
+5. For GitHub Copilot, type the name of a deployment, such as one with a GPT model. If the name doesn't say which model it is, add that in the field below.
+
+   ![The window Connect Microsoft Foundry, with a resource, a hidden key, and two deployments for Claude Code](images/foundry.png)
+
+6. Select **Connect**. Chevron asks the resource whether the key is right. It doesn't use a model for that.
+7. If the window **Connect Agents** opens, turn on the switch beside the agent.
+
+Leave the fields of an agent empty if it should keep your own account. In a conversation, a grey line says which deployment the agent uses.
+
+Claude Code can also work without a key. It then uses the Microsoft account that is signed in to the Azure CLI, a program from Microsoft. Sign in there with `az login` first. GitHub Copilot always needs a key.
+
+To stop using Foundry, open **Connect Microsoft Foundry…** again and select **Disconnect**. Agents that you start somewhere else don't use this. They have settings of their own.
 
 ## How to use an agent that you start somewhere else
 
@@ -1090,6 +1114,7 @@ Some keys have names here: Period is the full stop, Equals is `=`, Minus is `-`,
 | Ask an Agent… | Ctrl+L | Cmd+L |
 | Review Changes | Ctrl+R | Cmd+R |
 | Connect Agents… | – | – |
+| Connect Microsoft Foundry… | – | – |
 | Let Agents Use This Project: On or Off | – | – |
 | What Left This Computer… | – | – |
 
@@ -1099,7 +1124,6 @@ Some keys have names here: Period is the full stop, Equals is `=`, Minus is `-`,
 |---|---|---|
 | Connect Servers… | – | – |
 | Connect GitHub… | – | – |
-| Connect Microsoft Foundry… | – | – |
 
 ### Panes and terminals
 
@@ -1195,6 +1219,7 @@ Chevron is new. These parts pass their tests, but only with pretend programs and
 | Part | What is missing |
 |---|---|
 | Agents in the window | A whole task with a real account of Claude Code or GitHub Copilot |
+| Microsoft Foundry | A real resource, and Claude Code without a key |
 | Publishing | A real server with Posit Connect |
 | GitHub | Signing in, connecting with a key, and sending to the real github.com or a GitHub Enterprise |
 | Azure DevOps, TeamDynamix and Wrike | A real account of any of the three |
@@ -1236,6 +1261,8 @@ Look for the message, or for what you see. If it isn't here, ask an agent in Che
 | There is no field to write to an agent | Press Ctrl+L (Cmd+L on a Mac). If no agent is switched on, the window **Connect Agents** opens. Turn on the switch under **In this window**. The button **Connect** further down is only for agents that you start in a terminal or in another editor. |
 | “Claude Code is not signed in, or its sign-in has ended” | Copy the command below that sentence into a terminal and press Enter. Sign in on the page that opens. Then ask again. |
 | “Claude Code ended without saying why” | Ask again. Chevron starts it anew and tells it what was said before. |
+| “… did not let Claude Code in”, with Microsoft Foundry | The key has changed or ended. Open **Connect Microsoft Foundry…** and paste the new one. |
+| “… has no deployment that Claude Code can use” | Compare the name in **Connect Microsoft Foundry…** with the list of deployments in the portal. |
 | Copilot answers, but it doesn't see your project | Ask the administrators of your organization to turn on the policies “Copilot CLI” and “MCP servers in Copilot”. |
 | An agent in a terminal needs you, but the dot on its tab isn't amber | Chevron only notices if the agent rings the bell of the terminal. Look for “bell” or “notifications” in the agent's own settings. |
 
@@ -1253,6 +1280,7 @@ Look for the message, or for what you see. If it isn't here, ask an agent in Che
 |---|---|
 | “The rules do not work” on the page with requests | Read the sentence below it. Often a package for R is missing, or the folder was moved. Then select **Try Again**. |
 | A script no longer finds its key on a Mac or on Linux | Chevron forgets keys when you close it. Select **Integrations** and type the key again. |
+| “The key for Microsoft Foundry is not here any more” | On a Mac and on Linux, Chevron forgets keys when you close it. Open **Connect Microsoft Foundry…** and paste the key again. |
 | The server “could not sign in” during a pull or a push | Follow the steps under [How to connect GitHub with a key](#how-to-connect-github-with-a-key). Then Chevron uses the key of this computer for projects on a server, too. |
 | “This project starts programs of its own” on the page **Git** | Read the list. If you know where the project comes from, select **Use Git Here**. |
 | “… does not know the key of this computer yet” | Follow the steps under [How to connect GitHub with a key](#how-to-connect-github-with-a-key) from **Copy** on. The page for keys must be the one of the same server. |
