@@ -9883,3 +9883,15 @@ fn a_map_file_goes_through_the_installed_r_onto_the_page() {
     ui.drawn();
     assert_eq!(ui.app.map().unwrap().count(), (0, 0), "{:?}", ui.nodes);
 }
+
+#[test]
+fn a_shortcut_with_more_keys_comes_before_the_same_one_with_fewer() {
+    // egui lets the shorter one take the keys of the longer one, so the longer one has to be asked first.
+    let all: Vec<_> = Command::ALL.iter().filter_map(|c| Some((c.label(), c.shortcut()?))).collect();
+    for (i, (name, first)) in all.iter().enumerate() {
+        for (later, second) in &all[i + 1..] {
+            let taken = first.logical_key == second.logical_key && first.modifiers != second.modifiers && second.modifiers.matches_logically(first.modifiers);
+            assert!(!taken, "“{name}” takes the keys of “{later}”");
+        }
+    }
+}

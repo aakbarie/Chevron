@@ -536,8 +536,8 @@ commands! {
     StopCode "Stop Running Code" key(CTRL, Key::Period);
     // Before the other one with this key, which is for pages without code.
     DebugFile "Debug File, or Continue" key(Modifiers::NONE, Key::F5);
-    ToggleBreakpoint "Set or Remove Breakpoint" key(Modifiers::NONE, Key::F9);
     PauseWhen "Set When to Pause Here…" key(Modifiers::SHIFT, Key::F9);
+    ToggleBreakpoint "Set or Remove Breakpoint" key(Modifiers::NONE, Key::F9);
     ClearBreakpoints "Remove All Breakpoints" None;
     StepOver "Step Over" key(Modifiers::NONE, Key::F10);
     StepOut "Step Out" key(Modifiers::SHIFT, Key::F11);
