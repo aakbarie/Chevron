@@ -316,7 +316,7 @@ pub fn rename_fields(ui: &mut Ui, look: &Look, renaming: &mut Renaming) -> bool 
 pub fn agree_fields(ui: &mut Ui, look: &Look) {
     ui.add_space(12.0);
     for (text, colour) in [
-        ("It comes from rust-analyzer. To get to know your code, it builds the project in the background, and that runs the build scripts and macros of the project and its libraries. The same goes for what an agent changes in them, as soon as you accept it. Start it only for a project that you trust.", look.text),
+        ("It comes from rust-analyzer. To get to know your code, it builds the project in the background, and that runs the build scripts and macros of the project and its libraries. The same goes for what an agent changes in them, once you have accepted it. Start it only for a project that you trust.", look.text),
         ("What it builds goes to target/rust-analyzer, which can take several hundred megabytes. Libraries that are missing come from crates.io. Your code is only looked at on this computer.", look.soft),
     ] {
         ui.label(RichText::new(text).color(colour).font(theme::body(13.0)));

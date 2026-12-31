@@ -1714,6 +1714,28 @@ const SCENES: &[(&str, Step, f64)] = &[
         app.run(ctx, Command::DarkAppearance);
     }, 1.4),
     ("T5-rust-broken", |app, ctx| app.run(ctx, Command::LightAppearance), 0.7),
+    ("T6-rust-proposal", |app, ctx| {
+        let root = in_demo("Apps/Clinic Totals");
+        app.settings.show_agents = true;
+        app.settings.analyzed.push(root.clone());
+        app.checks.folder = Some(PathBuf::from(in_demo("Large/Copies")));
+        app.checks.runner = Some(pretend_tests(&[]));
+        app.agents.tasks.clear();
+        app.agents.current = None;
+        let letter = |id: &str, name: &str, why: &str, text: &str| Letter { id: format!("rust-{id}"), agent: "Claude Code".into(), by: None, root: root.clone(), why: why.into(), task: None, what: What::File { name: name.into(), text: text.into() }, answer: Answer::Waiting, checks: None };
+        app.receive(ctx, vec![
+            letter("1", "build.rs", "The program should say from which week its list of clinics is.", "//! Keeps the week in which the program was built.\n\nfn main() {\n    println!(\"cargo::rustc-env=BUILT_IN_WEEK=31\");\n}\n"),
+            letter("2", "src/names.rs", "The names of the clinics belong together.", "//! The clinics that are counted.\n\npub const CLINICS: [&str; 3] = [\"Harbour\", \"Hill\", \"Market\"];\n"),
+        ]);
+    }, 1.6),
+    ("T6a-rust-runs-by-itself", |app, ctx| app.run(ctx, Command::ReviewChanges), 1.4),
+    ("T7-rust-runs-by-itself-dark", |app, ctx| app.run(ctx, Command::DarkAppearance), 1.0),
+    ("T8-rust-runs-by-itself-narrow", |app, ctx| {
+        app.run(ctx, Command::LightAppearance);
+        app.settings.show_files = false;
+        app.settings.show_agents = false;
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::InnerSize(vec2(620.0, 720.0)));
+    }, 1.2),
     // The rules below are pretend, and so are the people. Nothing starts R.
     ("U0-requests-project", |app, ctx| {
         demo_requests();

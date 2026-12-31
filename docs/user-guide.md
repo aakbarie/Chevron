@@ -449,7 +449,7 @@ To see names while you type, and mistakes in the code:
 3. Wait until **Reading the project…** below the page is gone. For a small project, that takes less than ten seconds.
 4. Save the file to have the compiler look at it. A wavy line shows each mistake. Point at it to read what is wrong.
 
-From then on, Chevron builds the project in the background, and that runs its build scripts and macros. If an agent changes one of them, such as the file `build.rs`, the new version runs as soon as you accept it. Read such a change closely first, or ask somebody who knows Rust.
+From then on, Chevron builds the project in the background, and that runs its build scripts and macros. If an agent changes one of them, such as the file `build.rs`, the new version can run as soon as you accept it. The page with the changes warns you before that.
 
 You can't run single lines of Rust, or go through the code step by step.
 
@@ -536,6 +536,8 @@ On a Mac, tests that need a database, a website or another file of yours fail, b
 2. To take it back, select **Keep Them In** on the same page.
 
 If the page says that a file has hidden characters in it, look for the red marks in the changes. Such characters don't show in most programs, and can make code look different from what it does. Select **Reject** if you don't know why they are there.
+
+If the page says **Some of this can run by itself once you accept it.**, the change belongs to a Rust project with code help. The lines below name the files. Read them closely, or ask somebody who knows Rust, because they can use the network and all your files. If you don't know what they do, select **Reject**.
 
 ### The ring and its cloud
 

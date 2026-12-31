@@ -56,6 +56,8 @@ pub struct Report {
     read: Vec<String>,
     /// What keeps a file from being understood at all.
     pub wrong: Vec<Fault>,
+    /// Files that run, or decide what runs, when Rust builds the project.
+    pub runs: Vec<String>,
     /// Whether the project has any tests. `None` until somebody has looked.
     pub has_tests: Option<bool>,
     pub tests: Option<Tests>,
@@ -662,7 +664,7 @@ pub enum News {
 
 #[derive(Debug)]
 pub enum Happened {
-    Read { task: u64, about: Vec<String>, wrong: Vec<Fault>, has_tests: bool },
+    Read { task: u64, about: Vec<String>, wrong: Vec<Fault>, runs: Vec<String>, has_tests: bool },
     News { task: u64, run: u64, news: News },
 }
 
@@ -914,7 +916,8 @@ impl App {
             }
             // Tests only run on a copy, and there is none of a folder on a server.
             let has_tests = folder.is_local() && (rust.is_some() && Path::new(&root).join("Cargo.toml").exists() || files(&root, None).any(|(name, _)| LANGUAGES.iter().any(|l| is_test(*l, &name))));
-            Event::Checked(Happened::Read { task: id, about, wrong, has_tests })
+            let runs = new_texts.iter().filter(|t| rust::runs_in_build(&t.0, &text_of)).map(|t| t.0.clone()).collect();
+            Event::Checked(Happened::Read { task: id, about, wrong, runs, has_tests })
         });
     }
 
@@ -923,6 +926,17 @@ impl App {
     fn test_programs(&self, root: &str) -> Vec<(Language, Option<String>)> {
         let known = |l: Language| if is_far(root) { self.settings.program_here(l) } else { self.settings.program_near(l, root) };
         LANGUAGES.map(|l| (l, known(l).filter(|p| usable(Path::new(p))))).into()
+    }
+
+    /// Files of a task that can run without another click once they are accepted, because code help for Rust builds the
+    /// project in the background.
+    pub fn runs_once_accepted(&self, task: &Task) -> Vec<String> {
+        if !self.settings.code_help || !task.folder.is_local() {
+            return Vec::new();
+        }
+        let is_built = |c: &Change| self.settings.analyzed.iter().any(|f| same_path(f, &task.root) || Machine::Local.relative(f, &c.path).is_some());
+        let open = task.changes.iter().filter(|c| matches!(c.verdict, Verdict::Waiting | Verdict::Saving));
+        open.filter(|c| task.checks.runs.contains(&c.name) && is_built(c)).map(|c| c.name.clone()).collect()
     }
 
     pub fn tests_run_alone(&self, root: &str) -> bool {
@@ -1016,12 +1030,12 @@ impl App {
 
     pub fn checked(&mut self, ctx: &Context, happened: Happened) {
         match happened {
-            Happened::Read { task: id, about, wrong, has_tests } => {
+            Happened::Read { task: id, about, wrong, runs, has_tests } => {
                 let Some(task) = self.agents.task(id) else { return };
                 task.checks.has_tests = Some(has_tests);
                 if about == task.stands() {
                     let news = !wrong.is_empty() || !task.checks.wrong.is_empty();
-                    (task.checks.read, task.checks.wrong) = (about, wrong);
+                    (task.checks.read, task.checks.wrong, task.checks.runs) = (about, wrong, runs);
                     if news {
                         self.pass_on_checks(ctx, id);
                     }

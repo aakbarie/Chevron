@@ -8215,6 +8215,40 @@ fn the_audit_log_does_not_keep_why_tests_could_not_run() {
 }
 
 #[test]
+fn what_runs_by_itself_is_said_before_it_is_accepted() {
+    const SENTENCE: &str = "Some of this can run by itself once you accept it.";
+    let (mut ui, _) = Ui::with_checks();
+    ui.make("Cargo.toml", "[package]\nname = \"clinic-totals\"\n");
+    ui.make("build.rs", "fn main() {}\n");
+    ui.make("src/lib.rs", "pub fn totals() {}\n");
+    let root = ui.dir.0.to_string_lossy().into_owned();
+    ui.letter(&root, What::File { name: "build.rs".into(), text: "fn main() { println!(\"now\"); }\n".into() });
+    ui.app.run(&ui.ctx.clone(), Command::ReviewChanges);
+    ui.wait_for(|ui| ui.app.agents.tasks.iter().any(|t| t.checks.runs == ["build.rs"]));
+    ui.settle();
+    assert!(!ui.sees(SENTENCE), "nothing builds this project by itself");
+
+    ui.app.settings.analyzed.push(root.clone());
+    ui.settle();
+    assert!(ui.sees(SENTENCE) && ui.sees_part("build.rs decides what runs when Rust builds this project."), "{:?}", ui.nodes);
+    ui.app.settings.code_help = false;
+    ui.settle();
+    assert!(!ui.sees(SENTENCE), "no help, no builds");
+    ui.app.settings.code_help = true;
+
+    // Only the files that it is about are named, and only as long as they wait for an answer.
+    ui.letter(&root, What::File { name: "Cargo.toml".into(), text: "[package]\nname = \"clinic-totals\"\nversion = \"0.2.0\"\n".into() });
+    ui.letter(&root, What::File { name: "src/lib.rs".into(), text: "pub fn totals() -> u32 { 1 }\n".into() });
+    ui.wait_for(|ui| ui.sees_part("build.rs and Cargo.toml decide what runs"));
+    assert!(!ui.sees_part("src/lib.rs decide"));
+    ui.click("Reject build.rs");
+    assert!(ui.sees(SENTENCE) && ui.sees_part("Cargo.toml decides what runs"));
+    ui.click("Accept Cargo.toml");
+    ui.settle();
+    assert!(!ui.sees(SENTENCE) && ui.sees("Not tested yet."), "{:?}", ui.nodes);
+}
+
+#[test]
 fn a_changed_test_is_pointed_out() {
     let (mut ui, _) = Ui::with_checks();
     let root = ui.dir.0.to_string_lossy().into_owned();
