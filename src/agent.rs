@@ -20,10 +20,14 @@ use crate::connect::Client;
 use crate::memory::Source;
 use crate::document::Document;
 use crate::explorer::name_of;
+use crate::folder::{Folder, is_far};
 use crate::machine::{Expect, Fault, Machine};
 use crate::history::Decision;
 use crate::mail::Answer;
+use crate::mcp::Server;
 use crate::memory::same_path;
+use crate::relay::Door;
+use crate::settings::Settings;
 use crate::team::together;
 use crate::worker::{Order, Worker};
 
@@ -81,7 +85,7 @@ impl Who {
 }
 
 /// How agents are started. Tests put something of their own here.
-pub type Start = Box<dyn Fn(&App, &Context, Agent, &str, &str) -> Result<Worker, String>>;
+pub type Start = Box<dyn Fn(&App, &Context, Agent, &Folder, &str) -> Result<Worker, String>>;
 
 #[derive(Default)]
 pub struct Agents {
@@ -96,6 +100,8 @@ pub struct Agents {
     /// Put the keyboard in the box for writing to an agent.
     pub focus: bool,
     pub outbox: Vec<Request>,
+    /// Questions for agents that first have to learn how to work in the project.
+    held: Vec<Request>,
     /// `None` keeps every question in the outbox.
     pub start: Option<Start>,
     /// The programs that work, one for each task.
@@ -111,10 +117,18 @@ pub enum Request {
     Stop { task: u64 },
 }
 
+impl Request {
+    fn task(&self) -> u64 {
+        match self {
+            Self::Ask { task, .. } | Self::Stop { task } => *task,
+        }
+    }
+}
+
 pub struct Task {
     pub id: u64,
-    /// Where the work happens. Another folder may be open by the time it finishes.
-    machine: Machine,
+    /// Where the work happens, and what everything else calls that. Another folder may be open by the time it finishes.
+    pub folder: Folder,
     pub root: String,
     pub who: Who,
     /// Letters from an agent in the window carry this. Nobody else knows it.
@@ -139,12 +153,10 @@ pub struct Task {
     pub asked_about_guide: bool,
     /// The user has closed its tab in the split screen.
     pub put_away: bool,
-}
-
-impl Task {
-    pub fn machine_is_local(&self) -> bool {
-        self.machine.is_local()
-    }
+    /// The user's instructions for the project, for an agent that has not started yet, and where they are from.
+    primer: Option<(String, String)>,
+    /// They are being read.
+    priming: bool,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -215,7 +227,7 @@ pub struct Line {
 impl Task {
     /// Whether it is about this project.
     pub fn is_in(&self, project: &Workspace) -> bool {
-        self.machine.same(&project.machine) && same_path(&self.root, &project.root)
+        Folder::from(project).is(&self.root)
     }
 
     pub fn waiting(&self) -> usize {
@@ -234,10 +246,10 @@ impl Task {
 }
 
 impl Agents {
-    pub fn begin(&mut self, who: Who, machine: Machine, root: String, title: String) -> u64 {
+    pub fn begin(&mut self, who: Who, folder: Folder, title: String) -> u64 {
         self.last_id += 1;
         let token = crate::ssh::random_hex();
-        self.tasks.push(Task { id: self.last_id, machine, root, who, token, card: None, title, entries: Vec::new(), changes: Vec::new(), working: false, asks: false, stops: 0, looking: None, equipped: false, checks: Report::default(), asked_about_guide: false, put_away: false });
+        self.tasks.push(Task { id: self.last_id, root: folder.key(), folder, who, token, card: None, title, entries: Vec::new(), changes: Vec::new(), working: false, asks: false, stops: 0, looking: None, equipped: false, checks: Report::default(), asked_about_guide: false, put_away: false, primer: None, priming: false });
         self.last_id
     }
 
@@ -384,8 +396,8 @@ impl App {
     /// A new conversation about the open project, with the agent that is chosen.
     fn begin_here(&mut self, title: String) -> Option<u64> {
         let chosen = self.agents.connected.get(self.agents.chosen).copied()?;
-        let (machine, root) = self.workspace.as_ref().map(|w| (w.machine.clone(), w.root.clone()))?;
-        Some(self.agents.begin(Who::Inside(chosen), machine, root, title))
+        let folder = self.folder_here()?;
+        Some(self.agents.begin(Who::Inside(chosen), folder, title))
     }
 
     fn send(&mut self, ctx: &Context, id: u64, text: &str, about: Option<String>) {
@@ -405,13 +417,13 @@ impl App {
     pub fn pass_on(&mut self, id: u64, text: String, context: Option<(Vec<String>, String)>) {
         let Some(task) = self.agents.task(id) else { return };
         let Who::Inside(agent) = task.who else { return };
-        let root = task.root.clone();
-        let project = name_of(&root).to_owned();
+        let folder = task.folder.clone();
+        let project = folder.name().to_owned();
         let earlier = earlier(&task.entries, &text);
         // Another project may be in front by now.
-        let looking = match self.room_of(&Machine::Local, &root) {
-            Some(room) => self.within(room, |app| app.looking_at(&root)),
-            None => self.looking_at(&root),
+        let looking = match self.room_at(&folder.key()) {
+            Some(room) => self.within(room, |app| app.looking_at(&folder)),
+            None => self.looking_at(&folder),
         };
         let Some(task) = self.agents.task(id) else { return };
         // Only what is new, and the user sees it too.
@@ -431,9 +443,9 @@ impl App {
     }
 
     /// The page in front, if it belongs to the project: “R/load.R open, with lines 3 to 9 selected”.
-    fn looking_at(&self, root: &str) -> Option<String> {
-        let doc = self.docs.iter().find(|d| Some(d.id) == self.active).filter(|d| d.machine.is_local())?;
-        let (_, name) = inside(&Machine::Local, root, doc.path.as_ref()?)?;
+    fn looking_at(&self, folder: &Folder) -> Option<String> {
+        let doc = self.docs.iter().find(|d| Some(d.id) == self.active).filter(|d| d.machine.same(&folder.machine))?;
+        let (_, name) = inside(&folder.machine, &folder.root, doc.path.as_ref()?)?;
         let line = |at: usize| doc.text.chars().take(at).filter(|c| *c == '\n').count() + 1;
         let (from, to) = (doc.cursor.start.min(doc.cursor.end), doc.cursor.start.max(doc.cursor.end));
         Some(match (line(from), line(to)) {
@@ -448,7 +460,12 @@ impl App {
         if self.agents.start.is_some() {
             for request in std::mem::take(&mut self.agents.outbox) {
                 match request {
-                    Request::Stop { task } => self.agents.workers.get_mut(&task).into_iter().for_each(Worker::stop),
+                    Request::Stop { task } => {
+                        self.agents.held.retain(|r| r.task() != task);
+                        self.agents.workers.get_mut(&task).into_iter().for_each(Worker::stop);
+                    }
+                    Request::Ask { task, agent, .. } if let Err(why) = self.may_work(task, agent) => self.stay_here(task, why),
+                    Request::Ask { task, .. } if self.needs_primer(ctx, task) => self.agents.held.push(request),
                     Request::Ask { task, agent, text, context, earlier, looking } => {
                         if let Err(why) = self.hand_over(ctx, task, agent, [earlier, context, looking, Some(text)]) {
                             self.stay_here(task, why);
@@ -467,33 +484,67 @@ impl App {
         }
     }
 
-    fn hand_over(&mut self, ctx: &Context, id: u64, agent: Agent, [earlier, context, looking, text]: [Option<Cleared<String>>; 4]) -> Result<(), String> {
-        let Some(task) = self.agents.task(id) else { return Ok(()) };
-        let (root, token) = (task.root.clone(), task.token.clone());
-        if !task.machine.is_local() {
-            return Err("Agents can only work in folders on this computer.".into());
-        }
+    /// Whether the user still wants this agent to work there.
+    fn may_work(&mut self, id: u64, agent: Agent) -> Result<(), String> {
+        let Some(root) = self.agents.task(id).map(|t| t.root.clone()) else { return Ok(()) };
         if !self.agents.connected.contains(&agent) {
             return Err(format!("You have switched {} off in this window. Choose Connect Agents… to change that.", agent.name()));
         }
         if !self.may_agents_use(&root) {
-            return Err(format!("You do not let agents use {}. You can change that in Memory Alpha.", name_of(&root)));
+            let place = if is_far(&root) { "with “Let Agents Use This Project: On or Off”" } else { "in Memory Alpha" };
+            return Err(format!("You do not let agents use {}. You can change that {place}.", name_of(&root)));
         }
+        Ok(())
+    }
+
+    /// Whoever starts to work somewhere first learns how. That is in files, which may be on a server, so reading them
+    /// is not for the window. Says whether the question has to wait for it.
+    fn needs_primer(&mut self, ctx: &Context, id: u64) -> bool {
         let known = self.agents.workers.contains_key(&id);
-        // Whoever starts to work here first learns how.
+        let Some(task) = self.agents.task(id).filter(|t| !known && t.primer.is_none()) else { return false };
+        if !std::mem::replace(&mut task.priming, true) {
+            let folder = task.folder.clone();
+            self.job(ctx, move || Event::Primed { task: id, primer: crate::guide::primer(&folder) });
+        }
+        true
+    }
+
+    pub fn finish_priming(&mut self, id: u64, primer: Result<(String, String), String>) {
+        let (ready, held) = std::mem::take(&mut self.agents.held).into_iter().partition(|r| r.task() == id);
+        self.agents.held = held;
+        let Some(task) = self.agents.task(id) else { return };
+        task.priming = false;
+        match primer {
+            Ok(primer) => {
+                task.primer = Some(primer);
+                self.agents.outbox.splice(..0, ready);
+            }
+            Err(why) if !ready.is_empty() => self.stay_here(id, format!("The project can't be read at the moment: {why}")),
+            Err(_) => {}
+        }
+    }
+
+    fn hand_over(&mut self, ctx: &Context, id: u64, agent: Agent, [earlier, context, looking, text]: [Option<Cleared<String>>; 4]) -> Result<(), String> {
+        let Some(task) = self.agents.task(id) else { return Ok(()) };
+        let (folder, token, learned) = (task.folder.clone(), task.token.clone(), task.primer.take());
+        let known = self.agents.workers.contains_key(&id);
         let mut primer = None;
         if !known {
-            let (from, text) = self.primer(&root);
-            let text = self.flow.text(&agent.place(), name_of(&root), vec![from.clone()], &text).map_err(|r| r.why)?;
+            let (from, text) = learned.unwrap_or_default();
+            let text = self.flow.text(&agent.place(), folder.name(), vec![from.clone()], &text).map_err(|r| r.why)?;
             primer = Some(text);
             if let Some(task) = self.agents.task(id) {
                 let first = !task.entries.iter().any(|e| matches!(e, Entry::Step(s) if s.starts_with("Knows ") && s.ends_with(&from)));
                 if first {
+                    if let Some(host) = folder.machine.host() {
+                        // The agent and this window are here, and only the project is there.
+                        task.entries.push(Entry::Step(format!("Works in {} on {host} through this window", folder.root)));
+                    }
                     task.entries.push(Entry::Step(format!("Knows {from}")));
                 }
             }
             let start = self.agents.start.take().ok_or("Agents are switched off.")?;
-            let worker = start(self, ctx, agent, &root, &token);
+            let worker = start(self, ctx, agent, &folder, &token);
             self.agents.start = Some(start);
             self.make_room();
             self.agents.workers.insert(id, worker?);
@@ -658,6 +709,8 @@ impl App {
                 self.answer(ctx, &letters, &Answer::Accepted);
                 if local {
                     self.noticed(ctx, &path);
+                } else {
+                    self.refresh(ctx);
                 }
                 self.tell(ctx, format!("Saved {name}"));
                 self.check_files(ctx);
@@ -709,16 +762,29 @@ fn earlier(entries: &[Entry], question: &str) -> Option<String> {
 
 /// Start the program that the user has installed.
 pub fn start(folder: PathBuf) -> Start {
-    Box::new(move |app, ctx, agent, root, token| {
+    Box::new(move |app, ctx, agent, place, token| {
         let computer = app.outside.computer.as_ref().ok_or("Chevron doesn't know where it is itself.")?;
         let name = agent.name();
         let program = computer.program(agent.client()).ok_or_else(|| format!("{name} was not found on this computer."))?;
         std::fs::create_dir_all(&folder).map_err(|e| format!("{name} has no place to start in: {e}"))?;
-        let others = computer.servers(agent.client());
-        let order = Order { agent, program: &program, desk: &folder, chevron: &computer.chevron, root, token, others: &others };
+        let door = (!place.is_local()).then(|| door(app, place, token)).transpose()?;
+        let (others, root) = (computer.servers(agent.client()), place.key());
+        let order = Order { agent, program: &program, desk: &folder, chevron: &computer.chevron, root: &root, token, others: &others };
         let again = ctx.clone();
-        Ok(Worker::start(order.command(), agent, order.tongue(), move || again.request_repaint()))
+        let mut worker = Worker::start(order.command(), agent, order.tongue(), move || again.request_repaint());
+        worker.door = door;
+        Ok(worker)
     })
+}
+
+/// Let the agent of a task reach a project on a server, through the connection that this window has.
+fn door(app: &App, place: &Folder, token: &str) -> Result<Door, String> {
+    let (place, by) = (place.clone(), token.to_owned());
+    let mailbox = app.outside.mailbox.clone().ok_or("Chevron's own folder was not found.")?;
+    let (flow, history) = (app.flow.clone(), app.past.history.clone());
+    let server = move || Server::new(Ok((place.clone(), mailbox.clone())), flow.clone(), Settings::load).with_history(history.clone()).for_task(Some(by.clone()));
+    let folder = crate::settings::doors().ok_or("Chevron's own folder was not found.")?;
+    Door::open(&folder, token, server).map_err(|e| format!("The agent has no way to reach this window: {e}"))
 }
 
 pub fn load(machine: &Machine, path: &str) -> Result<(Document, String), String> {

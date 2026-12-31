@@ -47,6 +47,7 @@ use crate::session::{Language, Session, Step};
 use crate::search::{self, Query, Search};
 use crate::settings::Settings;
 use crate::terminal::Terminal;
+use crate::transfer::{self, Arrived, Transfers, Upload};
 use crate::outside::Outside;
 use crate::overview::{Overview, Project};
 use crate::requests::{self, Requests};
@@ -100,6 +101,7 @@ pub struct App {
     pub servers: Servers,
     pub hubs: Hubs,
     pub repo: Repo,
+    pub transfers: Transfers,
     /// The task whose changes are on show in place of a document.
     pub review: Option<u64>,
     pub memory: Memory,
@@ -253,6 +255,12 @@ pub enum Dialog {
     Picture(Box<Picturing>),
     /// A repository is on its way.
     Copying,
+    /// What would go to a server, and where to.
+    Upload(Box<Upload>),
+    /// Files are on their way from or to a server.
+    Transfer,
+    /// They are there.
+    Arrived(Arrived),
     /// What a push would send, because some of it needs a yes.
     Push(Box<Outgoing>),
     /// The address of an empty repository for this project.
@@ -313,6 +321,10 @@ pub enum Pick {
     Team,
     /// The questions and rules for requests.
     Rules,
+    /// Files and folders for a server.
+    Upload,
+    /// Where something from a server should go.
+    Download,
 }
 
 pub enum Event {
@@ -363,10 +375,16 @@ pub enum Event {
     Mail(Vec<Letter>),
     /// A letter turned into a change. `base` is the text it was applied to.
     Opened { letter: Letter, path: String, base: Option<String>, change: Result<Box<Change>, String> },
+    /// The file that a letter is about could not be read at the moment, and why.
+    Unopened(Letter, String),
+    /// What an agent gets before the first question of a task, and which file that is from.
+    Primed { task: u64, primer: Result<(String, String), String> },
     /// What the checks say about proposals.
     Checked(checks::Happened),
     Links(Vec<Link>),
-    Board { root: String, version: u64, board: Board },
+    Board { root: String, version: u64, board: Result<Board, String> },
+    /// The page about an epic is there now, whether it is new or not. `line` is where to begin to write.
+    SpecMade { path: String, line: Option<usize>, trouble: Option<String> },
     /// The boards of these projects have different files now.
     BoardTouched(Vec<String>),
     /// The boards of all projects.
@@ -389,6 +407,7 @@ pub enum Event {
     Errand(errand::Happened),
     Server(server::Happened),
     Hub(hub::Happened),
+    Transfer(transfer::Happened),
     Git(Happened),
     Search(search::Happened),
     Guide(guide::Happened),
@@ -411,7 +430,7 @@ impl Event {
             Self::Places(_) | Self::Browsed { .. } | Self::Previewed { .. } | Self::Worked { .. } | Self::Team { .. } | Self::Past(_) | Self::WrittenDown(_) | Self::Mail(_)
                 | Self::Opened { .. } | Self::Checked(_) | Self::Links(_) | Self::Linked { .. } | Self::BoardTouched(_) | Self::Boards { .. } | Self::BoardsTouched | Self::RulesFound(_)
                 | Self::RulesChosen(_) | Self::RequestsRead(_) | Self::RequestsTouched | Self::Requested { .. } | Self::Delivered { .. } | Self::Moved(_)
-                | Self::Services(_) | Self::Keys(_) | Self::Errand(_) | Self::Server(_) | Self::Hub(_) | Self::Learned { .. } | Self::Projects(_) | Self::Searched { .. }
+                | Self::Services(_) | Self::Keys(_) | Self::Errand(_) | Self::Server(_) | Self::Hub(_) | Self::Transfer(_) | Self::Learned { .. } | Self::Projects(_) | Self::Searched { .. }
         )
     }
 }
@@ -471,6 +490,8 @@ commands! {
     ShowExplorer "Show or Hide Explorer" key(CTRL, Key::E);
     OpenFolder "Open Folder…" key(CTRL_SHIFT, Key::O);
     OpenServer "Open Folder on a Server…" None;
+    Upload "Upload Files…" None;
+    Download "Download…" None;
     OpenFile "Open File…" key(CTRL, Key::O);
     NewNote "New Note…" key(CTRL_SHIFT, Key::N);
     NewFile "New File" key(CTRL, Key::N);
@@ -530,6 +551,7 @@ commands! {
     WhatLeft "What Left This Computer…" None;
     ShowHistory "Show or Hide History" None;
     ConnectAgents "Connect Agents…" None;
+    AgentsHere "Let Agents Use This Project: On or Off" None;
     ConnectServers "Connect Servers…" None;
     ConnectGithub "Connect GitHub…" None;
     ShowIntegrations "Show or Hide Integrations" key(CTRL_SHIFT, Key::I);
@@ -599,6 +621,7 @@ impl App {
             servers: Servers::default(),
             hubs: Hubs::default(),
             repo: Repo::default(),
+            transfers: Transfers::default(),
             review: None,
             memory: Memory::default(),
             notes_folder: app_folder().join("Notes").to_string_lossy().into_owned(),
@@ -769,6 +792,9 @@ impl App {
             Event::WrittenDown(Err(e)) => self.fail(ctx, format!("Your decision counts, but it could not be added to the history: {e}")),
             Event::Mail(letters) => self.receive(ctx, letters),
             Event::Opened { letter, path, base, change } => self.finish_letter(ctx, letter, path, base, change),
+            Event::Unopened(letter, why) => self.keep_letter(ctx, letter, &why),
+            Event::Primed { task, primer } => self.finish_priming(task, primer),
+            Event::SpecMade { path, line, trouble } => self.finish_spec(ctx, path, line, trouble),
             Event::Board { root, version, board } => self.finish_board(ctx, root, version, board),
             Event::Git(what) => self.git_happened(ctx, what),
             Event::Search(what) => self.search_happened(ctx, what),
@@ -793,6 +819,7 @@ impl App {
             Event::Chain(what) => self.chain_happened(ctx, what),
             Event::Server(what) => self.server_happened(ctx, what),
             Event::Hub(what) => self.hub_happened(ctx, what),
+            Event::Transfer(what) => self.on_transfer(ctx, what),
             Event::BoardSaved(result) => self.finish_saving_board(ctx, result),
             Event::PlannerDone { task, letters } => self.finish_planner(ctx, task, letters),
             Event::Links(links) => {
@@ -853,6 +880,8 @@ impl App {
             }
             (Pick::Team, Some(path)) => self.use_team(ctx, path),
             (Pick::Rules, Some(path)) => self.consider_rules(ctx, path),
+            (Pick::Upload, Some(path)) => self.chose_upload(ctx, vec![path]),
+            (Pick::Download, path) => self.start_download(ctx, path),
             (Pick::Program(_), path) => self.finish_looking(path),
             (_, None) => {}
         }
@@ -946,6 +975,7 @@ impl App {
         }
         self.refresh(ctx);
         self.look_for_apps(ctx, false);
+        self.open_kept_letters(ctx);
         self.look_at_board(ctx);
         self.look_at_git(ctx);
         self.keep_files_listed(ctx);
@@ -1649,6 +1679,7 @@ impl App {
             }
             Command::BringProjects => self.offer_projects(ctx, None, None),
             Command::ConnectPlan => self.connect_plan(ctx),
+            Command::AgentsHere => self.toggle_agents_here(ctx),
             Command::UpdatePlans => self.update_plans(ctx, true),
             Command::SendChanges => self.offer_changes(ctx, None),
             Command::ShowGuide if self.guide.shown => self.back(),
@@ -1667,6 +1698,8 @@ impl App {
             }
             Command::Pull => self.pull(ctx),
             Command::Push => self.push(ctx),
+            Command::Upload => self.choose_upload(ctx, None),
+            Command::Download => self.download_shown(ctx),
             Command::NewTask => self.offer_card(ctx, Kind::Task),
             Command::PlanProject => self.offer_plan(ctx),
             Command::ShowMemory if self.memory.shown => self.back(),

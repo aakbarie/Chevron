@@ -16,6 +16,7 @@ use crate::chain::Chain;
 use crate::debug::Debugging;
 use crate::deploy::Deploy;
 use crate::document::{Document, file_name};
+use crate::folder::Folder;
 use crate::guide::Guide;
 use crate::help::Help;
 use crate::highlight::Cache;
@@ -286,6 +287,10 @@ impl App {
         self.docs.iter().chain(self.rooms.all.iter().flat_map(|r| &r.docs))
     }
 
+    pub fn all_boards(&self) -> impl Iterator<Item = &Planning> {
+        std::iter::once(&self.planning).chain(self.rooms.all.iter().map(|r| &r.planning))
+    }
+
     pub fn all_terminals(&self) -> impl Iterator<Item = &Terminal> {
         self.terminals.iter().chain(self.rooms.all.iter().flat_map(|r| &r.terminals))
     }
@@ -297,6 +302,15 @@ impl App {
     /// The project that is open at this folder.
     pub fn room_of(&self, machine: &Machine, root: &str) -> Option<u64> {
         let is = |w: &Option<Workspace>| w.as_ref().is_some_and(|w| w.machine.same(machine) && same_path(&w.root, root));
+        if is(&self.workspace) {
+            return Some(self.rooms.here);
+        }
+        self.rooms.all.iter().find(|r| is(&r.workspace)).map(|r| r.id)
+    }
+
+    /// The same for the name of a project, as tasks and letters have it.
+    pub fn room_at(&self, key: &str) -> Option<u64> {
+        let is = |w: &Option<Workspace>| w.as_ref().is_some_and(|w| Folder::from(w).is(key));
         if is(&self.workspace) {
             return Some(self.rooms.here);
         }
@@ -618,10 +632,9 @@ impl App {
         }
     }
 
-    /// Look at every board that is open, for as long as its project is.
     pub fn watch_open_boards(&self) {
-        let roots = self.rooms.all.iter().map(|r| &r.planning.root).chain([&self.planning.root]);
-        *self.planning.watched.lock().unwrap() = roots.filter(|r| !r.is_empty()).cloned().collect();
+        let folders = self.rooms.all.iter().map(|r| &r.planning.folder).chain([&self.planning.folder]);
+        self.watch_these(folders.filter(|f| !f.root.is_empty()).cloned().collect());
     }
 
     /// These boards have changed on disk.
@@ -638,10 +651,13 @@ impl App {
         for id in ids {
             self.within(id, |app| {
                 if app.host() == Some(host) {
+                    // That looks at Git as well.
                     app.check_files(ctx);
+                    app.look_at_board(ctx);
                 }
             });
         }
+        self.open_kept_letters(ctx);
     }
 
     /// Do something in each of them, also in those that nobody has looked at yet.
@@ -748,7 +764,7 @@ impl App {
         let about = self.rooms.all.iter().find(|r| r.id == id).map(|r| &r.about);
         let behind = about.and_then(|a| a.behind);
         let tasks = || self.agents.tasks.iter().filter(|t| parts.workspace.is_some_and(|w| t.is_in(w)));
-        let plans = parts.workspace.is_some_and(|w| w.machine.is_local() && self.planning.plans.iter().any(|p| same_path(&p.letter.root, &w.root)));
+        let plans = parts.workspace.map(Folder::from).is_some_and(|f| self.planning.plans.iter().any(|p| f.is(&p.letter.root)));
         if parts.asks || plans || tasks().any(|t| t.asks || t.waiting() > 0) || parts.sessions.iter().any(Session::waits) || parts.terminals.iter().any(|t| t.rang) {
             return Doing::Waits;
         }

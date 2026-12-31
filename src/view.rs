@@ -47,6 +47,7 @@ use crate::table_view;
 use crate::session::Language;
 use crate::team::{Sharing, together};
 use crate::theme::{self, Icon, Kind, Look, button, describe, icon_button};
+use crate::transfer_view;
 
 /// Height of the row along the top, shared by all three columns.
 pub const TOP: f32 = 48.0;
@@ -60,7 +61,7 @@ fn stay(app: &mut App, ctx: &Context) -> bool {
     if app.may_quit || !ctx.input(|i| i.viewport().close_requested()) {
         return false;
     }
-    if app.working > 0 {
+    if app.working > 0 || app.transfers.running.is_some() {
         app.leaving = true;
         app.tell(ctx, "Files are still being copied. The window closes as soon as that is done.");
     } else if !app.may_end && app.all_terminals().any(|t| t.is_working()) {
@@ -111,13 +112,8 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     }
     let dropped = ctx.input(|i| i.raw.dropped_files.clone());
     // Whoever is choosing a file finishes that first.
-    for file in if app.picker.is_none() { dropped } else { Vec::new() } {
-        let path = file.path().to_string_lossy().into_owned();
-        if file.path().is_dir() {
-            app.open_folder(&ctx, path);
-        } else {
-            app.open_here(&ctx, path);
-        }
+    if app.picker.is_none() && !dropped.is_empty() {
+        app.take_dropped(&ctx, dropped.iter().map(|f| f.path().to_string_lossy().into_owned()).collect());
     }
 
     let look = theme::look(&ctx);
@@ -633,6 +629,12 @@ fn status(app: &mut App, ui: &mut Ui) {
         if shown && app.active.is_some() {
             help_view::status(app, &mut right, look);
         }
+        if let Some(text) = transfer_view::in_short(app) {
+            ctx.request_repaint_after_secs(0.2);
+            if quiet(&mut right, look, &text).clicked() && app.dialog.is_none() {
+                app.dialog = Some(Dialog::Transfer);
+            }
+        }
         let rest = Rect::from_min_max(area.min, pos2(right.min_rect().left() - 12.0, area.bottom()));
         if let Some(n) = &app.notice {
             let colour = if n.error { look.danger } else { look.soft };
@@ -711,12 +713,17 @@ fn files(app: &mut App, ui: &mut Ui) {
     let panel = Panel::left("files").default_size(248.0).size_range(180.0..=480.0).show_separator_line(false);
     panel.frame(Frame::NONE.fill(look.side)).show(ui, |ui| {
         let Some(root) = app.workspace.as_ref().map(|w| w.root.clone()) else { return };
+        let is_far = app.host().is_some();
         let mut create = |ui: &mut Ui, parent: &str| {
             for (folder, label) in [(false, "New File…"), (true, "New Folder…")] {
                 if ui.button(label).clicked() {
                     let parent = parent.to_owned();
                     actions.push(Box::new(move |app, _| app.dialog = Some(Dialog::Create { parent, folder, name: String::new() })));
                 }
+            }
+            if is_far && ui.button("Upload Files…").clicked() {
+                let parent = parent.to_owned();
+                actions.push(Box::new(move |app, ctx| app.choose_upload(ctx, Some(parent))));
             }
         };
 
@@ -843,6 +850,10 @@ fn files(app: &mut App, ui: &mut Ui) {
                     context_menu(&response, |ui| {
                         if row.dir {
                             create(ui, &row.path);
+                        }
+                        if is_far && ui.button("Download…").clicked() {
+                            let (path, dir) = (row.path.clone(), row.dir);
+                            show.push(Box::new(move |app, ctx| app.choose_download(ctx, &path, dir)));
                         }
                         if ui.button("Copy Path").clicked() {
                             ui.ctx().copy_text(row.path.clone());
@@ -1020,7 +1031,7 @@ fn detail(app: &App, doc: &Document) -> String {
     let company = doc.path.as_ref().filter(|_| doc.machine.is_local()).and_then(|p| app.company(p));
     let company = company.map_or(String::new(), |c| format!("  ·  {c}"));
     let kind = if doc.is_notebook() { "Notebook".into() } else { app.syntaxes.language(&ext) };
-    if let Some(epic) = doc.path.as_ref().filter(|_| doc.machine.is_local()).and_then(|p| app.epic_of(p)) {
+    if let Some(epic) = doc.path.as_ref().filter(|_| doc.machine.same(&app.planning.folder.machine)).and_then(|p| app.epic_of(p)) {
         let long = crate::spec::written(&doc.text).is_some_and(|t| t.len() > crate::spec::LONGEST);
         let who = if long { "Too long for one page: agents get the beginning with every task" } else { "Agents get it with every task" };
         return format!("Specification of {} {}  ·  {size}{edited}  ·  {who}", epic.key, epic.title);
@@ -1231,7 +1242,7 @@ fn dialog(app: &mut App, ctx: &Context) {
     let frame = Frame::NONE.fill(look.card).stroke(Stroke::new(1.0, look.line)).corner_radius(16.0).inner_margin(24.0).shadow(shadow);
     let dimmed = Color32::from_black_alpha(if ctx.theme() == egui::Theme::Dark { 130 } else { 60 });
     let response = Modal::new(Id::unique("dialog")).frame(frame).backdrop_color(dimmed).show(ctx, |ui| {
-        let width = if matches!(dialog, Dialog::Project(_) | Dialog::Share(_) | Dialog::Deploy | Dialog::Left(_) | Dialog::Agents | Dialog::Servers | Dialog::Github(_) | Dialog::AskWho { .. } | Dialog::Wish(_) | Dialog::Card(_) | Dialog::Push(_) | Dialog::Adding(_) | Dialog::Sending(_) | Dialog::Integration(_) | Dialog::Packing(_) | Dialog::Picture(_) | Dialog::CodeHelp { .. }) { 560.0f32 } else { 440.0 };
+        let width = if matches!(dialog, Dialog::Project(_) | Dialog::Share(_) | Dialog::Deploy | Dialog::Left(_) | Dialog::Agents | Dialog::Servers | Dialog::Github(_) | Dialog::AskWho { .. } | Dialog::Wish(_) | Dialog::Card(_) | Dialog::Push(_) | Dialog::Upload(_) | Dialog::Adding(_) | Dialog::Sending(_) | Dialog::Integration(_) | Dialog::Packing(_) | Dialog::Picture(_) | Dialog::CodeHelp { .. }) { 560.0f32 } else { 440.0 };
         ui.set_width(width.min(ctx.content_rect().width() - 80.0).max(0.0));
         let heading = |ui: &mut Ui, title: &str, text: &str| {
             ui.label(RichText::new(title).font(theme::strong(17.0)));
@@ -1437,6 +1448,21 @@ fn dialog(app: &mut App, ctx: &Context) {
                 Reaction::Do(act) => action = Some(act),
             },
             Dialog::Copying => match git_view::copying(app, ui, look) {
+                Reaction::Nothing => {}
+                Reaction::Close => cancel = true,
+                Reaction::Do(act) => action = Some(act),
+            },
+            Dialog::Upload(upload) => match transfer_view::upload(ui, look, upload) {
+                Reaction::Nothing => {}
+                Reaction::Close => cancel = true,
+                Reaction::Do(act) => action = Some(act),
+            },
+            Dialog::Transfer => match transfer_view::moving(app, ui, look) {
+                Reaction::Nothing => {}
+                Reaction::Close => cancel = true,
+                Reaction::Do(act) => action = Some(act),
+            },
+            Dialog::Arrived(arrived) => match transfer_view::arrived(ui, look, arrived) {
                 Reaction::Nothing => {}
                 Reaction::Close => cancel = true,
                 Reaction::Do(act) => action = Some(act),

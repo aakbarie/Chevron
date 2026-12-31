@@ -8,7 +8,6 @@
 //! version it is in and who sent it. Before that, a client introduced itself once with `initialize`.
 
 use std::collections::BTreeSet;
-use std::fs;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,9 +20,8 @@ use serde_json::{Value, json};
 use crate::agent::inside;
 use crate::board::{self, Board, Idea, Item, State};
 use crate::delivery;
-use crate::explorer::name_of;
+use crate::folder::Folder;
 use crate::guide;
-use crate::machine::Machine;
 use crate::history::History;
 use crate::maps;
 use crate::mail::{Answer, Letter, Mailbox, What};
@@ -36,7 +34,6 @@ const MODERN: &str = "2026-07-28";
 /// Versions with the handshake, the newest first.
 const LEGACY: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-const MAX_FILES: usize = 20_000;
 /// Longer files are not searched.
 const MAX_TEXT: u64 = 1024 * 1024;
 const LINES: usize = 600;
@@ -50,6 +47,8 @@ const MAX_WAITING: usize = 200;
 const FRESH: Duration = Duration::from_secs(30);
 
 pub struct Server {
+    /// Where the project is, and what everything else calls it.
+    place: Folder,
     root: String,
     /// The token of the task in the window that the agent works for.
     by: Option<String>,
@@ -114,12 +113,12 @@ impl Server {
         self
     }
 
-    pub fn new(project: Result<(String, Mailbox), String>, flow: Flow, settings: impl Fn() -> Settings + Send + Sync + 'static) -> Self {
-        let (root, mailbox, trouble) = match project {
-            Ok((root, mailbox)) => (root, mailbox, None),
-            Err(why) => (String::new(), Mailbox { folder: PathBuf::new() }, Some(why)),
+    pub fn new(project: Result<(Folder, Mailbox), String>, flow: Flow, settings: impl Fn() -> Settings + Send + Sync + 'static) -> Self {
+        let (place, mailbox, trouble) = match project {
+            Ok((place, mailbox)) => (place, mailbox, None),
+            Err(why) => (Folder::default(), Mailbox { folder: PathBuf::new() }, Some(why)),
         };
-        Self { root, by: None, trouble, flow, mailbox, history: None, settings: Box::new(settings), index: Mutex::new(None), skips: Skips::default(), client: Mutex::new("An agent".into()), closed: AtomicBool::new(false) }
+        Self { root: place.key(), place, by: None, trouble, flow, mailbox, history: None, settings: Box::new(settings), index: Mutex::new(None), skips: Skips::default(), client: Mutex::new("An agent".into()), closed: AtomicBool::new(false) }
     }
 
     /// Work for a task in the window. What the agent proposes belongs to it.
@@ -247,7 +246,7 @@ impl Server {
     }
 
     fn name(&self) -> &str {
-        name_of(&self.root)
+        self.place.name()
     }
 
     // ---- Tools
@@ -290,13 +289,21 @@ impl Server {
 
     /// The name of a file as the project knows it. Nothing outside the project has one, not even through a link.
     fn file(&self, given: &Value) -> Result<String, String> {
-        file_in(&self.root, text(given, "path")?)
+        file_in(&self.place, text(given, "path")?)
     }
 
     /// The text of a file, including what this agent has proposed and the user has not decided about yet.
     fn whole(&self, to: &To, name: &str) -> Option<String> {
-        let mut text = dataflow::written(&Path::new(&self.root).join(name));
-        for letter in self.mailbox.of(&to.name, self.by.as_deref(), &self.root) {
+        self.with_proposals(&self.mine(to), name, self.place.written(name))
+    }
+
+    /// What this agent has proposed here.
+    fn mine(&self, to: &To) -> Vec<Letter> {
+        self.mailbox.of(&to.name, self.by.as_deref(), &self.root)
+    }
+
+    fn with_proposals(&self, letters: &[Letter], name: &str, mut text: Option<String>) -> Option<String> {
+        for letter in letters {
             if letter.answer == Answer::Waiting && letter.what.file() == Some(name) {
                 text = apply(&self.flow, text.as_deref(), &letter.what).ok().or(text);
             }
@@ -304,27 +311,11 @@ impl Server {
         text
     }
 
-    fn files(&self) -> Vec<String> {
-        const SKIPPED: [&str; 12] = [".git", ".svn", ".chevron", "node_modules", "target", "__pycache__", "venv", ".venv", "renv", "packrat", ".Rproj.user", ".ipynb_checkpoints"];
-        let walk = ignore::WalkBuilder::new(&self.root)
-            .hidden(false)
-            .require_git(false)
-            .parents(false)
-            .git_global(false)
-            .filter_entry(|e| !SKIPPED.contains(&&*e.file_name().to_string_lossy()))
-            .build();
-        let files = walk.flatten().filter(|e| e.file_type().is_some_and(|t| t.is_file()));
-        let names = files.filter_map(|e| Machine::Local.relative(&self.root, &e.path().to_string_lossy()));
-        let mut out: Vec<String> = names.take(MAX_FILES).collect();
-        out.sort();
-        out
-    }
-
     fn list_files(&self, to: &To, given: &Value) -> Said {
         let folder = given["folder"].as_str().unwrap_or("").replace('\\', "/");
         let folder = folder.trim_matches('/').trim_start_matches("./");
         let below = |name: &String| folder.is_empty() || folder == "." || name.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/'));
-        let all: Vec<String> = self.files().into_iter().filter(below).collect();
+        let all: Vec<String> = self.place.names()?.into_iter().filter(below).collect();
         if all.is_empty() {
             return Ok(vec!["There are no files here, apart from those that .gitignore leaves out.".into()]);
         }
@@ -386,35 +377,60 @@ impl Server {
             return Err("Say what to look for in `text`.".into());
         }
         let (mut out, mut found, mut names) = (String::new(), 0, BTreeSet::new());
-        let (all, known, letters) = (self.files(), self.skips.of(&self.root), Wanted::text(&wanted));
-        // What an agent has proposed is not in the file yet.
-        let waiting = self.mailbox.of(&to.name, self.by.as_deref(), &self.root);
-        let proposed: Vec<&str> = waiting.iter().filter(|l| l.answer == Answer::Waiting).filter_map(|l| l.what.file()).collect();
-        let (mut learned, mut seen) = (Vec::new(), Seen::default());
-        for name in &all {
-            let path = Path::new(&self.root).join(name);
-            let Some(meta) = path.metadata().ok().filter(|m| m.len() <= MAX_TEXT && matches!(dataflow::sort(name), Sort::Code | Sort::Notebook)) else { continue };
-            let version = Version::of(&meta).filter(|_| !proposed.contains(&name.as_str()));
-            let before = version.and_then(|v| known.get(name).filter(|k| k.is(v)));
-            if before.zip(version).is_some_and(|(k, v)| k.rules_out(v, &letters)) {
-                continue;
-            }
-            let whole = self.whole(to, name);
-            let small = whole.as_ref().map(|w| w.to_lowercase());
-            if before.is_none() {
-                learned.extend(version.and_then(|v| Known::new(v, small.as_deref(), &mut seen)).map(|k| (name.clone(), k)));
-            }
-            // This is only faster. What counts is what the agent may see.
-            let Some(whole) = whole.filter(|_| small.is_some_and(|s| s.contains(&wanted))) else { continue };
-            for (i, line) in self.flow.clean(&whole).text.lines().enumerate().filter(|(_, l)| l.to_lowercase().contains(&wanted)) {
+        let mut look = |name: &str, whole: &str| {
+            for (i, line) in self.flow.clean(whole).text.lines().enumerate().filter(|(_, l)| l.to_lowercase().contains(&wanted)) {
                 found += 1;
                 if found <= MAX_MATCHES {
                     out += &format!("{name}:{}: {}\n", i + 1, line.trim().chars().take(300).collect::<String>());
-                    names.insert(name.clone());
+                    names.insert(name.to_owned());
+                }
+            }
+        };
+        let is_searched = |name: &str| matches!(dataflow::sort(name), Sort::Code | Sort::Notebook);
+        // What an agent has proposed is not in the file yet.
+        let waiting: Vec<Letter> = self.mine(to).into_iter().filter(|l| l.answer == Answer::Waiting).collect();
+        let proposed: Vec<&str> = waiting.iter().filter_map(|l| l.what.file()).collect();
+        let near = self.place.is_local();
+        // A server says which files have it, and only those come here.
+        let mut all = if near { self.place.names()? } else { self.place.candidates(&wanted)? };
+        all.extend(proposed.iter().map(|p| (*p).to_owned()));
+        all.retain(|n| near || is_searched(n));
+        all.sort();
+        all.dedup();
+        if near {
+            let (known, letters) = (self.skips.of(&self.root), Wanted::text(&wanted));
+            let (mut learned, mut seen) = (Vec::new(), Seen::default());
+            for name in &all {
+                let path = Path::new(&self.root).join(name);
+                let (meta, new) = (path.metadata().ok(), proposed.contains(&name.as_str()));
+                if !is_searched(name) || meta.as_ref().map_or(!new, |m| m.len() > MAX_TEXT) {
+                    continue;
+                }
+                let version = meta.as_ref().and_then(Version::of).filter(|_| !new);
+                let before = version.and_then(|v| known.get(name).filter(|k| k.is(v)));
+                if before.zip(version).is_some_and(|(k, v)| k.rules_out(v, &letters)) {
+                    continue;
+                }
+                let whole = self.with_proposals(&waiting, name, self.place.written(name));
+                let small = whole.as_ref().map(|w| w.to_lowercase());
+                if before.is_none() {
+                    learned.extend(version.and_then(|v| Known::new(v, small.as_deref(), &mut seen)).map(|k| (name.clone(), k)));
+                }
+                // This is only faster. What counts is what the agent may see.
+                if let Some(whole) = whole.filter(|_| small.is_some_and(|s| s.contains(&wanted))) {
+                    look(name, &whole);
+                }
+            }
+            self.skips.learn(&self.root, &all, learned);
+        } else {
+            let texts = self.place.read_all(&all)?;
+            for name in &all {
+                let text = texts.get(name).and_then(|(_, bytes)| dataflow::written_in(name, bytes));
+                if let Some(whole) = self.with_proposals(&waiting, name, text) {
+                    look(name, &whole);
                 }
             }
         }
-        self.skips.learn(&self.root, &all, learned);
         if found == 0 {
             return Ok(vec!["Nothing was found. Data files are not searched.".into()]);
         }
@@ -480,7 +496,7 @@ impl Server {
 
     fn propose_file(&self, to: &To, given: &Value) -> Said {
         let name = self.file(given)?;
-        let there = may_propose(&self.flow, to, &self.root, &name)?;
+        let there = may_propose(&self.flow, to, &self.place, &name)?;
         let whole = self.whole(to, &name);
         if there && whole.is_none() {
             return Err(format!("{name} is not a text."));
@@ -505,12 +521,12 @@ impl Server {
 
     // ---- The board
 
-    fn board(&self) -> Board {
-        Board::load(&self.root, &Board::default())
+    fn board(&self) -> Result<Board, String> {
+        Board::look(&self.place, &Board::default())
     }
 
     fn brief(&self, to: &To, item: &Item) -> Said {
-        let mut text = self.board().brief(item);
+        let mut text = self.board()?.brief(item);
         if let Some(before) = self.history.as_ref().and_then(|h| h.for_agents(&self.root, &item.key)) {
             text += &before;
         }
@@ -518,7 +534,7 @@ impl Server {
     }
 
     fn read_board(&self, to: &To, given: &Value) -> Said {
-        let board = self.board();
+        let board = self.board()?;
         if let Some(key) = given["item"].as_str() {
             return self.brief(to, board.get(key).ok_or(format!("{key} is not on the board."))?);
         }
@@ -536,7 +552,7 @@ impl Server {
 
     fn propose_plan(&self, to: &To, given: &Value) -> Said {
         let ideas: Vec<Idea> = serde_json::from_value(given["items"].clone()).map_err(|e| format!("`items` is not right: {e}"))?;
-        if let Some(why) = board::problem(&self.board(), &ideas) {
+        if let Some(why) = board::problem(&self.board()?, &ideas) {
             return Err(why);
         }
         let mut said = self.post(to, given, What::Plan { ideas })?;
@@ -547,7 +563,7 @@ impl Server {
     }
 
     fn take_task(&self, to: &To, given: &Value) -> Said {
-        let item = board::take(&self.root, text(given, "task")?, &to.name, &(self.settings)().mine())?;
+        let item = board::take(&self.place, text(given, "task")?, &to.name, &(self.settings)().mine())?;
         let mut out = self.brief(to, &item)?;
         out.push(format!("{} is yours now. Name it in `task` when you propose changes. Say how it goes with update_task, and set the status to review when everything under “Done when” is true. README.md and docs/user-guide.md have to be right by then, too: check_guide helps with that.", item.key));
         Ok(out)
@@ -565,7 +581,7 @@ impl Server {
         let numbers = given["points_done"].as_array().cloned().unwrap_or_default();
         let points: Option<Vec<usize>> = numbers.iter().map(|n| n.as_u64().map(|n| n as usize)).collect();
         let note: String = text(given, "note")?.chars().take(2_000).collect();
-        let item = board::report(&self.root, text(given, "task")?, &to.name, &note, &points.ok_or("`points_done` has to be a list of numbers.")?, state)?;
+        let item = board::report(&self.place, text(given, "task")?, &to.name, &note, &points.ok_or("`points_done` has to be a list of numbers.")?, state)?;
         Ok(vec![match item.state {
             State::Review => format!("{} waits for the user now. Their comments will be in its log.", item.key),
             State::ToDo => format!("{} is free again.", item.key),
@@ -576,7 +592,7 @@ impl Server {
     /// The task that a proposal is for, if it names one.
     fn task(&self, given: &Value) -> Result<Option<String>, String> {
         let Some(key) = given["task"].as_str().filter(|k| !k.is_empty()) else { return Ok(None) };
-        board::title(&self.root, key).map(|_| Some(key.to_owned())).ok_or(format!("{key} is not on the board."))
+        board::title(&self.place, key).map(|_| Some(key.to_owned())).ok_or(format!("{key} is not on the board."))
     }
 
     fn post(&self, to: &To, given: &Value, what: What) -> Said {
@@ -592,13 +608,13 @@ impl Server {
 
     /// What is wrong with the README and the guide, as this agent wants them to be, and how both should be.
     fn check_guide(&self, to: &To) -> Said {
-        let lines = guide::check(&self.root, |name| self.whole(to, name)).lines();
+        let lines = guide::check(&self.place, |name| self.whole(to, name)).lines();
         let found = if lines.is_empty() {
             "Nothing is missing or broken in README.md and docs/user-guide.md. Whether they still say what is true, only a comparison with the code can tell.".to_owned()
         } else {
             format!("What Chevron found, with your own proposals in place:\n\n{}", lines.iter().map(|l| format!("- {l}\n")).collect::<String>())
         };
-        let (from, rules) = guide::instructions(&self.root);
+        let (from, rules) = guide::instructions(&self.place);
         let rules = format!("{}\n\n{rules}", from.map_or("How to do it:".to_owned(), |f| format!("How to do it, from {f}:")));
         Ok(vec![self.send(to, vec!["Remarks about the README and the guide".into()], &found)?, self.send(to, vec![from.unwrap_or("How to write a guide").into()], &rules)?])
     }
@@ -651,19 +667,17 @@ impl Server {
 
 /// A proposal applied to a text. `None` stands for a file that does not exist.
 /// The name of a file inside a project, as agents may use it.
-pub fn file_in(root: &str, asked: &str) -> Result<String, String> {
+pub fn file_in(at: impl Into<Folder>, asked: &str) -> Result<String, String> {
+    let at = at.into();
     let outside = || format!("{asked} is not inside this project.");
-    let (full, name) = inside(&Machine::Local, root, asked).ok_or_else(outside)?;
+    // An agent on Windows may write paths for a server in its own way.
+    let path = if at.is_local() { asked.to_owned() } else { asked.replace('\\', "/") };
+    let (_, name) = inside(&at.machine, &at.root, &path).ok_or_else(outside)?;
     if name.split('/').any(|part| part.eq_ignore_ascii_case(".git")) {
         return Err("What is in .git belongs to Git. It may hold passwords, and changes there can run programs.".into());
     }
-    let real_root = fs::canonicalize(root).map_err(|e| e.to_string())?;
     // Whatever is there already decides, as a new file may need new folders.
-    let there = Path::new(&full).ancestors().find_map(|p| fs::canonicalize(p).ok());
-    if !there.is_some_and(|p| p.starts_with(real_root)) {
-        return Err(outside());
-    }
-    Ok(name)
+    if at.holds(&name)? { Ok(name) } else { Err(outside()) }
 }
 
 /// What the business owner agreed to is not for an agent to change, and a user should not have to notice that it tries.
@@ -675,16 +689,17 @@ fn may_change(name: &str) -> Result<(), String> {
 }
 
 /// Whether an agent may propose a whole file with this name. Returns whether there is one already.
-pub fn may_propose(flow: &Flow, to: &To, root: &str, name: &str) -> Result<bool, String> {
+pub fn may_propose(flow: &Flow, to: &To, at: impl Into<Folder>, name: &str) -> Result<bool, String> {
     may_change(name)?;
-    let there = Path::new(root).join(name).exists();
+    let at = at.into();
+    let there = at.has(name);
     if !there && !crate::agent::hidden(name).is_empty() {
         return Err("The name of a new file can't have characters that don't show.".into());
     }
     match dataflow::sort(name) {
         Sort::Notebook if there => return Err("Notebooks can be read here, but not changed.".into()),
         Sort::Secret => return Err("Files for passwords and keys are for the user to make.".into()),
-        _ if there => flow.may(to, name_of(root), name).map_err(|r| r.why)?,
+        _ if there => flow.may(to, at.name(), name).map_err(|r| r.why)?,
         _ => {}
     }
     Ok(there)
@@ -816,8 +831,11 @@ fn tools() -> Value {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
-    use crate::machine::tests::TempDir;
+    use crate::machine::Machine;
+    use crate::machine::tests::{TempDir, machines};
 
     #[test]
     fn a_kept_key_never_reaches_an_agent() {
@@ -846,6 +864,11 @@ mod tests {
 
     impl Desk {
         fn new() -> Self {
+            Self::on(&Machine::Local)
+        }
+
+        /// The same with the project on another machine.
+        fn on(machine: &Machine) -> Self {
             let dir = TempDir::new();
             for (name, text) in [
                 ("Flu/scripts/load.R", LOAD),
@@ -871,7 +894,8 @@ mod tests {
             settings.closed = vec![at("Clinic")];
             let settings = Arc::new(Mutex::new(settings));
             let now = settings.clone();
-            let server = Server::new(Ok((at("Flu"), Mailbox { folder: dir.0.join("Agents") })), Flow::default(), move || now.lock().unwrap().clone());
+            let flu = Folder::new(machine.clone(), machine.join(&dir.on(machine), "Flu"));
+            let server = Server::new(Ok((flu, Mailbox { folder: dir.0.join("Agents") })), Flow::default(), move || now.lock().unwrap().clone());
             Self { dir, server, settings }
         }
 
@@ -909,6 +933,67 @@ mod tests {
             "io.modelcontextprotocol/clientInfo": { "name": "codex-mcp-client", "version": "1" },
         });
         json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+    }
+
+    #[test]
+    fn a_project_on_a_server_is_the_same_for_an_agent() {
+        let all: Vec<Desk> = machines().iter().map(Desk::on).collect();
+        let [here, there] = &all[..] else { return };
+        assert!(there.server.root.starts_with("ssh://test/") && there.server.root.ends_with("/Flu"), "{}", there.server.root);
+        let task = "---\nkind: task\nstate: to do\n---\n\n# Plot them\n\n## Done when\n\n- [ ] It has a title\n";
+        for desk in &all {
+            for (name, text) in [("Flu/board/F-1.md", task), ("Flu/AGENTS.md", "# Rules\n\nWrite docs/user-guide.md in Dutch.\n"), ("Flu/scripts/naïve plot.R", "plot(\"é\")\n")] {
+                fs::create_dir_all(desk.dir.0.join(name).parent().unwrap()).unwrap();
+                fs::write(desk.dir.0.join(name), text).unwrap();
+            }
+        }
+        let path = |path: &str| json!({ "path": path });
+        for (tool, given) in [
+            ("list_files", json!({})),
+            ("list_files", json!({ "folder": "scripts" })),
+            ("list_files", json!({ "folder": "gone" })),
+            ("read_file", path("scripts/load.R")),
+            ("read_file", path("scripts/naïve plot.R")),
+            ("read_file", path("look.ipynb")),
+            ("read_file", path("data/visits.csv")),
+            ("read_file", path(".env")),
+            ("read_file", path(".git/config")),
+            ("read_file", path("../Clinic/visits.R")),
+            ("read_file", path("gone.R")),
+            ("search_files", json!({ "text": "PLOT" })),
+            ("search_files", json!({ "text": "hunter2" })),
+            ("search_files", json!({ "text": "abcdefgh" })),
+            ("search_files", json!({ "text": "$(echo plot)" })),
+            ("search_memory", json!({ "question": "duplicate stations" })),
+            ("read_board", json!({})),
+            ("read_board", json!({ "item": "F-1" })),
+            ("take_task", json!({ "task": "F-1" })),
+            ("propose_edit", json!({ "path": "scripts/load.R", "old_text": "plot(1)", "new_text": "plot(2)", "why": "Test", "task": "F-1" })),
+            ("propose_file", json!({ "path": "new/a.R", "text": "plot(3)\n", "why": "Test" })),
+            ("propose_file", json!({ "path": "data/visits.csv", "text": "1\n", "why": "Test" })),
+            ("search_files", json!({ "text": "plot(" })),
+            ("read_file", path("scripts/load.R")),
+            ("update_task", json!({ "task": "F-1", "note": "Half of it", "points_done": [1] })),
+            ("read_board", json!({})),
+            ("propose_plan", json!({ "why": "Test", "items": [{ "kind": "task", "title": "Next" }] })),
+            ("check_guide", json!({})),
+            ("check_proposals", json!({})),
+        ] {
+            // The minute may be over between the two.
+            let said = [here, there].map(|desk| format!("{:?}", desk.tool(tool, given.clone())).split(' ').filter(|w| w.len() != 5 || w.as_bytes()[2] != b':').collect::<Vec<_>>().join(" "));
+            assert_eq!(said[0], said[1], "{tool} {given}");
+            assert!(!said[0].contains("There is no tool"), "{tool}");
+        }
+        assert_eq!(there.tool("read_file", path("scripts\\load.R")), there.tool("read_file", path("scripts/load.R")), "an agent on Windows writes it like this");
+        let board = [here, there].map(|desk| fs::read_to_string(desk.dir.0.join("Flu/board/F-1.md")).unwrap());
+        assert!(board[1].contains("[x] It has a title") && board[1].contains("Half of it"), "{}", board[1]);
+        assert_eq!(there.letters().len(), 3);
+        assert!(there.letters().iter().all(|l| l.root == there.server.root));
+        // The user takes it back.
+        there.settings.lock().unwrap().closed.push(there.server.root.clone());
+        for tool in ["list_files", "read_board", "check_guide"] {
+            assert!(there.tool(tool, json!({})).is_err(), "{tool}");
+        }
     }
 
     #[test]

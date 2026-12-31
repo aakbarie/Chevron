@@ -250,6 +250,12 @@ impl Settings {
         self.program(language, folder).or_else(|| self.programs.iter().filter(|p| p.language == language).find(here).map(|p| p.path.clone()))
     }
 
+    /// The one that was used last on this computer, for any folder.
+    pub fn program_here(&self, language: Language) -> Option<String> {
+        let here = |p: &&Program| p.language == language && std::path::Path::new(&p.folder).is_absolute();
+        self.programs.iter().find(here).map(|p| p.path.clone())
+    }
+
     pub fn use_program(&mut self, language: Language, folder: &str, path: &str) {
         self.programs.retain(|p| p.language != language || p.folder != folder);
         self.programs.insert(0, Program { language, folder: folder.into(), path: path.into() });
@@ -289,6 +295,11 @@ pub fn flow() -> Flow {
 /// Where proposals of agents outside the window arrive.
 pub fn mailbox() -> Option<Mailbox> {
     folder().map(|f| Mailbox { folder: f.join("Agents") })
+}
+
+/// Where the window says how agents reach it, for projects on servers.
+pub fn doors() -> Option<PathBuf> {
+    folder().map(|f| f.join("Window"))
 }
 
 /// Where it is written down what agents proposed and what the user decided.

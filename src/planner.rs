@@ -69,10 +69,7 @@ fn request(wish: &Wish, item: Option<&Item>) -> String {
 impl App {
     /// Ask for a plan. It appears on the board, and nothing is added before the user says so.
     pub fn plan_with_agent(&mut self, ctx: &Context, wish: Wish) {
-        if !self.is_here(ctx, "There are boards") {
-            return;
-        }
-        let Some(root) = self.local_root() else {
+        let Some(root) = self.folder_here().map(|f| f.root) else {
             return self.tell(ctx, "Open a project first. Its board comes with it.");
         };
         let Some(agent) = self.agent_at_hand() else {

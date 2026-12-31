@@ -4,14 +4,13 @@
 //! the same time. So a change is always made to the latest version of one file, and never to a stale copy.
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use chrono::{Local, NaiveDate};
 use serde::{Deserialize, Serialize};
 
-use crate::machine::{Expect, Fault, Machine};
+use crate::folder::Folder;
+use crate::machine::{Expect, Fault, Stamp};
 use crate::source::{self, Source};
 use crate::spec;
 
@@ -259,8 +258,6 @@ pub fn letters_for(project: &str) -> String {
     if letters.is_empty() { "P".into() } else { letters }
 }
 
-type Mark = (Option<SystemTime>, u64);
-
 #[derive(Clone, Default, Debug)]
 pub struct Board {
     /// In the order of their numbers.
@@ -268,78 +265,96 @@ pub struct Board {
     /// The plans in other tools that it is kept in step with.
     pub sources: Vec<Source>,
     /// The pages about epics, under the keys of these.
-    pub specs: HashMap<String, (Mark, String)>,
-    /// What each file looked like when it was read.
-    marks: HashMap<String, Mark>,
+    pub specs: HashMap<String, (Stamp, String)>,
+    /// The version of each file when it was read.
+    marks: HashMap<String, Stamp>,
     /// Where each item was after reading. Plans from elsewhere can have a thousand of them.
     places: HashMap<String, usize>,
 }
 
-/// What tells whether anything on the board has changed. The page about an epic is there as `FW-3-spec`.
-pub fn versions(root: &str) -> Vec<(String, Mark)> {
-    let files = fs::read_dir(Path::new(root).join(FOLDER)).into_iter().flatten().flatten();
-    let mut out: Vec<_> = files
-        .filter_map(|e| {
-            let key = e.file_name().to_str()?.strip_suffix(".md").filter(|k| is_key(k.strip_suffix(SPEC).unwrap_or(k)))?.to_owned();
-            let meta = e.metadata().ok()?;
-            Some((key, (meta.modified().ok(), meta.len())))
-        })
-        .collect();
+/// What tells whether anything on the board has changed. The page about an epic is there as `FW-3-spec`. A project
+/// without a board has none, but one on a server that can't be reached is an error.
+pub fn versions(at: impl Into<Folder>) -> Result<Vec<(String, Stamp)>, String> {
+    let is_ours = |name: String| name.strip_suffix(".md").filter(|k| is_key(k.strip_suffix(SPEC).unwrap_or(k))).map(str::to_owned);
+    let mut out: Vec<_> = at.into().marks(FOLDER, ".md")?.into_iter().filter_map(|(name, stamp)| Some((is_ours(name)?, stamp))).collect();
     out.sort_by_key(|(key, _)| (number(key), key.clone()));
-    out
+    Ok(out)
 }
 
 fn number(key: &str) -> u32 {
     key.rsplit('-').next().and_then(|n| n.parse().ok()).unwrap_or(0)
 }
 
-pub fn title(root: &str, key: &str) -> Option<String> {
-    read(root, key).map(|i| i.title)
+pub fn title(at: impl Into<Folder>, key: &str) -> Option<String> {
+    read(at, key).map(|i| i.title)
 }
 
 /// One item as it is in its file now.
-pub fn read(root: &str, key: &str) -> Option<Item> {
-    let text = fs::read_to_string(file(root, key)).ok().filter(|_| is_key(key))?;
-    Item::parse(key, &text)
+pub fn read(at: impl Into<Folder>, key: &str) -> Option<Item> {
+    let at = at.into();
+    let (bytes, _) = Some(key).filter(|k| is_key(k)).and_then(|key| at.machine.read(&file(&at, key)).ok())?;
+    Item::parse(key, &String::from_utf8(bytes).ok()?)
 }
 
-pub fn file(root: &str, key: &str) -> String {
-    Machine::Local.join(&Machine::Local.join(root, FOLDER), &format!("{key}.md"))
+/// The place of its file inside the project.
+pub fn name_for(key: &str) -> String {
+    format!("{FOLDER}/{key}.md")
 }
 
-pub fn spec_file(root: &str, key: &str) -> String {
-    file(root, &format!("{key}{SPEC}"))
+pub fn file(at: impl Into<Folder>, key: &str) -> String {
+    at.into().path(&name_for(key))
+}
+
+pub fn spec_file(at: impl Into<Folder>, key: &str) -> String {
+    file(at, &format!("{key}{SPEC}"))
 }
 
 impl Board {
-    /// Read the board of a project. Files that are the same as in `old` are not read again.
+    /// Read the board of a project on this computer.
     pub fn load(root: &str, old: &Self) -> Self {
-        let mut out = Self { sources: source::sources(root), ..Self::default() };
-        for (key, mark) in versions(root) {
+        Self::look(root, old).unwrap_or_default()
+    }
+
+    /// Read the board of a project. Files that are the same as in `old` are not read again. This only fails for a
+    /// server that can't be reached.
+    pub fn look(at: impl Into<Folder>, old: &Self) -> Result<Self, String> {
+        let at = at.into();
+        // What other services have is only fetched for projects on this computer.
+        let mut out = Self { sources: if at.is_local() { source::sources(&at.root) } else { Vec::new() }, ..Self::default() };
+        let versions = versions(&at)?;
+        let is_known = |key: &str, stamp: &Stamp| match key.strip_suffix(SPEC) {
+            Some(epic) => old.specs.get(epic).is_some_and(|s| s.0 == *stamp),
+            None => old.marks.get(key) == Some(stamp) && old.get(key).is_some(),
+        };
+        let new: Vec<String> = versions.iter().filter(|(key, stamp)| !is_known(key, stamp)).map(|(key, _)| name_for(key)).collect();
+        let mut texts = at.read_all(&new)?;
+        let mut text = |key: &str| texts.remove(&name_for(key)).and_then(|(_, bytes)| String::from_utf8(bytes).ok());
+        for (key, stamp) in versions {
+            let is_known = is_known(&key, &stamp);
             if let Some(epic) = key.strip_suffix(SPEC) {
-                let page = old.specs.get(epic).filter(|s| s.0 == mark).cloned();
-                if let Some(page) = page.or_else(|| Some((mark, fs::read_to_string(file(root, &key)).ok()?))) {
+                let page = old.specs.get(epic).filter(|_| is_known).cloned();
+                if let Some(page) = page.or_else(|| Some((stamp, text(&key)?))) {
                     out.specs.insert(epic.to_owned(), page);
                 }
                 continue;
             }
             let known = old.get(&key);
-            if let Some(item) = known.filter(|_| old.marks.get(&key) == Some(&mark)) {
+            if let Some(item) = known.filter(|_| is_known) {
                 out.items.push(item.clone());
-                out.marks.insert(key, mark);
+                out.marks.insert(key, stamp);
                 continue;
             }
-            match fs::read_to_string(file(root, &key)).ok().and_then(|t| Item::parse(&key, &t)) {
+            match text(&key).and_then(|t| Item::parse(&key, &t)) {
                 Some(item) => {
                     out.items.push(item);
-                    out.marks.insert(key, mark);
+                    out.marks.insert(key, stamp);
                 }
                 // Someone is writing it at this moment. The next look will find it.
                 None => out.items.extend(known.cloned()),
             }
         }
         out.places = out.items.iter().enumerate().map(|(i, item)| (item.key.clone(), i)).collect();
-        out
+        Ok(out)
     }
 
     pub fn get(&self, key: &str) -> Option<&Item> {
@@ -511,20 +526,29 @@ impl Board {
 // ---- Changing the board
 
 /// The first number that nothing on the board has.
-pub fn next_number(root: &str) -> u32 {
-    versions(root).iter().map(|(key, _)| number(key)).max().unwrap_or(0) + 1
+pub fn next_number(at: impl Into<Folder>) -> Result<u32, String> {
+    Ok(versions(at)?.iter().map(|(key, _)| number(key)).max().unwrap_or(0) + 1)
 }
 
 /// Make the folder for the board, and nothing above it: a project that is gone must not come back empty.
-pub fn make_folder(root: &str) -> Result<(), String> {
-    let folder = Path::new(root).join(FOLDER);
-    fs::create_dir(&folder).or_else(|e| if folder.is_dir() { Ok(()) } else { Err(e.to_string()) })
+pub fn make_folder(at: impl Into<Folder>) -> Result<(), String> {
+    let at = at.into();
+    at.machine.create_folder(&at.path(FOLDER)).or_else(|e| match e {
+        _ if at.has(FOLDER) => Ok(()),
+        Fault::Other(e) => Err(e),
+        _ => Err(format!("{FOLDER} is no folder.")),
+    })
 }
 
 /// Put something on the board under this key. Returns `false` if there is something already.
-pub fn put(root: &str, key: &str, item: &Item) -> Result<bool, String> {
-    make_folder(root)?;
-    match Machine::Local.write(&file(root, key), item.print().as_bytes(), &Expect::New) {
+pub fn put(at: impl Into<Folder>, key: &str, item: &Item) -> Result<bool, String> {
+    let at = at.into();
+    make_folder(&at)?;
+    put_there(&at, key, item)
+}
+
+fn put_there(at: &Folder, key: &str, item: &Item) -> Result<bool, String> {
+    match at.machine.write(&file(at, key), item.print().as_bytes(), &Expect::New) {
         Ok(_) => Ok(true),
         Err(Fault::Exists | Fault::Changed) => Ok(false),
         Err(Fault::Other(e)) => Err(e),
@@ -532,12 +556,20 @@ pub fn put(root: &str, key: &str, item: &Item) -> Result<bool, String> {
 }
 
 /// Put something new on the board. Returns its key.
-pub fn add(root: &str, letters: &str, item: &Item) -> Result<String, String> {
-    let next = next_number(root);
-    for number in next..next + 1000 {
-        let key = format!("{letters}-{number}");
+pub fn add(at: impl Into<Folder>, letters: &str, item: &Item) -> Result<String, String> {
+    let at = at.into();
+    make_folder(&at)?;
+    let mut next = next_number(&at)?;
+    add_there(&at, letters, item, &mut next)
+}
+
+/// The same for a board that has its folder. `next` is the first number that may be free.
+fn add_there(at: &Folder, letters: &str, item: &Item, next: &mut u32) -> Result<String, String> {
+    for _ in 0..1000 {
+        let key = format!("{letters}-{next}");
+        *next += 1;
         // Someone else may have been faster.
-        if put(root, &key, item)? {
+        if put_there(at, &key, item)? {
             return Ok(key);
         }
     }
@@ -545,14 +577,15 @@ pub fn add(root: &str, letters: &str, item: &Item) -> Result<String, String> {
 }
 
 /// Change the latest version of one item. `act` may run more than once, if others change it as well.
-pub fn change(root: &str, key: &str, mut act: impl FnMut(&mut Item) -> Result<(), String>) -> Result<Item, String> {
+pub fn change(at: impl Into<Folder>, key: &str, mut act: impl FnMut(&mut Item) -> Result<(), String>) -> Result<Item, String> {
+    let at = at.into();
     let gone = || format!("{key} is not on the board.");
     if !is_key(key) {
         return Err(gone());
     }
-    let path = file(root, key);
+    let path = file(&at, key);
     for _ in 0..40 {
-        let (bytes, stamp) = Machine::Local.read(&path).map_err(|_| gone())?;
+        let (bytes, stamp) = at.machine.read(&path).map_err(|e| if at.is_local() || versions(&at).is_ok() { gone() } else { e })?;
         let Some(before) = Item::parse(key, &String::from_utf8_lossy(&bytes)) else {
             // Half written by someone else.
             std::thread::sleep(Duration::from_millis(25));
@@ -563,7 +596,7 @@ pub fn change(root: &str, key: &str, mut act: impl FnMut(&mut Item) -> Result<()
         if item == before {
             return Ok(item);
         }
-        match Machine::Local.write(&path, item.print().as_bytes(), &Expect::Version(stamp)) {
+        match at.machine.write(&path, item.print().as_bytes(), &Expect::Version(stamp)) {
             Ok(_) => return Ok(item),
             Err(Fault::Changed | Fault::Exists) => {}
             Err(Fault::Other(e)) => return Err(e),
@@ -574,8 +607,9 @@ pub fn change(root: &str, key: &str, mut act: impl FnMut(&mut Item) -> Result<()
 
 /// An agent starts to work on a task. Only one can have it. What belongs to the user it works for, under any of
 /// their names in `mine`, is for it as well.
-pub fn take(root: &str, key: &str, agent: &str, mine: &[String]) -> Result<Item, String> {
-    let board = Board::load(root, &Board::default());
+pub fn take(at: impl Into<Folder>, key: &str, agent: &str, mine: &[String]) -> Result<Item, String> {
+    let at = at.into();
+    let board = Board::look(&at, &Board::default())?;
     let item = board.get(key).ok_or(format!("{key} is not on the board."))?;
     if item.kind != Kind::Task {
         return Err(format!("{key} is not a task. Take one of the tasks that belong to it."));
@@ -584,7 +618,7 @@ pub fn take(root: &str, key: &str, agent: &str, mine: &[String]) -> Result<Item,
     if !waits.is_empty() {
         return Err(format!("{key} has to wait for {}.", waits.join(", ")));
     }
-    change(root, key, |item| {
+    change(&at, key, |item| {
         let whose = |who: &String| who == agent || who.split(", ").any(|w| mine.iter().any(|m| m == w));
         match (&item.who, item.state) {
             (Some(who), _) if !whose(who) => Err(format!("{key} belongs to {who}.")),
@@ -601,8 +635,8 @@ pub fn take(root: &str, key: &str, agent: &str, mine: &[String]) -> Result<Item,
 }
 
 /// An agent says how its task is going. It can hand it over or give it back, but not call it done.
-pub fn report(root: &str, key: &str, agent: &str, text: &str, points: &[usize], state: Option<State>) -> Result<Item, String> {
-    change(root, key, |item| {
+pub fn report(at: impl Into<Folder>, key: &str, agent: &str, text: &str, points: &[usize], state: Option<State>) -> Result<Item, String> {
+    change(at, key, |item| {
         if item.who.as_deref() != Some(agent) || !matches!(item.state, State::Doing | State::Review) {
             return Err(format!("{key} is not yours. Take it first with take_task."));
         }
@@ -684,13 +718,16 @@ pub fn problem(board: &Board, ideas: &[Idea]) -> Option<String> {
 }
 
 /// Put the chosen ideas on the board, in the order in which they were proposed.
-pub fn accept(root: &str, project: &str, ideas: &[Idea], chosen: &[bool]) -> Result<Vec<String>, String> {
-    let board = Board::load(root, &Board::default());
+pub fn accept(at: impl Into<Folder>, project: &str, ideas: &[Idea], chosen: &[bool]) -> Result<Vec<String>, String> {
+    let at = at.into();
+    let board = Board::look(&at, &Board::default())?;
     let letters = board.letters(project);
     let mut keys: HashMap<&str, String> = HashMap::new();
     let mut waiting = Vec::new();
     let mut out = Vec::new();
     let mut last = Kind::ALL.map(|k| (k, board.last(k)));
+    make_folder(&at)?;
+    let mut next = next_number(&at)?;
     for kind in Kind::ALL {
         for (idea, _) in ideas.iter().zip(chosen).filter(|(idea, chosen)| **chosen && idea.kind == kind) {
             // Something whose parent was left out goes to the next one above.
@@ -707,7 +744,7 @@ pub fn accept(root: &str, project: &str, ideas: &[Idea], chosen: &[bool]) -> Res
             let points = idea.done_when.iter().filter(|p| !p.trim().is_empty()).map(|p| (false, one_line(p))).collect();
             let item = Item { kind, title: one_line(&idea.title), text: idea.text.trim().to_owned(), points, part_of: place, order: *order, meets: idea.meets.clone(), who: idea.who.clone(), ..Default::default() };
             *order += 1.0;
-            let key = add(root, &letters, &item)?;
+            let key = add_there(&at, &letters, &item, &mut next)?;
             if !idea.id.is_empty() {
                 keys.insert(&idea.id, key.clone());
             }
@@ -720,15 +757,17 @@ pub fn accept(root: &str, project: &str, ideas: &[Idea], chosen: &[bool]) -> Res
     // Only now everything has a key to point at.
     for (key, after) in waiting {
         let after: Vec<String> = after.iter().filter_map(|a| keys.get(&**a).cloned().or_else(|| board.get(a).map(|i| i.key.clone()))).collect();
-        change(root, &key, |item| Ok(item.after = after.clone()))?;
+        change(&at, &key, |item| Ok(item.after = after.clone()))?;
     }
     Ok(out)
 }
 
 #[cfg(test)]
 pub mod tests {
+    use std::fs;
+
     use super::*;
-    use crate::machine::tests::TempDir;
+    use crate::machine::tests::{TempDir, machines};
 
     fn at(dir: &TempDir) -> String {
         dir.0.to_string_lossy().into_owned()
@@ -804,22 +843,55 @@ pub mod tests {
 
     #[test]
     fn many_at_once_lose_nothing() {
-        let dir = TempDir::new();
-        let root = at(&dir);
-        add(&root, "FW", &item(Kind::Task, "Shared", None)).unwrap();
-        std::thread::scope(|scope| {
-            for n in 0..6 {
-                let root = &root;
-                scope.spawn(move || {
-                    add(root, "FW", &item(Kind::Task, &format!("Task {n}"), None)).unwrap();
-                    change(root, "FW-1", |i| Ok(i.note("Sam", &format!("note {n}")))).unwrap();
-                });
+        for m in machines() {
+            let dir = TempDir::new();
+            let root = Folder::new(m.clone(), dir.on(&m));
+            add(&root, "FW", &item(Kind::Task, "Shared", None)).unwrap();
+            std::thread::scope(|scope| {
+                for n in 0..6 {
+                    let root = &root;
+                    scope.spawn(move || {
+                        add(root, "FW", &item(Kind::Task, &format!("Task {n}"), None)).unwrap();
+                        change(root, "FW-1", |i| Ok(i.note("Sam", &format!("note {n}")))).unwrap();
+                    });
+                }
+            });
+            let board = Board::look(&root, &Board::default()).unwrap();
+            assert_eq!(board.items.len(), 7, "{:?}", m.host());
+            assert_eq!(board.items.iter().map(|i| &i.key).collect::<HashSet<_>>().len(), 7);
+            assert_eq!(board.get("FW-1").unwrap().log.len(), 6);
+        }
+    }
+
+    #[test]
+    fn a_board_on_a_server_is_the_same_as_one_here() {
+        for m in machines() {
+            let dir = TempDir::new();
+            let root = Folder::new(m.clone(), dir.on(&m));
+            assert!(Board::look(&root, &Board::default()).unwrap().items.is_empty() && !root.has(FOLDER), "looking makes nothing");
+            let ideas = [idea("data", Kind::Epic, None, &[]), idea("load", Kind::Task, Some("data"), &[]), idea("plot", Kind::Task, Some("data"), &["load"])];
+            assert_eq!(accept(&root, "Flu Watch", &ideas, &[true; 3]).unwrap(), ["FW-1", "FW-2", "FW-3"]);
+            fs::write(dir.0.join("board/FW-1-spec.md"), "## What is it for?\nMondays.\n").unwrap();
+            let board = Board::look(&root, &Board::default()).unwrap();
+            assert_eq!(board.as_text(), "FW-1 Title data (epic, 0 of 2 tasks done)\n  FW-2 Title load (to do)\n  FW-3 Title plot (to do, waits for FW-2)\n");
+            assert_eq!(board.spec("FW-1"), Some("## What is it for?\nMondays.\n"));
+            assert!(take(&root, "FW-3", "Claude Code", &[]).unwrap_err().contains("has to wait for FW-2"));
+            take(&root, "FW-2", "Claude Code", &[]).unwrap();
+            report(&root, "FW-2", "Claude Code", "It’s in.", &[], Some(State::Review)).unwrap();
+            assert_eq!(title(&root, "FW-2").as_deref(), Some("Title load"));
+            let now = Board::look(&root, &board).unwrap();
+            let task = now.get("FW-2").unwrap();
+            assert_eq!((task.state, task.log.len(), now.items.len()), (State::Review, 2, 3), "{:?}", m.host());
+            fs::remove_file(dir.0.join("board/FW-3.md")).unwrap();
+            assert_eq!(Board::look(&root, &now).unwrap().items.len(), 2);
+            assert!(change(&root, "FW-3", |_| Ok(())).unwrap_err().contains("is not on the board"));
+            if m.is_local() {
+                continue;
             }
-        });
-        let board = load(&root);
-        assert_eq!(board.items.len(), 7);
-        assert_eq!(board.items.iter().map(|i| &i.key).collect::<HashSet<_>>().len(), 7);
-        assert_eq!(board.get("FW-1").unwrap().log.len(), 6);
+            // A project that is out of reach must not look like an empty one.
+            let gone = Folder::new(m, root.path("gone"));
+            assert!(Board::look(&gone, &now).is_err() && add(&gone, "FW", &item(Kind::Task, "x", None)).is_err() && !gone.has("."));
+        }
     }
 
     #[test]

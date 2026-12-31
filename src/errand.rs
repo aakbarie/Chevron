@@ -21,6 +21,7 @@ use crate::app::{App, Dialog, Event};
 use crate::board::{self, Board, State};
 use crate::connect::Client;
 use crate::explorer::name_of;
+use crate::folder::Folder;
 use crate::history::History;
 use crate::machine::Machine;
 use crate::mail::{Answer, Letter, Mailbox, What};
@@ -604,7 +605,7 @@ impl App {
         let Some(contact) = packing.contact else { return };
         let root = self.planning.root.clone();
         let title = format!("{} {}", packing.key, packing.title);
-        let id = self.agents.begin(Who::Elsewhere(contact.clone()), Machine::Local, root.clone(), title.clone());
+        let id = self.agents.begin(Who::Elsewhere(contact.clone()), Folder::from(&root), title.clone());
         let Some(task) = self.agents.task(id) else { return };
         task.card = Some(packing.key.clone());
         let words = self.flow.clean(packing.words.trim()).text;
@@ -879,7 +880,7 @@ impl App {
         if self.errands.find(&kept.token).is_some() {
             return;
         }
-        let id = self.agents.begin(Who::Elsewhere(kept.contact.clone()), Machine::Local, kept.root.clone(), kept.title.clone());
+        let id = self.agents.begin(Who::Elsewhere(kept.contact.clone()), Folder::from(&kept.root), kept.title.clone());
         let Some(task) = self.agents.task(id) else { return };
         task.token = kept.token.clone();
         task.card = Some(kept.card.clone());

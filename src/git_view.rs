@@ -37,9 +37,17 @@ pub fn page(app: &mut App, ui: &mut Ui) {
             news(app, ui, look, &mut actions);
             match &found {
                 None => {}
-                Some(Err(why)) => _ = paragraph(ui, why, look.danger),
+                Some(Err(why)) => {
+                    paragraph(ui, why, look.danger);
+                    if app.host().is_some() {
+                        ui.add_space(14.0);
+                        if button(ui, "Try Again", Kind::Main).clicked() {
+                            actions.push(Box::new(|app, ctx| app.look_at_git(ctx)));
+                        }
+                    }
+                }
                 Some(Ok(Look::Nothing)) => nothing(ui, look, &mut actions),
-                Some(Ok(Look::Unsure { programs, mark })) => unsure(ui, look, programs, mark, &mut actions),
+                Some(Ok(Look::Unsure { programs, mark })) => unsure(app, ui, look, programs, mark, &mut actions),
                 Some(Ok(Look::Here(status))) => {
                     changes(app, ui, look, status, &mut actions);
                     history(app, ui, look, status, &mut actions);
@@ -105,7 +113,7 @@ fn heading(app: &App, ui: &mut Ui, look: &Colours, status: Option<&Status>, acti
     }
     let limit = right.min_rect().left() - rect.left() - 12.0;
     theme::write(ui.painter(), pos2(rect.left(), rect.top() + 40.0), "Git", theme::title(36.0), look.text, limit);
-    let detail = status.map_or_else(|| folder_name(&app.repo.root).to_owned(), in_short);
+    let detail = status.map_or_else(|| folder_name(&app.repo.root).to_owned(), |s| in_short(s, app.host()));
     let end = theme::write(ui.painter(), pos2(rect.left(), rect.top() + 74.0), &detail, theme::body(13.0), look.soft, rect.width() - 150.0);
     let mut link = row(ui, Rect::from_min_size(pos2(end + 10.0, rect.top() + 62.0), vec2(140.0, 24.0)), Layout::left_to_right(Align::Center));
     let page = status.and_then(|s| s.page_for_request().map(|p| ("Open Pull Request", p)).or(s.repository.as_ref().map(|r| ("Open Page", r.page()))));
@@ -160,11 +168,12 @@ fn nothing(ui: &mut Ui, look: &Colours, actions: &mut Vec<Action>) {
     }
 }
 
-fn unsure(ui: &mut Ui, look: &Colours, programs: &[String], mark: &str, actions: &mut Vec<Action>) {
+fn unsure(app: &App, ui: &mut Ui, look: &Colours, programs: &[String], mark: &str, actions: &mut Vec<Action>) {
     ui.add_space(10.0);
     ui.label(RichText::new("This project starts programs of its own").font(theme::prose(24.0)));
     ui.add_space(6.0);
-    paragraph(ui, "Its folder tells Git to run what is listed here, on your computer and in your name. That is fine if you or your team set it up. If you don't know where it comes from, leave it.", look.soft);
+    let place = app.host().map_or("your computer".to_owned(), |h| h.to_owned());
+    paragraph(ui, &format!("Its folder tells Git to run what is listed here, on {place} and in your name. That is fine if you or your team set it up. If you don't know where it comes from, leave it."), look.soft);
     ui.add_space(12.0);
     for program in programs.iter().take(20) {
         ui.add(Label::new(RichText::new(program).font(theme::code(12.5))).wrap());
@@ -231,7 +240,7 @@ fn change(app: &App, ui: &mut Ui, look: &Colours, file: &Changed, merging: bool,
     };
     let note = match (file.answer, &file.warning) {
         (Answer::Never, Some(why)) if why.starts_with("holds") => Some(format!("Stays here, because it {why}")),
-        (Answer::Never, _) => Some("Stays on this computer".to_owned()),
+        (Answer::Never, _) => Some(format!("Stays on {}", app.host().unwrap_or("this computer"))),
         (_, Some(warning)) => Some(format!("Check {warning}")),
         (Answer::Ask, _) => Some("May hold data".into()),
         _ => None,
@@ -304,12 +313,13 @@ fn show(app: &App, ui: &mut Ui, look: &Colours, what: &str, details: Option<&Det
 }
 
 fn introduce(app: &mut App, ui: &mut Ui, look: &Colours, actions: &mut Vec<Action>) {
+    let place = app.host().map_or("on this computer".to_owned(), |h| format!("of your account on {h}"));
     let Some((name, email)) = &mut app.repo.who else { return };
     ui.scope(|ui| {
         ui.set_max_width(480.0);
         ui.label(RichText::new("Who are these commits from?").font(theme::prose(24.0)));
         ui.add_space(6.0);
-        paragraph(ui, "Git writes your name and e-mail address into each commit, and everyone who gets the project can see them. It remembers them for all projects on this computer.", look.soft);
+        paragraph(ui, &format!("Git writes your name and e-mail address into each commit, and everyone who gets the project can see them. It remembers them for all projects {place}."), look.soft);
         ui.add_space(12.0);
         for (text, hint) in [(&mut *name, "Your name"), (&mut *email, "The e-mail address of your GitHub account")] {
             ui.add(TextEdit::singleline(text).hint_text(RichText::new(hint).color(look.soft)).font(theme::body(15.0)).margin(Margin::symmetric(12, 9)).desired_width(f32::INFINITY));

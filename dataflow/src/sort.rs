@@ -97,9 +97,16 @@ pub fn has_results(notebook: &str) -> bool {
 
 /// What someone wrote in a file: its text, and from a notebook only the cells without their results.
 pub fn written(path: &Path) -> Option<String> {
-    let bytes = fs::read(path).ok().filter(|b| !b.contains(&0))?;
-    let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
-    if !is_notebook(&path.to_string_lossy()) {
+    written_in(&path.to_string_lossy(), &fs::read(path).ok()?)
+}
+
+/// The same for a file with this name that somebody else has read, for example on a server.
+pub fn written_in(name: &str, bytes: &[u8]) -> Option<String> {
+    if bytes.contains(&0) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+    if !is_notebook(name) {
         return Some(text.strip_prefix('\u{feff}').map(str::to_owned).unwrap_or(text));
     }
     let notebook: serde_json::Value = serde_json::from_str(&text).ok()?;

@@ -106,6 +106,7 @@ pub fn sheet(app: &mut App, ctx: &Context) {
             _ if pick.names_a_file() && replace => ("Replace", Kind::Danger),
             _ if pick.names_a_file() => ("Save", Kind::Main),
             Pick::File | Pick::Folder => ("Open", Kind::Main),
+            Pick::Download => ("Download", Kind::Main),
             _ => ("Choose", Kind::Main),
         };
         let ready = app.picked();
@@ -143,6 +144,7 @@ pub fn sheet(app: &mut App, ctx: &Context) {
             let (text, colour) = match &ready {
                 Some(path) => (path.clone(), look.text),
                 None if pick.wants_folder() => (String::new(), look.soft),
+                None if pick == Pick::Upload => ("Hold Shift or Ctrl to choose several".into(), look.soft),
                 None => ("Choose a file".into(), look.soft),
             };
             theme::write(ui.painter(), left.left_center(), &text, theme::body(13.0), colour, left.width());
@@ -719,6 +721,9 @@ fn item_menu(app: &App, ui: &mut Ui, folder: bool, path: &str, actions: &mut Vec
         if !app.is_shared(path) {
             entry(ui, actions, "Share with Team…", "", move |app, ctx| app.share_folder(ctx, shared));
         }
+    }
+    if let Some(host) = app.host() {
+        entry(ui, actions, &format!("Upload to {host}…"), "", |app, ctx| app.offer_upload(ctx, app.explorer.paths(), String::new(), false));
     }
     ui.separator();
     entry(ui, actions, "Cut", "Ctrl+X", |app, ctx| carry(app, ctx, true));

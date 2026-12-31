@@ -186,7 +186,7 @@ pub struct Past {
 impl App {
     /// The part of an entry that is the same for all kinds.
     fn entry(&self, root: &str, agent: &str, card: Option<&str>, decision: Decision) -> Entry {
-        let item = card.and_then(|key| board::read(root, key));
+        let item = card.and_then(|key| self.item_of(root, key));
         Entry {
             when: Local::now().to_rfc3339_opts(SecondsFormat::Secs, false),
             root: root.to_owned(),
@@ -203,6 +203,15 @@ impl App {
             decision,
             by: self.my_name(),
         }
+    }
+
+    /// Something on the board of any project. The board on a server has been read before, because nobody can wait for
+    /// it here.
+    pub fn item_of(&self, root: &str, key: &str) -> Option<board::Item> {
+        if !crate::folder::is_far(root) {
+            return board::read(root, key);
+        }
+        self.all_boards().find(|p| same_path(&p.root, root))?.board.get(key).cloned()
     }
 
     /// Write down what became of a change.
@@ -288,7 +297,7 @@ impl App {
 
     /// The folder whose history is on show. `None` stands for all of them.
     pub fn past_of(&self) -> Option<String> {
-        self.workspace.as_ref().filter(|_| !self.past.everywhere).map(|w| w.root.clone())
+        self.folder_here().filter(|_| !self.past.everywhere).map(|f| f.key())
     }
 
     /// How many proposals for a task have been decided.

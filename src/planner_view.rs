@@ -62,7 +62,9 @@ pub fn start(app: &mut App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>)
                 actions.push(create);
             }
         });
-        if agent.is_none() {
+        // Agents that were started elsewhere only see folders on this computer, and so do the services.
+        let near = app.planning.folder.is_local();
+        if agent.is_none() && near {
             ui.add_space(34.0);
             soft(ui, look, "An agent that you have started elsewhere can plan it, too. Say this to it:", 12.5);
             ui.add_space(6.0);
@@ -72,7 +74,7 @@ pub fn start(app: &mut App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>)
             ui.add_space(8.0);
             soft(ui, look, "It has to be connected, and started in the folder of this project. You see the plan here before anything is added.", 12.5);
         }
-        if app.planning.board.sources.is_empty() {
+        if app.planning.board.sources.is_empty() && near {
             ui.add_space(26.0);
             soft(ui, look, "Or use a plan that exists already", 12.5);
             ui.add_space(8.0);

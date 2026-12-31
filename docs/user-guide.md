@@ -965,6 +965,8 @@ Some keys have names here: Period is the full stop, Equals is `=`, Minus is `-`,
 | New Project from GitHub… | – | – |
 | Open Folder… | Ctrl+Shift+O | Shift+Cmd+O |
 | Open Folder on a Server… | – | – |
+| Upload Files… | – | – |
+| Download… | – | – |
 | Close Folder | Ctrl+Shift+W | Shift+Cmd+W |
 | Show Next Project | Ctrl+Shift+PageDown | Shift+Cmd+PageDown |
 | Show Previous Project | Ctrl+Shift+PageUp | Shift+Cmd+PageUp |
@@ -1048,6 +1050,7 @@ Some keys have names here: Period is the full stop, Equals is `=`, Minus is `-`,
 | Ask an Agent… | Ctrl+L | Cmd+L |
 | Review Changes | Ctrl+R | Cmd+R |
 | Connect Agents… | – | – |
+| Let Agents Use This Project: On or Off | – | – |
 | What Left This Computer… | – | – |
 
 ### Servers and GitHub

@@ -27,6 +27,7 @@ use crate::chunks;
 use crate::delivery;
 use crate::document::file_name;
 use crate::explorer::name_of;
+use crate::folder::is_far;
 use crate::machine::{Machine, hidden};
 use crate::memory::same_path;
 use crate::notebook;
@@ -813,7 +814,7 @@ impl App {
     fn read_code(&mut self, ctx: &Context, id: u64) {
         let Some(runner) = self.checks.runner.clone() else { return };
         let Some(task) = self.agents.task(id) else { return };
-        let (root, about) = (task.root.clone(), task.stands());
+        let (folder, root, about) = (task.folder.clone(), task.root.clone(), task.stands());
         let changed = task.changes.iter().filter(|c| c.verdict == Verdict::Waiting);
         let code: Vec<(Language, String, String)> = changed.flat_map(|c| code_of(&c.name, &c.after).into_iter().map(|(language, text)| (language, c.name.clone(), text))).collect();
         let new_texts: Vec<(String, String)> = task_texts(task);
@@ -832,20 +833,23 @@ impl App {
                     }
                 });
             }
-            let text_of = |name: &str| new_texts.iter().find(|t| t.0 == name).map(|t| t.1.clone()).or_else(|| fs::read_to_string(Path::new(&root).join(name)).ok());
+            let text_of = |name: &str| new_texts.iter().find(|t| t.0 == name).map(|t| t.1.clone()).or_else(|| folder.written(name));
             for (name, text) in new_texts.iter().filter(|t| t.0.ends_with(".rs")) {
                 if let (Some(rust), Some(edition)) = (&rust, rust::edition(name, &text_of)) {
                     wrong.extend((rust.read)(&edition, text).into_iter().map(|fault| Fault { file: name.clone(), ..fault }));
                 }
             }
-            let has_tests = rust.is_some() && Path::new(&root).join("Cargo.toml").exists() || files(&root).any(|(name, _)| LANGUAGES.iter().any(|l| is_test(*l, &name)));
+            // Tests only run on a copy, and there is none of a folder on a server.
+            let has_tests = folder.is_local() && (rust.is_some() && Path::new(&root).join("Cargo.toml").exists() || files(&root).any(|(name, _)| LANGUAGES.iter().any(|l| is_test(*l, &name))));
             Event::Checked(Happened::Read { task: id, about, wrong, has_tests })
         });
     }
 
-    /// The R and Python that the user agreed to for a project, if they are still there.
+    /// The R and Python that the user agreed to for a project, if they are still there. Code for a server is only
+    /// read, and any of those on this computer can do that.
     fn test_programs(&self, root: &str) -> Vec<(Language, Option<String>)> {
-        LANGUAGES.map(|l| (l, self.settings.program_near(l, root).filter(|p| usable(Path::new(p))))).into()
+        let known = |l: Language| if is_far(root) { self.settings.program_here(l) } else { self.settings.program_near(l, root) };
+        LANGUAGES.map(|l| (l, known(l).filter(|p| usable(Path::new(p))))).into()
     }
 
     pub fn tests_run_alone(&self, root: &str) -> bool {

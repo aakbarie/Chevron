@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use crate::agent::{Agent, Message};
 use crate::explorer::name_of;
 use crate::machine::hidden;
+use crate::relay::Door;
 
 /// Tells Chevron's server for agents which task it works for.
 pub const TASK: &str = "CHEVRON_TASK";
@@ -142,6 +143,8 @@ pub struct Worker {
     ended: bool,
     /// Since when it has nothing to do.
     pub idle: Instant,
+    /// How it reaches a project on a server.
+    pub door: Option<Door>,
 }
 
 fn hold<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -260,6 +263,7 @@ impl Worker {
             next: 2,
             ended: false,
             idle: Instant::now(),
+            door: None,
         };
         if hello {
             let client = json!({ "name": "chevron", "title": "Chevron", "version": env!("CARGO_PKG_VERSION") });

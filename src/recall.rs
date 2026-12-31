@@ -227,6 +227,15 @@ impl App {
         self.save_settings(ctx);
     }
 
+    /// The open project, wherever it is.
+    pub fn toggle_agents_here(&mut self, ctx: &Context) {
+        let Some(folder) = self.folder_here() else { return self.tell(ctx, "Open a folder first") };
+        let (key, name) = (folder.key(), folder.name());
+        let allowed = !self.may_agents_use(&key);
+        self.let_agents_use(ctx, &key, allowed);
+        self.tell(ctx, if allowed { format!("Agents may use {name} again") } else { format!("Agents get nothing from {name} any more") });
+    }
+
     // ---- Searching
 
     /// Look for what is typed on the page, one search at a time.

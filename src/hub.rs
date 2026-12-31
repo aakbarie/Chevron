@@ -57,7 +57,7 @@ impl Hub {
     }
 
     /// Whether a repository is on this server. The port of a web address says nothing about SSH.
-    fn has(&self, repository: &Repository) -> bool {
+    pub fn has(&self, repository: &Repository) -> bool {
         repository.host.split(':').next() == Some(&self.host)
     }
 }
@@ -278,15 +278,14 @@ impl App {
         }
     }
 
-    /// Git with everything that it needs on its way to a server.
-    pub fn git_out(&mut self, ctx: &Context) -> Option<Git> {
-        let mut git = self.git()?;
+    /// Git with everything that it needs on its way to a server with repositories.
+    pub fn on_its_way(&mut self, ctx: &Context, mut git: Git) -> Git {
         git.hubs.clone_from(&self.settings.hubs);
         // Tests bring a pretend `ssh` of their own.
         if !cfg!(test) {
             git.ssh = ssh::program().map(|program| (program, self.may_ask(ctx).ok()));
         }
-        Some(git)
+        git
     }
 }
 

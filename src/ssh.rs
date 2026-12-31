@@ -33,8 +33,12 @@ const SCRIPT: &str = concat!(
     r#"[ "$(wc -c < "$p")" -le "$a" ] || { echo "it is larger than 5 MB"; exit 1; }; st "$p" && base64 < "$p";; "#,
     r#"write) t=$(mktemp) || { take "$a" /dev/null; exit 1; }; take "$a" "$t"; r=0; "#,
     r#"if [ "$(wc -c < "$t")" -ne "$a" ]; then echo "the upload was cut short"; r=1; "#,
+    // Of two people who make the same file at the same moment, only one may succeed.
+    r#"elif [ "$b" = new ] && { [ -e "$p" ] || [ -L "$p" ]; }; then r=4; "#,
+    r#"elif [ "$b" = new ] && ( set -C; cat "$t" > "$p" ) 2>/dev/null; then st "$p" || r=1; "#,
     r#"elif [ "$b" = new ] && [ -e "$p" ]; then r=4; "#,
-    r#"elif [ -n "$b" ] && [ "$b" != new ] && [ -e "$p" ] && [ "$(st "$p")" != "$b" ]; then r=3; "#,
+    // The same goes for two who change it, as far as the server has locks. Chevron on that computer uses them, too.
+    r#"elif [ -n "$b" ] && [ "$b" != new ] && [ -e "$p" ] && { [ ! -r "$p" ] || { exec 9< "$p"; flock -w 5 9 2>/dev/null; }; [ "$(st "$p")" != "$b" ]; }; then r=3; "#,
     r#"else cat "$t" > "$p" && st "$p" || r=1; fi; rm -f "$t"; exit $r;; "#,
     r#"stat) st "$p";; "#,
     r#"mkdir) mkdir -- "$p";; "#,
@@ -73,6 +77,10 @@ impl Askpass {
 /// Replaced in tests.
 type Launcher = Box<dyn Fn(&str, bool) -> Command + Send + Sync>;
 
+/// What a process of its own on the server starts with. The rest comes as its first line of input, where nobody else on
+/// the server can read it.
+pub const FIRST: &str = r#"exec sh -c 'IFS= read -r a && eval "$a"'"#;
+
 pub const MISSING: &str = "This computer has no ssh program. On Windows it is an optional feature called OpenSSH Client.";
 
 /// How long somebody may look for a password.
@@ -100,6 +108,29 @@ pub struct Request<'a> {
     pub timeout: Duration,
     pub slow: bool,
 }
+
+/// A line of shell to run in a folder on the server.
+pub struct Script<'a> {
+    pub folder: &'a str,
+    /// It knows `st` from above, and must not contain line breaks.
+    pub text: &'a str,
+    /// `$1`, `$2` and so on.
+    pub words: &'a [&'a str],
+    pub input: &'a [u8],
+    pub timeout: Duration,
+    pub slow: bool,
+    /// Only use a connection that is there already. Then nobody gets a question in the middle of something else.
+    pub quiet: bool,
+}
+
+impl Default for Script<'_> {
+    fn default() -> Self {
+        Self { folder: "", text: "", words: &[], input: &[], timeout: Duration::from_secs(60), slow: false, quiet: false }
+    }
+}
+
+/// What a script gets to hear if there is no connection, and it must not make one.
+pub const NOT_NOW: &str = "There is no connection to the server at the moment.";
 
 impl Default for Request<'_> {
     fn default() -> Self {
@@ -218,6 +249,43 @@ impl Remote {
         let (connection, home) = Connection::open(&self.launch, asks, stop)?;
         let _ = self.home.set(home);
         Ok(connection)
+    }
+
+    /// Run a line of shell, and return what it printed.
+    pub fn script(&self, s: &Script<'_>) -> Result<Vec<u8>, String> {
+        let words: Vec<String> = s.words.iter().map(|w| word(w)).collect();
+        // In brackets, so that it can stop anywhere.
+        let command = format!("set -- {}; ( {} )", words.join(" "), s.text);
+        let size = s.input.len().to_string();
+        let request = Request { op: "run", path: s.folder, a: &command, b: &size, bytes: s.input, timeout: s.timeout, slow: s.slow };
+        let reply = if s.quiet { self.glance(&request)? } else { self.request(request)? };
+        if reply.status == 0 {
+            return Ok(reply.body);
+        }
+        let said = String::from_utf8_lossy(&reply.body).trim().to_owned();
+        Err(if said.is_empty() { format!("it failed with exit code {}", reply.status) } else { said })
+    }
+
+    /// Ask for something that can wait.
+    fn glance(&self, r: &Request<'_>) -> Result<Reply, String> {
+        if [r.path, r.a, r.b].iter().any(|s| s.contains(['\n', '\0'])) {
+            return Err("names containing line breaks are not supported".into());
+        }
+        let since = Instant::now();
+        let mut slot = loop {
+            match self.connections[usize::from(r.slow)].try_lock() {
+                Ok(slot) => break slot,
+                Err(TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(TryLockError::WouldBlock) if since.elapsed() < r.timeout => thread::sleep(Duration::from_millis(20)),
+                Err(TryLockError::WouldBlock) => return Err(NOT_NOW.into()),
+            }
+        };
+        let path = self.expand(r.path);
+        let result = slot.as_mut().ok_or(NOT_NOW)?.send(r, &path);
+        if result.is_err() {
+            *slot = None;
+        }
+        result
     }
 
     pub fn request(&self, r: Request<'_>) -> Result<Reply, String> {
@@ -384,6 +452,11 @@ pub fn quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', r"'\''"))
 }
 
+/// The same for one that may have several lines, although the command has only one. Line breaks at its end are lost.
+fn word(word: &str) -> String {
+    if word.contains('\n') { format!("\"$(printf %b {})\"", quote(&word.replace('\\', r"\\").replace('\n', r"\n"))) } else { quote(word) }
+}
+
 /// Host names the user has set up in their SSH config, without wildcard patterns.
 pub fn configured_hosts(config: &str) -> Vec<String> {
     let mut hosts = Vec::new();
@@ -401,6 +474,10 @@ pub fn configured_hosts(config: &str) -> Vec<String> {
     hosts
 }
 
+/// What programs on that "server" keep for the account goes here, and not to the account on this computer.
+#[cfg(any(test, feature = "shot"))]
+pub const FAKE_HOME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/target/pretend server");
+
 /// A "server" that is really a local `sh`, started the way sshd starts a login shell.
 #[cfg(any(test, feature = "shot"))]
 pub fn fake(name: &str) -> Option<Remote> {
@@ -414,7 +491,7 @@ pub fn fake(name: &str) -> Option<Remote> {
                 // What runs there may end everything in its group, which must not be us.
                 #[cfg(not(windows))]
                 std::os::unix::process::CommandExt::process_group(&mut c, 0);
-                c.args(["-c", command]);
+                c.args(["-c", command]).env("XDG_DATA_HOME", FAKE_HOME.replace('\\', "/"));
                 c
             }),
         )

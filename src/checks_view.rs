@@ -31,7 +31,7 @@ pub fn section(app: &App, ui: &mut Ui, look: &Look, task: &Task, actions: &mut V
     let report = &task.checks;
     let tests = report.fits(&task.stands());
     let hidden = task.hidden();
-    if report.wrong.is_empty() && hidden.is_empty() && tests.is_none() && report.has_tests != Some(true) {
+    if report.wrong.is_empty() && hidden.is_empty() && tests.is_none() && report.has_tests != Some(true) && task.folder.is_local() {
         return about_guide(ui, look, task, actions);
     }
     if !report.wrong.is_empty() {
@@ -58,6 +58,9 @@ pub fn section(app: &App, ui: &mut Ui, look: &Look, task: &Task, actions: &mut V
             }
         });
         fact(ui, look, &format!("Tests run what {} wrote, on a copy of {}.", task.who.name(), name_of(&task.root)));
+    } else if !task.folder.is_local() && task.waiting() > 0 {
+        fact(ui, look, "Chevron has looked whether the new code can be read. It runs tests only for projects on this computer, so run them in a terminal once you have accepted this.");
+        ui.add_space(12.0);
     }
     let news = !report.wrong.is_empty() || !hidden.is_empty() || tests.is_some_and(|t| (t.failures().iter().any(|t| !t.before) || !t.broken.is_empty() && !t.broken_before) && !t.runs());
     if news && !task.working {
@@ -77,7 +80,7 @@ pub fn section(app: &App, ui: &mut Ui, look: &Look, task: &Task, actions: &mut V
 
 /// Code has changed, and the texts about it have not. That can be right, so it is only a remark.
 fn about_guide(ui: &mut Ui, look: &Look, task: &Task, actions: &mut Vec<Action>) {
-    if task.working || task.asked_about_guide || !task.machine_is_local() || !crate::guide::forgets_guide(task) {
+    if task.working || task.asked_about_guide || !crate::guide::forgets_guide(task) {
         return;
     }
     let id = task.id;

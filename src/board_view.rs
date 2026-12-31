@@ -49,7 +49,15 @@ pub fn page(app: &mut App, ui: &mut Ui) {
             for at in app.plans_here() {
                 plan(app, ui, look, at, &mut actions);
             }
-            if board.items.is_empty() {
+            if app.planning.trouble.is_some() {
+                trouble(app, ui, look, &mut actions);
+            }
+            if board.items.is_empty() && app.planning.is_on_its_way() {
+                if app.planning.trouble.is_none() {
+                    ui.add_space(18.0);
+                    small(ui, "Reading the board…", look.soft);
+                }
+            } else if board.items.is_empty() {
                 if !planner_view::comes(app) {
                     planner_view::start(app, ui, look, &mut actions);
                 }
@@ -103,6 +111,24 @@ fn heading(app: &App, ui: &mut Ui, look: &Look, board: &Board, actions: &mut Vec
         detail += &format!("  ·  {} to look at", count(State::Review));
     }
     theme::write(ui.painter(), pos2(rect.left(), rect.top() + 74.0), &detail, theme::body(13.0), look.soft, limit);
+}
+
+/// The server can't be reached. What was read before stays on show.
+fn trouble(app: &App, ui: &mut Ui, look: &Look, actions: &mut Vec<Action>) {
+    let (Some(why), host) = (&app.planning.trouble, app.host().unwrap_or("the server")) else { return };
+    Frame::NONE.fill(look.side).corner_radius(14.0).inner_margin(Margin::symmetric(18, 14)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let (line, mut right) = planner_view::top(ui);
+        let first = if app.planning.board.items.is_empty() { Style::Main } else { Style::Plain };
+        if button(&mut right, "Try Again", first).clicked() {
+            actions.push(Box::new(|app, ctx| app.try_board(ctx)));
+        }
+        let limit = planner_view::beside(line, &right);
+        let what = if app.planning.is_on_its_way() { "The board could not be read" } else { "This may not be up to date" };
+        theme::write(ui.painter(), line.left_center(), what, theme::strong(14.0), look.text, limit);
+        ui.add(Label::new(RichText::new(format!("It is on {host}. {why}")).font(theme::body(12.5)).color(look.soft)).wrap());
+    });
+    ui.add_space(18.0);
 }
 
 /// Where the plan of this board is kept as well, and how fresh it is.
@@ -706,14 +732,16 @@ pub fn sheet(app: &App, ui: &mut Ui, look: &Look, card: &mut Card) -> Reaction {
         }
         if kind == Kind::Task && !new && card.item.state == State::ToDo && board.waits_for(&card.item).is_empty() {
             ui.add_space(14.0);
-            small(ui, "To give this to an agent, say:", look.soft);
+            // Agents that were started elsewhere only see folders on this computer.
+            let near = app.planning.folder.is_local();
+            small(ui, if near { "To give this to an agent, say:" } else { "To give this to an agent in this window, say:" }, look.soft);
             ui.add_space(4.0);
             let text = work_on(&card.item.key);
             if copyable(ui, look, "instruction", &text) {
                 ui.ctx().copy_text(text);
             }
             ui.add_space(6.0);
-            if let Some(contact) = errand_view::offers(app, ui, look) {
+            if let Some(contact) = near.then(|| errand_view::offers(app, ui, look)).flatten() {
                 let card = card.clone();
                 out = Reaction::Do(Box::new(move |app, ctx| {
                     let key = card.item.key.clone();

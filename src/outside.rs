@@ -7,9 +7,9 @@ use eframe::egui::{Context, UserAttentionType, ViewportCommand};
 
 use crate::agent::{Agent, Change, Entry, Task, Verdict, Who, inside, load};
 use crate::app::{App, Dialog, Event};
-use crate::board;
 use crate::connect::{Client, Computer, Link};
 use crate::explorer::name_of;
+use crate::folder::Folder;
 use crate::machine::Machine;
 use crate::mail::{Answer, Letter, Mailbox, What};
 use crate::mcp;
@@ -26,6 +26,8 @@ pub struct Outside {
     pub mailbox: Option<Mailbox>,
     /// Letters to open, in order. Several may be about the same file.
     queue: VecDeque<Letter>,
+    /// Those for projects on servers that nobody can reach at the moment.
+    kept: Vec<Letter>,
     opening: bool,
     known: HashSet<String>,
     /// `None` keeps the search for agents off, which tests rely on.
@@ -38,6 +40,7 @@ pub struct Outside {
 
 /// The place that a letter is about.
 struct Spot {
+    machine: Machine,
     root: String,
     path: String,
     name: String,
@@ -66,11 +69,14 @@ impl App {
             letter.by = letter.by.filter(|by| self.agents.tasks.iter().any(|t| t.token == *by));
             match letter.answer {
                 Answer::Waiting if !self.outside.known.insert(letter.id.clone()) => {}
+                // It can wait until the user opens that project again.
+                Answer::Waiting if self.folder_of(&letter.root).is_none() => self.outside.kept.push(letter),
                 Answer::Waiting if matches!(letter.what, What::Plan { .. }) => self.receive_plan(ctx, letter),
                 Answer::Waiting => self.outside.queue.push_back(letter),
                 // Another window may be open, and the user may have answered there.
                 answer => {
                     self.outside.queue.retain(|l| l.id != letter.id);
+                    self.outside.kept.retain(|l| l.id != letter.id);
                     self.planning.plans.retain(|p| p.letter.id != letter.id);
                     let changes = self.agents.tasks.iter_mut().flat_map(|t| &mut t.changes);
                     for change in changes.filter(|c| c.verdict == Verdict::Waiting && c.letters.contains(&letter.id)) {
@@ -82,18 +88,39 @@ impl App {
         self.open_letters(ctx);
     }
 
+    /// The file of a letter could not be read. The letter waits until there is a connection.
+    pub fn keep_letter(&mut self, ctx: &Context, letter: Letter, why: &str) {
+        self.outside.opening = false;
+        if self.outside.queue.front().is_some_and(|l| l.id == letter.id) {
+            self.outside.queue.pop_front();
+            self.fail(ctx, format!("{} proposes a change to {}, which waits until Chevron can read the file: {why}", letter.agent, letter.what.name()));
+            self.outside.kept.push(letter);
+        }
+        self.open_letters(ctx);
+    }
+
+    /// A project on a server is open now, or its server is back.
+    pub fn open_kept_letters(&mut self, ctx: &Context) {
+        let kept = std::mem::take(&mut self.outside.kept);
+        if !kept.is_empty() {
+            kept.iter().for_each(|l| _ = self.outside.known.remove(&l.id));
+            self.receive(ctx, kept);
+        }
+    }
+
     fn spot(&self, letter: &Letter) -> Option<(Spot, What)> {
         match &letter.what {
             What::Note { title, text } => {
                 let project = self.memory.index.places.iter().find(|p| !p.notes && same_path(&p.path, &letter.root)).map(|p| p.name.clone());
                 let (name, path) = self.note_place(title)?;
                 let text = note_text(title, project.as_deref(), text);
-                Some((Spot { root: self.settings.notes.clone()?, path, name: name.clone() }, What::File { name, text }))
+                Some((Spot { machine: Machine::Local, root: self.settings.notes.clone()?, path, name: name.clone() }, What::File { name, text }))
             }
             What::Plan { .. } => None,
             What::Edit { name, .. } | What::File { name, .. } => {
-                let (path, name) = inside(&Machine::Local, &letter.root, name)?;
-                Some((Spot { root: letter.root.clone(), path, name }, letter.what.clone()))
+                let Folder { machine, root, .. } = self.folder_of(&letter.root)?;
+                let (path, name) = inside(&machine, &root, name)?;
+                Some((Spot { machine, root, path, name }, letter.what.clone()))
             }
         }
     }
@@ -110,7 +137,7 @@ impl App {
             return;
         }
         let Some(letter) = self.outside.queue.front().cloned() else { return };
-        let Some((Spot { root, path, name }, what)) = self.spot(&letter) else {
+        let Some((Spot { machine, root, path, name }, what)) = self.spot(&letter) else {
             self.outside.queue.pop_front();
             let why = if letter.what.file().is_some() { "This file is not inside the project." } else { "Memory Alpha is off." };
             self.answer(ctx, &[letter.id], &Answer::Failed(why.into()));
@@ -121,18 +148,22 @@ impl App {
             Some(change) if change.verdict == Verdict::Saving => return,
             held => held.map(|c| (c.before.clone(), c.after.clone())),
         };
-        let open = self.all_docs().find(|d| d.machine.is_local() && d.path.as_ref() == Some(&path)).map(|d| d.text.clone());
+        let open = self.all_docs().find(|d| d.machine.same(&machine) && d.path.as_ref() == Some(&path)).map(|d| d.text.clone());
         let flow = self.flow.clone();
         self.outside.opening = true;
         self.job(ctx, move || {
             let (before, base) = match held {
                 Some((before, after)) => (before, Some(after)),
                 None => {
-                    let text = open.or_else(|| load(&Machine::Local, &path).ok().map(|(doc, _)| doc.text));
+                    let text = open.or_else(|| load(&machine, &path).ok().map(|(doc, _)| doc.text));
+                    // Without a connection it only looks as if the file were not there.
+                    if text.is_none() && let Err(why) = Folder::new(machine.clone(), root.clone()).versions(std::slice::from_ref(&name)) {
+                        return Event::Unopened(letter, why);
+                    }
                     (text.clone(), text)
                 }
             };
-            let change = mcp::apply(&flow, base.as_deref(), &what).map(|after| Box::new(Change::new(Machine::Local, root, path.clone(), name, before, after)));
+            let change = mcp::apply(&flow, base.as_deref(), &what).map(|after| Box::new(Change::new(machine, root, path.clone(), name, before, after)));
             Event::Opened { letter, path, base, change }
         });
     }
@@ -178,8 +209,9 @@ impl App {
         let known = held.or_else(|| self.agents.tasks.iter().filter(from).find(|t| letter.by.is_some() || t.card == letter.task)).map(|t| t.id);
         let project = name_of(&letter.root).to_owned();
         let id = known.unwrap_or_else(|| {
-            let title = letter.task.as_ref().and_then(|key| Some(format!("{key} {}", board::title(&letter.root, key)?)));
-            self.agents.begin(Who::Outside(letter.agent.clone()), Machine::Local, letter.root.clone(), title.unwrap_or_else(|| project.clone()))
+            let title = letter.task.as_ref().and_then(|key| Some(format!("{key} {}", self.item_of(&letter.root, key)?.title)));
+            let folder = self.folder_of(&letter.root).unwrap_or_default();
+            self.agents.begin(Who::Outside(letter.agent.clone()), folder, title.unwrap_or_else(|| project.clone()))
         });
         let Some(task) = self.agents.task(id) else { return };
         if known.is_none() || letter.by.is_some() && task.card.is_none() {
@@ -211,9 +243,8 @@ impl App {
             1 => format!("a change to {name}"),
             n => format!("changes to {n} files"),
         };
-        let elsewhere = self.workspace.as_ref().is_none_or(|w| !w.machine.is_local() || !same_path(&w.root, &letter.root));
-        let place = if elsewhere { format!(" in {project}") } else { String::new() };
-        let room = self.room_of(&Machine::Local, &letter.root).unwrap_or(self.rooms.front());
+        let place = if self.is_open_here(&letter.root) { String::new() } else { format!(" in {project}") };
+        let room = self.room_at(&letter.root).unwrap_or(self.rooms.front());
         self.within(room, |app| {
             if app.agents.current.is_none() && app.agents.draft.is_empty() {
                 app.agents.current = Some(id);

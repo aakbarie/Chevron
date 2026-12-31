@@ -1360,7 +1360,7 @@ const SCENES: &[(&str, Step, f64)] = &[
         app.dialog = None;
         app.agents.tasks.clear();
         app.settings.show_agents = true;
-        let id = app.agents.begin(crate::agent::Who::Elsewhere(made_up_agent()), crate::machine::Machine::Local, in_demo("Apps/Flu Report"), "FR-9 Compare with last winter".into());
+        let id = app.agents.begin(crate::agent::Who::Elsewhere(made_up_agent()), in_demo("Apps/Flu Report").into(), "FR-9 Compare with last winter".into());
         app.agents.current = Some(id);
         if let Some(task) = app.agents.task(id) {
             use crate::agent::Entry;

@@ -6,9 +6,9 @@
 
 use eframe::egui::Context;
 
-use crate::app::App;
+use crate::app::{App, Event};
 use crate::board::{self, Board, Item, Kind};
-use crate::machine::{Expect, Fault, Machine};
+use crate::machine::{Expect, Fault};
 
 /// What a specification answers.
 pub const QUESTIONS: [&str; 4] = ["What is it for?", "What does it do?", "What does it leave out?", "What is still open?"];
@@ -123,16 +123,23 @@ impl App {
     /// Open the page about an epic. The first time, it has only the questions.
     pub fn open_spec(&mut self, ctx: &Context, key: &str) {
         let Some(item) = self.planning.board.get(key).filter(|i| i.kind == Kind::Epic) else { return };
-        let (path, text) = (board::spec_file(&self.planning.root, key), blank(item));
-        match Machine::Local.write(&path, text.as_bytes(), &Expect::New) {
-            result @ (Ok(_) | Err(Fault::Exists | Fault::Changed)) => {
-                self.dialog = None;
-                self.look_at_board(ctx);
-                // A new one is ready to write on.
-                self.open_at(ctx, path, gap(&text).filter(|_| result.is_ok()));
-            }
-            Err(Fault::Other(e)) => self.fail(ctx, format!("The specification could not be created: {e}")),
+        let (folder, text) = (self.planning.folder.clone(), blank(item));
+        let path = board::spec_file(&folder, key);
+        self.dialog = None;
+        self.job(ctx, move || {
+            let result = folder.machine.write(&path, text.as_bytes(), &Expect::New);
+            // A new one is ready to write on.
+            let line = gap(&text).filter(|_| result.is_ok());
+            Event::SpecMade { path, line, trouble: if let Err(Fault::Other(e)) = result { Some(e) } else { None } }
+        });
+    }
+
+    pub fn finish_spec(&mut self, ctx: &Context, path: String, line: Option<usize>, trouble: Option<String>) {
+        if let Some(why) = trouble {
+            return self.fail(ctx, format!("The specification could not be created: {why}"));
         }
+        self.look_at_board(ctx);
+        self.open_at(ctx, path, line);
     }
 
     /// The agent in this window that would get a question now.
@@ -152,9 +159,10 @@ impl App {
         self.settings.show_agents = true;
     }
 
-    /// The epic that a page is the specification of, if it belongs to the open project.
+    /// The epic that a page of the open project is the specification of.
     pub fn epic_of(&self, path: &str) -> Option<&Item> {
-        let name = Machine::Local.relative(&self.planning.root, path).filter(|_| !self.planning.root.is_empty())?;
+        let folder = &self.planning.folder;
+        let name = folder.machine.relative(&folder.root, path).filter(|_| !folder.root.is_empty())?;
         let key = name.replace('\\', "/").strip_prefix("board/")?.strip_suffix(".md")?.strip_suffix(board::SPEC)?.to_owned();
         self.planning.board.get(&key)
     }

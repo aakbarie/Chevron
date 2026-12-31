@@ -28,6 +28,7 @@ mod desk;
 mod lsp;
 #[cfg(target_os = "macos")]
 mod mac;
+mod folder;
 mod guide;
 mod guide_view;
 mod handover;
@@ -76,6 +77,7 @@ mod planning;
 mod project;
 mod prose;
 mod recall;
+mod relay;
 mod repo;
 mod request_form_view;
 mod requests;
@@ -107,6 +109,8 @@ mod terminal_view;
 mod tdx;
 mod team;
 mod theme;
+mod transfer;
+mod transfer_view;
 mod view;
 mod web;
 mod worker;
@@ -249,8 +253,16 @@ fn main() -> eframe::Result {
         && rest.len() < 2
     {
         // An agent started this. It reads and writes messages, and there is no window.
-        let project = settings::mailbox().ok_or("Chevron's own folder was not found.".into()).and_then(|m| Ok((mcp::project(rest.first().map(String::as_str))?, m)));
-        mcp::Server::new(project, settings::flow(), Settings::load).with_history(settings::history()).for_task(std::env::var(worker::TASK).ok()).serve(std::io::stdin().lock(), std::io::stdout());
+        let task = std::env::var(worker::TASK).ok();
+        if rest.first().is_some_and(|key| folder::is_far(key)) {
+            // Only the window has a connection to the server. Without it, the agent and the user hear why.
+            if let Err(why) = relay::pass_on(settings::doors(), task.as_deref(), std::io::stdin(), std::io::stdout()) {
+                mcp::Server::new(Err(why), settings::flow(), Settings::load).serve(std::io::stdin().lock(), std::io::stdout());
+            }
+            return Ok(());
+        }
+        let project = settings::mailbox().ok_or("Chevron's own folder was not found.".into()).and_then(|m| Ok((mcp::project(rest.first().map(String::as_str))?.into(), m)));
+        mcp::Server::new(project, settings::flow(), Settings::load).with_history(settings::history()).for_task(task).serve(std::io::stdin().lock(), std::io::stdout());
         return Ok(());
     }
     #[cfg(target_os = "macos")]

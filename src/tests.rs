@@ -1980,14 +1980,20 @@ impl Ui {
     /// Let a pretend Claude Code work in the window. It has the real tools of Chevron, and does what the function
     /// says: with the text of each question, a way to use a tool, and a way to say something.
     fn with_worker(act: impl Fn(&str, &dyn Fn(&str, serde_json::Value) -> String, &mut dyn FnMut(serde_json::Value)) + Send + Sync + 'static) -> Self {
-        use serde_json::{Value, json};
         let mut ui = Self::new();
-        let mailbox = Mailbox { folder: ui.dir.0.join("Agents") };
-        ui.app.watch_mail(&ui.ctx.clone(), mailbox.clone());
-        ui.app.agents.connected = vec![Agent::Claude];
+        ui.let_work(act);
+        ui
+    }
+
+    /// The same for a window that is there already.
+    fn let_work(&mut self, act: impl Fn(&str, &dyn Fn(&str, serde_json::Value) -> String, &mut dyn FnMut(serde_json::Value)) + Send + Sync + 'static) {
+        use serde_json::{Value, json};
+        let mailbox = Mailbox { folder: self.dir.0.join("Agents") };
+        self.app.watch_mail(&self.ctx.clone(), mailbox.clone());
+        self.app.agents.connected = vec![Agent::Claude];
         let act = std::sync::Arc::new(act);
-        ui.app.agents.start = Some(Box::new(move |_, ctx, agent, root, token| {
-            let server = crate::mcp::Server::new(Ok((root.to_owned(), mailbox.clone())), Flow::default(), Settings::default).for_task(Some(token.to_owned()));
+        self.app.agents.start = Some(Box::new(move |_, ctx, agent, root, token| {
+            let server = crate::mcp::Server::new(Ok((root.clone(), mailbox.clone())), Flow::default(), Settings::default).for_task(Some(token.to_owned()));
             let (ctx, act) = (ctx.clone(), act.clone());
             Ok(crate::worker::pretend::agent(agent, move || ctx.request_repaint(), move |m, say| {
                 let Some(text) = crate::worker::pretend::question(m) else { return true };
@@ -2015,7 +2021,6 @@ impl Ui {
                 true
             }))
         }));
-        ui
     }
 
     /// Wait until no agent works any more.
@@ -6713,7 +6718,7 @@ fn code_runs_on_the_server_that_its_file_is_on() {
 #[test]
 fn what_needs_this_computer_says_so() {
     let Some(mut ui) = Ui::on_a_server() else { return };
-    for command in [Command::ShowBoard, Command::ShowGit, Command::Deploy, Command::ShareProject, Command::NewTask] {
+    for command in [Command::Deploy, Command::ShareProject] {
         ui.app.run(&ui.ctx.clone(), command);
         ui.settle();
         assert!(ui.message().ends_with(" only for folders on this computer. This one is on lab."), "{command:?}: {}", ui.message());
