@@ -19,6 +19,7 @@ Chevron is a code editor for R and Python, written in Rust with egui, in which p
 - Clicks are collected while drawing and done afterwards, as `Action`.
 - Whatever leaves this computer goes through the library in `dataflow`. Nothing goes to an agent, a server or a service around it.
 - `App::decide` is the only way in which a proposed change is saved, and only a click of the user starts it.
+- Code that an agent wrote runs only for tests, and on a Mac only in the room of `src/locked.rs`. After it ran in a folder, Chevron doesn't write there any more: a link may lead somewhere else. Each run gets a new copy.
 - What happens is written into the audit log. `src/audited.rs` says for each kind of `Event` what that is, or why it is nothing. Never write down passwords, keys, or what code prints.
 - Comments say why, in plain words. Names are whole words.
 

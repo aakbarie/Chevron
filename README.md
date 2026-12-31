@@ -387,7 +387,26 @@ A proposal says at the top whether it works, in one sentence: "All 42 tests pass
 - **Rust** has to compile first. If it doesn't, the page shows the lines that are to blame, and says whether it compiled before the change. What is built stays in `target/checks` in your project, so the first time takes minutes and the next ones seconds.
 - If a change chooses other packages for Rust, the tests use only those that are on your computer already. Chevron doesn't fetch packages that an agent has chosen.
 
-Tests run on a copy of the project, on this computer, and the copy goes away afterwards. Files with passwords stay out of it, and so do data files outside the tests, unless you choose **Copy These Too**. Keys from Integrations and other variables that look like keys are not passed on. This is no locked room: tests can still use the network and other files, just as if you ran them yourself. Tests end after 15 minutes at the latest.
+Tests run on a copy of the project, on this computer, and the copy goes away afterwards. Files with passwords stay out of it, and so do data files outside the tests, unless you choose **Copy These Too**. Keys from Integrations and other variables that look like keys are not passed on. Tests end after 15 minutes at the latest.
+
+**On a Mac, the tests are kept in.** They run in the sandbox that macOS brings along, and so does everything that they start:
+
+| They can | They can't |
+|---|---|
+| Read and write in the copy, and in a folder for temporary files | Read or write any other file of yours, also not the data that the copy leaves out |
+| Read the programs and packages they need: R, Python, Rust, Homebrew, and those of the project | Change a program or a package |
+| Start other programs, and work together with them | Use the network, not even to reach another program on this computer |
+| | Ask other programs for something: open a page, read the clipboard or the keychain, control an app |
+
+- They can still find out whether a file with a certain name exists, but not what is in it.
+- Cargo first fetches packages that the project uses already. That happens outside, before any code runs. Building and testing happen inside. If the agent has changed which packages or which Rust the project uses, nothing is fetched.
+- `target/checks` in the project stays writable, because Rust builds there.
+- Python packages that you installed from a folder of your own (`pip install -e`) are not found, except for the project itself.
+- Some tests need more, such as a database, a web server or a cluster with `makePSOCKcluster`. If any fail, **Give Them Access** runs the tests of this project without the sandbox from then on, as if you ran them yourself. **Keep Them In** takes that back. The audit log says for each run what the tests could reach.
+
+**On Windows and Linux there is no sandbox yet.** Tests can use the network and all your files there, just as if you ran them yourself. The page says so before you press **Run Tests**.
+
+How far the sandbox is tested: with the real R, Python and Rust on a Mac with macOS 27. The tests try to read, write and connect to what they shouldn't, and also run ordinary ones. Apple calls the program behind it, `sandbox-exec`, outdated, but still ships it. If it is gone one day, tests don't run at all until you give them access.
 
 Projects on a server aren't checked. R tests have to be in `tests/testthat`, and Rust needs a `Cargo.toml` in the project's own folder. Tests of Rust may take up to 30 minutes with everything they build.
 
@@ -875,6 +894,8 @@ The Git tests need Git. They use settings and folders of their own, and no netwo
 `cargo test a_new_rust_program_works -- --ignored` and `cargo test tests_with_cargo -- --ignored` build a small project in `target/rust-check` with the installed Rust, and `cargo test a_new_app_works -- --ignored` a whole scientific app in `target/app-check`. That one needs the network, and takes some minutes the first time. On Linux, `scripts/linux.sh projects` runs all of them, and so does GitHub for every push.
 
 Tests that start real programs, such as R, Python or a shell, are left out of a plain `cargo test`, because security software may report them. `cargo test -- --ignored with_the_installed` runs them. `with_the_installed_ssh` needs a `cargo build` before it.
+
+`cargo test checks::tests -- --ignored` runs tests with the installed R, Python and Rust, on a Mac also in the sandbox. One of them needs pytest and Ruff in `target/checks/python`. A sandbox can't start inside another one, so the tests in `src/locked.rs` fail if you run them there.
 
 `cargo test the_real_rules -- --ignored` takes a request through your own rules. Set `CHEVRON_TEST_RULES` to their folder first. It works on a copy, and never touches real requests.
 

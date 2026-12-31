@@ -6947,6 +6947,47 @@ fn failures_are_shown_and_go_back_to_the_agent() {
 }
 
 #[test]
+fn tests_are_kept_in_until_the_user_gives_them_access() {
+    use std::sync::{Arc, Mutex};
+    let (mut ui, _) = Ui::with_checks();
+    let inner = ui.app.checks.runner.clone().unwrap();
+    let rooms: Arc<Mutex<Vec<bool>>> = Arc::default();
+    let seen = Arc::clone(&rooms);
+    ui.app.checks.runner = Some(Arc::new(move |job, brake, hear| {
+        if job.copy.is_some() {
+            seen.lock().unwrap().push(job.room.is_some());
+        }
+        inner(job, brake, hear)
+    }));
+    ui.count_becomes("two\n");
+    ui.wait_for(|ui| ui.sees("Run Tests"));
+    ui.click("Run Tests");
+    ui.wait_for(|ui| ui.sees("1 of 2 tests fails with this change."));
+    let can = crate::locked::CAN;
+    assert_eq!(rooms.lock().unwrap().drain(..).collect::<Vec<_>>(), [can, can], "also when it looks what failed before");
+    let line = "The tests ran without the network, and with no files but a copy of the project.";
+    assert_eq!(ui.noted().unwrap().contains(line), can);
+    assert_eq!(ui.sees("Give Them Access"), can);
+    if !can {
+        return assert!(!ui.sees("Keep Them In"), "nobody is promised what this computer cannot do");
+    }
+    ui.click("Give Them Access");
+    ui.wait_for(|ui| ui.sees("Keep Them In"));
+    assert!(ui.app.settings.unlocked.len() == 1 && !ui.sees("Give Them Access"));
+    assert_eq!(rooms.lock().unwrap().drain(..).collect::<Vec<_>>(), [false, false]);
+    assert!(!ui.noted().unwrap().contains(line));
+    ui.click("Keep Them In");
+    ui.wait_for(|ui| ui.sees("Give Them Access"));
+    assert!(ui.app.settings.unlocked.is_empty() && rooms.lock().unwrap().iter().all(|r| *r));
+    // Tests that pass need nothing else, so there is nothing to ask.
+    ui.count_becomes("one and a half\n");
+    ui.wait_for(|ui| ui.sees("Run Tests"));
+    ui.click("Run Tests");
+    ui.wait_for(|ui| ui.sees("All 2 tests pass with this change."));
+    assert!(!ui.sees("Give Them Access") && !ui.sees("Keep Them In"));
+}
+
+#[test]
 fn an_agent_in_the_window_is_asked_to_correct_its_work() {
     let (mut ui, _) = Ui::with_checks();
     ui.ask("Count better");

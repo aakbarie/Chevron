@@ -6,8 +6,9 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::thread;
 
-use super::{Brake, Copy, Fault, News, Order, Outcome, State, Test, is_key};
+use super::{Brake, Copy, Fault, News, Order, Outcome, Side, State, Test, is_key};
 use crate::cargo;
+use crate::locked::Room;
 use crate::machine::hidden;
 
 /// What Rust does here. Tests put something of their own in its place.
@@ -27,6 +28,8 @@ pub struct Job {
     /// Use only packages that are on this computer.
     pub offline: bool,
     pub args: Vec<String>,
+    /// What it can reach. `None` for everything.
+    pub room: Option<Room>,
 }
 
 impl Hands {
@@ -59,9 +62,6 @@ fn faults(said: &str) -> Vec<Fault> {
 fn run(job: &Job, brake: &Brake, hear: &mut dyn FnMut(&str)) -> Result<(), String> {
     let cargo = cargo::find().ok_or("Rust is not on this computer. It comes from rustup.rs.")?;
     let folder = job.copy.to_string_lossy();
-    if let Some(version) = cargo::version(&cargo, &folder) {
-        hear(&format!("cargo {version}"));
-    }
     let args: Vec<&str> = job.args.iter().map(String::as_str).collect();
     let set = |command: &mut Command| {
         for (name, _) in std::env::vars_os().filter(|(name, _)| name.to_str().is_some_and(is_key)) {
@@ -71,7 +71,15 @@ fn run(job: &Job, brake: &Brake, hear: &mut dyn FnMut(&str)) -> Result<(), Strin
         if job.offline {
             command.env("CARGO_NET_OFFLINE", "true");
         }
+        if let Some(room) = &job.room {
+            *command = room.shut(command);
+            command.stdin(Stdio::null());
+        }
     };
+    // A project can say which Rust it wants, so this is about the copy, too.
+    if let Some(version) = cargo::version(&cargo, &folder, &set) {
+        hear(&format!("cargo {version}"));
+    }
     cargo::run(&cargo, &folder, &args, &set, brake, hear)
 }
 
@@ -103,7 +111,7 @@ pub fn edition(name: &str, text_of: &dyn Fn(&str) -> Option<String>) -> Option<S
 /// Whether a file has something to do with which packages a project uses.
 fn chooses_packages(name: &str) -> bool {
     let file = crate::document::file_name(name);
-    matches!(file, "Cargo.toml" | "Cargo.lock") || name.starts_with(".cargo/")
+    matches!(file, "Cargo.toml" | "Cargo.lock" | "rust-toolchain" | "rust-toolchain.toml") || name.starts_with(".cargo/")
 }
 
 pub fn is_test(name: &str) -> bool {
@@ -165,32 +173,63 @@ fn find(copy: &Copy, name: &str) -> Option<(String, usize)> {
     }
     let start = format!("fn {}(", name.rsplit("::").next().unwrap_or(name));
     copy.names.iter().filter(|n| n.ends_with(".rs")).find_map(|n| {
-        let text = std::fs::read_to_string(copy.at.join(n)).ok()?;
+        // A test may have put something else in the place of a file.
+        let path = std::fs::canonicalize(copy.at.join(n)).ok().filter(|p| p.is_file() && std::fs::canonicalize(&copy.at).is_ok_and(|at| p.starts_with(at)))?;
+        let text = std::fs::read_to_string(path).ok()?;
         let line = text.lines().position(|l| l.contains(&start))?;
         Some((n.clone(), line + 1))
     })
+}
+
+/// A room for Cargo. It can read all packages, but not the passwords for places where packages are published.
+fn room(order: &Order, copy: &Copy, built: &Path) -> Room {
+    let mut room = Room::new(Path::new(&order.root), &copy.spare, &copy.at);
+    let home = |name, usual| std::env::var_os(name).map_or_else(|| crate::places::home().join(usual), PathBuf::from);
+    let cargo = home("CARGO_HOME", ".cargo");
+    for part in ["bin", "registry", "git", "config", "config.toml", "env", ".package-cache", ".package-cache-mutate", ".global-cache"] {
+        room.also_read(&cargo.join(part));
+    }
+    room.also_read(&home("RUSTUP_HOME", ".rustup"));
+    room.also_write(built);
+    room
 }
 
 /// Build the copy and run its tests, and again without the changes if something is wrong.
 pub(super) fn test(hands: &Hands, order: &Order, copy: &Copy, brake: &Brake, tell: &dyn Fn(News)) -> Result<(), String> {
     let offline = order.pieces.iter().any(|p| chooses_packages(&p.name));
     let built = Path::new(&order.root).join("target").join("checks");
-    let job = |args: Vec<String>| Job { copy: copy.at.clone(), built: built.clone(), offline, args };
+    if order.locked {
+        std::fs::create_dir_all(&built).map_err(|e| e.to_string())?;
+    }
+    let job = |copy: &Copy, args: Vec<String>| {
+        let room = order.locked.then(|| room(order, copy, &built));
+        Job { copy: copy.at.clone(), built: built.clone(), offline: offline || order.locked, args, room }
+    };
     let words = |all: &[&str]| all.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
-    let mut heard = follow(hands, &job(words(&["test", "--no-fail-fast"])), brake, tell)?;
+    // Packages that the project uses anyway may still have to come from the network. Fetching them runs none of their
+    // code, and none of the agent's: this copy is new, and what the agent has changed is not about packages.
+    let fetched = if order.locked && !offline {
+        let host = format!("{}-apple-darwin", std::env::consts::ARCH);
+        let fetch = Job { copy: copy.at.clone(), built: built.clone(), offline: false, args: words(&["fetch", "--target", &host]), room: None };
+        follow(hands, &fetch, brake, &|_| {}).unwrap_or_default()
+    } else {
+        Heard::default()
+    };
+    let mut heard = follow(hands, &job(copy, words(&["test", "--no-fail-fast"])), brake, tell)?;
     if brake.is_pulled() {
         return Ok(());
     }
     if !heard.broken.is_empty() {
         heard.broken.into_iter().for_each(|fault| tell(News::Broken(fault)));
         tell(News::State(State::Comparing));
-        copy.put(&order.pieces, |p| p.before.clone()).map_err(|e| e.to_string())?;
-        if follow(hands, &job(words(&["test", "--no-run"])), brake, &|_| {}).is_ok_and(|h| !h.broken.is_empty()) {
+        let copy = Copy::make(order, Side::Before, brake)?;
+        if follow(hands, &job(&copy, words(&["test", "--no-run"])), brake, &|_| {}).is_ok_and(|h| !h.broken.is_empty()) {
             tell(News::BrokenBefore);
         }
         return Ok(());
     }
-    if let Some(why) = heard.trouble {
+    // Why something could not be fetched says more than that it is not there.
+    if let Some(why) = heard.trouble.map(|why| fetched.trouble.unwrap_or(why)) {
         let more = if offline { "\nThis change is about packages, and Chevron does not fetch any that an agent has chosen." } else { "" };
         return Err(why + more);
     }
@@ -205,11 +244,11 @@ pub(super) fn test(hands: &Hands, order: &Order, copy: &Copy, brake: &Brake, tel
         tell(News::Test(test.clone()));
     }
     tell(News::State(State::Comparing));
-    copy.put(&order.pieces, |p| p.before.clone()).map_err(|e| e.to_string())?;
+    let copy = Copy::make(order, Side::Before, brake)?;
     let only = heard.failed.iter().map(|f| f.test.name.clone());
     let args = words(&["test", "--no-fail-fast", "--", "--exact"]).into_iter().chain(only).collect();
     // If this goes wrong, the failures simply count as new.
-    let earlier = follow(hands, &job(args), brake, &|_| {}).unwrap_or_default();
+    let earlier = follow(hands, &job(&copy, args), brake, &|_| {}).unwrap_or_default();
     let before = heard.failed.iter().filter(|f| earlier.failed.iter().any(|e| e.of == f.of && e.test.name == f.test.name));
     tell(News::Before(before.map(|f| (f.test.file.clone(), f.test.name.clone())).collect()));
     Ok(())

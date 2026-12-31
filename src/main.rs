@@ -28,6 +28,7 @@ mod debug_view;
 mod deploy;
 mod deploy_view;
 mod desk;
+mod locked;
 mod lsp;
 #[cfg(target_os = "macos")]
 mod mac;

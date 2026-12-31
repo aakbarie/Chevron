@@ -456,15 +456,21 @@ What an agent writes is only a proposal until you accept it.
 
 1. When the agent proposes changes, press Ctrl+R (Cmd+R on a Mac). The page shows each file: what goes is red, and what comes is green.
 2. Read the first line. It says whether the change was tested and what came out.
-3. If it is not tested yet, select **Run Tests**. This runs what the agent wrote, so read it first.
+3. If it is not tested yet, look at the line below that. On a Mac, it says that the tests get no network and none of your other files. On Windows and Linux they can use both, so read what the agent wrote first.
+4. Select **Run Tests**.
 
    ![Two changed files, and above them the sentence: All 42 tests pass with this change](images/review.png)
 
-4. Select **Accept** or **Reject** for each file, or **Accept All** at the top. Accepted changes are saved at once.
+5. Select **Accept** or **Reject** for each file, or **Accept All** at the top. Accepted changes are saved at once.
 
 If tests fail, the page names them. It also says which ones failed before the change. You can send the failures back to the agent with the button below them.
 
 ![A change with the red sentence: 1 of 42 tests fails because of this change, and 1 failed before](images/tests-fail.png)
+
+On a Mac, tests that need a database, a website or another file of yours fail, because they are kept in. If that is the reason, and you trust what the agent wrote:
+
+1. Select **Give Them Access**. The tests run again, now with the network and all your files. That counts for this project from now on.
+2. To take it back, select **Keep Them In** on the same page.
 
 If the page says that a file has hidden characters in it, look for the red marks in the changes. Such characters don't show in most programs, and can make code look different from what it does. Select **Reject** if you don't know why they are there.
 
@@ -569,7 +575,7 @@ This is true for agents in the window, and for others as long as they use only C
 | Search your other projects and notes, unless you switched them off | See passwords, keys, or numbers that point at a person. They are taken out first. |
 | Propose changes to files, new files and notes | Save anything. You accept or reject every change. |
 | Propose a plan, and take tasks from the board | Say that a task is done. Only you can. |
-| See which tests passed or failed with its change | Run your code, or use the buttons in this window |
+| See which tests passed or failed with its change | Run your code, or use the buttons in this window. Only you start the tests, unless you selected **Always Run**. |
 | See the coordinate systems and columns of your open maps, and what Chevron found wrong | See where anything on a map is, or a value from it |
 | Look things up in this guide | Publish something, or push to GitHub |
 
@@ -1120,6 +1126,7 @@ Chevron is new. These parts pass their tests, but only with pretend programs and
 | Folders on a server | A real server |
 | Maps | Windows, and folders on a server |
 | The audit log | Windows and Linux |
+| Tests that are kept in | Macs before macOS 27. Windows and Linux can't do this yet. |
 | Agents on a server | A real one |
 | Mac | Computers with an Intel processor, and systems before macOS 27 |
 | Windows | Everything that is newer than the first versions, such as requests and the split screen |
@@ -1156,6 +1163,7 @@ Look for the message, or for what you see. If it isn't here, ask an agent in Che
 | “Claude Code is not signed in, or its sign-in has ended” | Copy the command below that sentence into a terminal and press Enter. Sign in on the page that opens. Then ask again. |
 | “Claude Code ended without saying why” | Ask again. Chevron starts it anew and tells it what was said before. |
 | Copilot answers, but it doesn't see your project | Ask the administrators of your organization to turn on the policies “Copilot CLI” and “MCP servers in Copilot”. |
+| Tests fail on a Mac with “Operation not permitted” or “cannot be opened” | The tests want something outside of the copy. Read what the agent wrote. If you trust it, select **Give Them Access**. |
 | An agent in a terminal needs you, but the dot on its tab isn't amber | Chevron only notices if the agent rings the bell of the terminal. Look for “bell” or “notifications” in the agent's own settings. |
 
 ### Programs in Rust
