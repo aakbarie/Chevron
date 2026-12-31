@@ -41,6 +41,7 @@ Agents can read this guide too, so you can ask an agent in Chevron how something
 ### Work with agents
 
 - [How to ask an agent and let it change your code](#how-to-ask-an-agent-and-let-it-change-your-code)
+- [How to use Chevron Agent with a model of your own](#how-to-use-chevron-agent-with-a-model-of-your-own)
 - [How to use models from Microsoft Foundry](#how-to-use-models-from-microsoft-foundry)
 - [How to use an agent that you start somewhere else](#how-to-use-an-agent-that-you-start-somewhere-else)
 - [How to see code, a terminal and agents side by side](#how-to-see-code-a-terminal-and-agents-side-by-side)
@@ -85,7 +86,7 @@ Agents can read this guide too, so you can ask an agent in Chevron how something
 | R or Python | To run code. Requests need R as well. |
 | Rust | To write a program in it, or an app from your research. It needs no administrator. |
 | Git | To keep a history of your work, and for GitHub |
-| Claude Code or GitHub Copilot, with an account of your own | To work with an agent in the window |
+| Claude Code or GitHub Copilot with an account of your own, or a model for Chevron Agent | To work with an agent in the window |
 
 Only the first one is needed to start. You can add the others later.
 
@@ -487,12 +488,12 @@ You do this once.
 
    ![The window Connect Agents. Under In this window, the switch beside Claude Code is on](images/connect-agents.png)
 
-2. Under **In this window**, turn on the switch beside Claude Code or GitHub Copilot. If it says **Not found here**, the program isn't installed on this computer.
+2. Under **In this window**, turn on the switch beside Claude Code or GitHub Copilot. If it says **Not found here**, the program isn't installed on this computer. Chevron Agent is a part of Chevron, but [it needs a model first](#how-to-use-chevron-agent-with-a-model-of-your-own).
 3. Select **Done**. A field to write in is at the bottom of the column now.
 
 The buttons **Connect** further down are for something else: agents that [you start somewhere else](#how-to-use-an-agent-that-you-start-somewhere-else). They don't give you a field to write in.
 
-The agent works with your own account. If it isn't signed in, Chevron shows a command after your first question. Copy it into a [terminal](#how-to-use-a-terminal), press Enter, and sign in on the page that opens. Then ask again.
+Claude Code and GitHub Copilot work with your own account. If the agent isn't signed in, Chevron shows a command after your first question. Copy it into a [terminal](#how-to-use-a-terminal), press Enter, and sign in on the page that opens. Then ask again.
 
 ### Ask a question or ask for a change
 
@@ -552,9 +553,58 @@ The ring above the field shows how the agent is doing.
 
 To stop it, select **Stop** beside the ring.
 
+## How to use Chevron Agent with a model of your own
+
+Chevron Agent is an agent that belongs to Chevron. You don't install anything for it. You choose the model that it thinks with, and what the agent reads goes to that model and nowhere else.
+
+### Connect a model
+
+| Where the model is | What you need |
+|---|---|
+| Microsoft Foundry | The name of the resource, a key, and the name of a deployment with a Claude model |
+| Amazon Bedrock | The region, an API key for Bedrock, and the name of a Claude model |
+| Ollama, on this computer | Ollama has to be running, with a model that can use tools. No key. |
+
+1. Open the list of commands and select **Connect a Model…**.
+2. Select the place where your model is.
+3. Fill in the fields. Paste the key yourself, and never give it to an agent.
+
+   ![The window Connect a Model in Microsoft Foundry, with a resource, a hidden key and the name of a deployment](images/connect-model.png)
+
+4. Select **Connect**. Chevron asks the model one very short question. With a model in the cloud, this costs a tiny amount.
+
+If the model answers, Chevron Agent is switched on and uses it. If not, a red sentence says what is wrong.
+
+A model on your own computer costs nothing, and what you ask stays with you. It is also slower, and makes more mistakes than a large one. If the name of a model in Ollama ends with “cloud”, it doesn't run on your computer: Ollama sends your questions to its own servers.
+
+### Work with it
+
+You [ask it and review its changes](#how-to-ask-an-agent-and-let-it-change-your-code) like any other agent. Three things are different:
+
+- For longer work, it shows a list of its steps. A tick means that a step is done, and a dot means that it works on it.
+- When it is done, a grey line says how many tokens it used. Tokens are pieces of words, and you pay for them. Models in Ollama have no such line.
+- After 60 steps for one question it stops and tells you what is left. Ask it to go on if it should.
+
+![Chevron Agent at work, with its list of three steps: one is done, one goes on, and one is still to do](images/own-agent.png)
+
+### See a plan before it changes anything
+
+1. Select **Plan First** below the field where you write. The words turn blue.
+2. Write what you want, and press Enter. The agent looks around and says what it would do. It can't propose changes now.
+3. If you like the plan, select **Plan First** again to turn it off. Then write “Go ahead”, or say what should be different.
+
+### Change the model
+
+You can connect several models, for example a large one for hard questions and a small one for quick ones.
+
+1. Select the name of the model below the field where you write. It is only there if you have more than one.
+2. Select another model. The conversation goes on, and the new model learns what was said before.
+
+To remove a model, open **Connect a Model…** and select the cross beside it. If no other model needs its key, Chevron forgets the key too.
+
 ## How to use models from Microsoft Foundry
 
-Use this if your organization has models in Microsoft Foundry, and the agents in the window should work with those instead of with your own account. What you tell the agent then goes to that resource.
+Use this if your organization has models in Microsoft Foundry, and Claude Code or GitHub Copilot should work with those instead of with your own account. For Chevron Agent, [connect a model](#how-to-use-chevron-agent-with-a-model-of-your-own) instead. What you tell the agent then goes to that resource.
 
 You need three things from the people who look after Foundry: the name of the resource, a key, and the name of a deployment. A deployment is a model that somebody has set up in the resource.
 
@@ -794,7 +844,7 @@ You say what you want, and an agent proposes the milestones, epics and tasks. Yo
 
 1. On the left, select **Board**.
 2. If the board is empty, type what should be ready first. Then select the blue button that begins with “Plan with”.
-3. If Chevron asks who should plan this, select Claude Code or GitHub Copilot.
+3. If Chevron asks who should plan this, select one of the agents.
 4. Wait for the plan. The board shows what the agent is doing.
 5. Remove the tick from everything that you don't want.
 
@@ -865,7 +915,9 @@ The page then lists all your keys. The switch beside each one turns it on or off
 
 ![A list of integrations, each with the names of its variables and a switch](images/integrations.png)
 
-Agents see neither the key nor its name. On a Mac and on Linux, Chevron forgets the keys when you close it, and you type them again the next time. Windows keeps them safely.
+Agents see neither the key nor its name. Windows and a Mac keep the keys safely. On Linux, Chevron forgets them when you close it, and you type them again the next time.
+
+After an update of Chevron, a Mac may ask whether Chevron may use a key from your keychain. Type the password of your Mac, and select “Always Allow”.
 
 ## How to keep a history and use GitHub
 
@@ -1200,6 +1252,7 @@ Some keys have names here: Period is the full stop, Equals is `=`, Minus is `-`,
 | Ask an Agent… | Ctrl+L | Cmd+L |
 | Review Changes | Ctrl+R | Cmd+R |
 | Connect Agents… | – | – |
+| Connect a Model… | – | – |
 | Connect Microsoft Foundry… | – | – |
 | Let Agents Use This Project: On or Off | – | – |
 | What Left This Computer… | – | – |
@@ -1290,7 +1343,7 @@ You don't need this for your daily work. It helps when you move to another compu
 | Settings, and text that wasn't saved yet | `%APPDATA%\Chevron` | `~/.config/chevron` |
 | The history of what agents proposed | `%LOCALAPPDATA%\Chevron\History` | `~/.local/share/chevron/History` |
 | The audit log, if you turned it on | `%LOCALAPPDATA%\Chevron\Audit Log` | `~/.local/share/chevron/Audit Log` |
-| Keys and passwords | The Credential Manager of Windows | Nowhere. Chevron forgets them when you close it. |
+| Keys and passwords | The Credential Manager of Windows | On a Mac, the keychain. On Linux, nowhere: Chevron forgets them when you close it. |
 
 In a project itself:
 
@@ -1309,6 +1362,7 @@ Chevron is new. These parts pass their tests, but only with pretend programs and
 | Part | What is missing |
 |---|---|
 | Agents in the window | A whole task with a real account of Claude Code or GitHub Copilot |
+| Chevron Agent | A real model in Microsoft Foundry or in Amazon Bedrock, and long work with one in Ollama |
 | Microsoft Foundry | A real resource, and Claude Code without a key |
 | Publishing | A real server with Posit Connect |
 | GitHub | Signing in, connecting with a key, and sending to the real github.com or a GitHub Enterprise |
@@ -1358,6 +1412,10 @@ Look for the message, or for what you see. If it isn't here, ask an agent in Che
 | “Claude Code ended without saying why” | Ask again. Chevron starts it anew and tells it what was said before. |
 | “… did not let Claude Code in”, with Microsoft Foundry | The key has changed or ended. Open **Connect Microsoft Foundry…** and paste the new one. |
 | “… has no deployment that Claude Code can use” | Compare the name in **Connect Microsoft Foundry…** with the list of deployments in the portal. |
+| “… did not let Chevron Agent in with this key” | The key is wrong, or has ended. Open **Connect a Model…**, select the same place, and connect the model again with the new key. |
+| “… has no model with the name …” | Compare the name with the list in the portal, in the AWS console, or with what `ollama list` shows. Then connect the model under its right name. |
+| “Ollama does not answer on this computer” | Start Ollama, and ask again. |
+| “Ollama lets this model read only … tokens at a time” | Give it more room. In the settings of Ollama, set the context length to 32,000 or more, and start Ollama again. |
 | Copilot answers, but it doesn't see your project | Ask the administrators of your organization to turn on the policies “Copilot CLI” and “MCP servers in Copilot”. |
 | Tests fail on a Mac with “Operation not permitted” or “cannot be opened” | The tests want something outside of the copy. Read what the agent wrote. If you trust it, select **Give Them Access**. |
 | An agent in a terminal needs you, but the dot on its tab isn't amber | Chevron only notices if the agent rings the bell of the terminal. Look for “bell” or “notifications” in the agent's own settings. |
@@ -1375,8 +1433,8 @@ Look for the message, or for what you see. If it isn't here, ask an agent in Che
 | What you see | What to do |
 |---|---|
 | “The rules do not work” on the page with requests | Read the sentence below it. Often a package for R is missing, or the folder was moved. Then select **Try Again**. |
-| A script no longer finds its key on a Mac or on Linux | Chevron forgets keys when you close it. Select **Integrations** and type the key again. |
-| “The key for Microsoft Foundry is not here any more” | On a Mac and on Linux, Chevron forgets keys when you close it. Open **Connect Microsoft Foundry…** and paste the key again. |
+| A script no longer finds its key on Linux | Chevron forgets keys when you close it. Select **Integrations** and type the key again. |
+| “The key for … is not here any more” | On Linux, Chevron forgets keys when you close it. On a Mac, you may have selected “Deny” when it asked for the key. Open **Connect a Model…** or **Connect Microsoft Foundry…** and paste the key again. |
 | The server “could not sign in” during a pull or a push | Follow the steps under [How to connect GitHub with a key](#how-to-connect-github-with-a-key). Then Chevron uses the key of this computer for projects on a server, too. |
 | “This project starts programs of its own” on the page **Git** | Read the list. If you know where the project comes from, select **Use Git Here**. |
 | “… does not know the key of this computer yet” | Follow the steps under [How to connect GitHub with a key](#how-to-connect-github-with-a-key) from **Copy** on. The page for keys must be the one of the same server. |

@@ -9,15 +9,15 @@ use crate::theme::{self, Kind, Look};
 use crate::view::Action;
 use crate::web;
 
-struct Field<'a> {
-    label: &'a str,
-    id: &'static str,
-    hint: &'a str,
-    hidden: bool,
+pub struct Field<'a> {
+    pub label: &'a str,
+    pub id: &'static str,
+    pub hint: &'a str,
+    pub hidden: bool,
 }
 
 /// Says whether the user pressed Enter in it.
-fn field(ui: &mut Ui, look: &Look, field: Field, text: &mut String, free: bool) -> bool {
+pub fn field(ui: &mut Ui, look: &Look, field: Field, text: &mut String, free: bool) -> bool {
     small(ui, field.label, look.soft);
     ui.add_space(2.0);
     let hint = RichText::new(field.hint).color(look.soft);
@@ -25,6 +25,18 @@ fn field(ui: &mut Ui, look: &Look, field: Field, text: &mut String, free: bool) 
     let input = ui.add_enabled(free, input.desired_width(f32::INFINITY));
     ui.add_space(8.0);
     input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+}
+
+/// First what it means, then what the service said about it.
+pub fn trouble(ui: &mut Ui, look: &Look, why: &str) {
+    ui.add_space(10.0);
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = vec2(0.0, 4.0);
+        for (i, part) in why.split("\n\n").enumerate() {
+            let text = RichText::new(part);
+            ui.add(Label::new(if i == 0 { text.font(theme::body(13.5)).color(look.danger) } else { text.font(theme::code(12.0)).color(look.soft) }).wrap());
+        }
+    });
 }
 
 fn title(ui: &mut Ui, look: &Look, text: &str) {
@@ -35,7 +47,7 @@ fn title(ui: &mut Ui, look: &Look, text: &str) {
 
 pub fn sheet(app: &App, ui: &mut Ui, look: &Look, joining: &mut Joining) -> Reaction {
     let there = app.settings.foundry.is_some();
-    heading(ui, look, &format!("Connect {NAME}"), "The agents in this window then use models from your organisation's own resource, and what they are told goes there. They stay the programs that are installed here.");
+    heading(ui, look, &format!("Connect {NAME}"), "Claude Code and GitHub Copilot then use models from your organisation's own resource, and what they are told goes there. They stay the programs that are installed here.");
     ui.add_space(12.0);
     let free = !joining.busy;
     let mut enter = false;
@@ -59,16 +71,8 @@ pub fn sheet(app: &App, ui: &mut Ui, look: &Look, joining: &mut Joining) -> Reac
             enter |= field(ui, look, Field { label: "Which model that is", id: "behind", hint: "Such as gpt-5.4. Empty: its name says so", hidden: false }, &mut joining.behind, free);
         }
     });
-    if let Some(trouble) = &joining.trouble {
-        ui.add_space(10.0);
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing = vec2(0.0, 4.0);
-            for (i, part) in trouble.split("\n\n").enumerate() {
-                // First what it means, then what the resource said about it.
-                let text = RichText::new(part);
-                ui.add(Label::new(if i == 0 { text.font(theme::body(13.5)).color(look.danger) } else { text.font(theme::code(12.0)).color(look.soft) }).wrap());
-            }
-        });
+    if let Some(why) = &joining.trouble {
+        trouble(ui, look, why);
     }
     let ready = free && !joining.resource.trim().is_empty() && !(joining.claude.trim().is_empty() && joining.copilot.trim().is_empty());
     let connect = |joining: &Joining| -> Action {

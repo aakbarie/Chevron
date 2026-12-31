@@ -1,7 +1,13 @@
 //! Talks to a web server, and keeps the keys for it.
 //!
 //! On Windows both are the system's own: WinHTTP knows the proxy and the certificates of the organisation,
-//! and the Credential Manager keeps keys encrypted. Elsewhere, `curl` does the talking.
+//! and the Credential Manager keeps keys encrypted. Elsewhere, `curl` does the talking. A Mac keeps the keys in
+//! its keychain, and on Linux they are only in memory.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::Arc;
+use std::time::Duration;
 
 /// What the server answered.
 #[derive(Debug)]
@@ -48,19 +54,92 @@ impl Address {
 
 /// Ask a server and wait for the answer. Never goes on to another address by itself, so a key stays where it belongs.
 pub fn send(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], seconds: u32) -> Result<Reply, String> {
-    let address = Address::new(url).ok_or("this is not a web address")?;
+    system::send(method, &checked(url, headers)?, headers, body, seconds)
+}
+
+fn checked(url: &str, headers: &[(&str, &str)]) -> Result<Address, String> {
     if headers.iter().any(|(_, value)| value.contains(['\r', '\n'])) {
         return Err("the key contains a line break".into());
     }
-    system::send(method, &address, headers, body, seconds)
+    Address::new(url).ok_or_else(|| "this is not a web address".into())
+}
+
+/// What arrives of an answer, in this order.
+enum Part {
+    /// The status, and after how many seconds the server wants to be asked again.
+    Head { status: u16, later: Option<u64> },
+    More(Vec<u8>),
+}
+
+/// An answer that is read while the server still writes it. Letting go of it ends the connection.
+pub struct Stream {
+    pub status: u16,
+    pub later: Option<u64>,
+    parts: Receiver<Result<Part, String>>,
+    stop: Arc<AtomicBool>,
+    /// What does the talking, so that it ends together with this.
+    _line: system::Line,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Cut {
+    /// The user does not want the rest.
+    Stopped,
+    Broken(String),
+}
+
+/// Ask a server, and read the answer bit by bit. Gives up when nothing arrives for this many seconds, or once `stop` is set.
+pub fn stream(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], silence: u32, stop: &Arc<AtomicBool>) -> Result<Stream, Cut> {
+    let address = checked(url, headers).map_err(Cut::Broken)?;
+    let (tell, parts) = channel();
+    let line = system::listen(method, &address, headers, body, silence, tell).map_err(Cut::Broken)?;
+    let mut stream = Stream { status: 0, later: None, parts, stop: stop.clone(), _line: line };
+    match stream.part()? {
+        Some(Part::Head { status, later }) => (stream.status, stream.later) = (status, later),
+        _ => return Err(Cut::Broken("the server ended the connection".into())),
+    }
+    Ok(stream)
+}
+
+impl Stream {
+    fn part(&self) -> Result<Option<Part>, Cut> {
+        loop {
+            if self.stop.load(Ordering::Relaxed) {
+                return Err(Cut::Stopped);
+            }
+            match self.parts.recv_timeout(Duration::from_millis(100)) {
+                Ok(part) => return part.map(Some).map_err(Cut::Broken),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Ok(None),
+            }
+        }
+    }
+
+    /// The next bit. `None` at the end.
+    pub fn more(&mut self) -> Result<Option<Vec<u8>>, Cut> {
+        Ok(self.part()?.and_then(|p| if let Part::More(bytes) = p { Some(bytes) } else { None }))
+    }
+
+    /// All that is left, for an answer that is short.
+    pub fn rest(&mut self) -> Result<Vec<u8>, Cut> {
+        let mut out = Vec::new();
+        while let Some(bytes) = self.more()? {
+            out.extend(bytes);
+            if out.len() > 1024 * 1024 {
+                break;
+            }
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(windows)]
 mod system {
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
+    use std::sync::mpsc::Sender;
 
-    use super::{Address, Reply};
+    use super::{Address, Part, Reply};
 
     #[link(name = "winhttp", kind = "raw-dylib")]
     unsafe extern "system" {
@@ -72,6 +151,7 @@ mod system {
         fn WinHttpSendRequest(request: *mut c_void, headers: *const u16, headers_length: u32, body: *const c_void, body_length: u32, total: u32, context: usize) -> i32;
         fn WinHttpReceiveResponse(request: *mut c_void, reserved: *mut c_void) -> i32;
         fn WinHttpQueryHeaders(request: *mut c_void, level: u32, name: *const u16, buffer: *mut c_void, length: *mut u32, index: *mut u32) -> i32;
+        fn WinHttpQueryDataAvailable(request: *mut c_void, available: *mut u32) -> i32;
         fn WinHttpReadData(request: *mut c_void, buffer: *mut c_void, length: u32, read: *mut u32) -> i32;
         fn WinHttpCloseHandle(handle: *mut c_void) -> i32;
     }
@@ -113,12 +193,45 @@ mod system {
     }
 
     pub fn send(method: &str, address: &Address, headers: &[(&str, &str)], body: &[u8], seconds: u32) -> Result<Reply, String> {
+        let mut reply = Reply { status: 0, body: Vec::new() };
+        ask(method, address, headers, body, seconds, &mut |part| match part {
+            Part::Head { status, .. } => {
+                reply.status = status;
+                true
+            }
+            Part::More(bytes) => {
+                reply.body.extend(bytes);
+                reply.body.len() <= 32 * 1024 * 1024
+            }
+        })?;
+        if reply.body.len() > 32 * 1024 * 1024 { Err("the answer is too long".into()) } else { Ok(reply) }
+    }
+
+    /// There is no program to end. The thread notices when the next bit arrives, or when none does for too long.
+    pub struct Line;
+
+    pub fn listen(method: &str, address: &Address, headers: &[(&str, &str)], body: &[u8], silence: u32, tell: Sender<Result<Part, String>>) -> Result<Line, String> {
+        let (method, address, body) = (method.to_owned(), address.clone(), body.to_owned());
+        let headers: Vec<(String, String)> = headers.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect();
+        std::thread::spawn(move || {
+            let headers: Vec<(&str, &str)> = headers.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
+            if let Err(why) = ask(&method, &address, &headers, &body, silence, &mut |part| tell.send(Ok(part)).is_ok()) {
+                _ = tell.send(Err(why));
+            }
+        });
+        Ok(Line)
+    }
+
+    /// Give each part of the answer to `take` as soon as it is there, until that wants no more.
+    fn ask(method: &str, address: &Address, headers: &[(&str, &str)], body: &[u8], seconds: u32, take: &mut dyn FnMut(Part) -> bool) -> Result<(), String> {
         const NO_PROXY: u32 = 1;
         const AUTOMATIC_PROXY: u32 = 4;
         const SECURE: u32 = 0x0080_0000;
         const REDIRECTS: u32 = 88;
         const LOG_ON: u32 = 77;
-        const STATUS_AS_NUMBER: u32 = 19 | 0x2000_0000;
+        const AS_NUMBER: u32 = 0x2000_0000;
+        const STATUS: u32 = 19;
+        const RETRY_AFTER: u32 = 36;
         let length = u32::try_from(body.len()).map_err(|_| "it is too large")?;
         let headers = wide(&headers.iter().map(|(name, value)| format!("{name}: {value}\r\n")).collect::<String>());
         let milliseconds = seconds as i32 * 1000;
@@ -137,64 +250,188 @@ mod system {
             }
             done(WinHttpSendRequest(request.0, headers.as_ptr(), headers.len() as u32 - 1, body.as_ptr().cast(), length, length, 0))?;
             done(WinHttpReceiveResponse(request.0, null_mut()))?;
-            let (mut status, mut size) = (0u32, 4u32);
-            done(WinHttpQueryHeaders(request.0, STATUS_AS_NUMBER, null(), (&raw mut status).cast(), &mut size, null_mut()))?;
-            let mut out = Vec::new();
-            let mut part = vec![0u8; 64 * 1024];
+            let number = |what: u32| {
+                let (mut value, mut size) = (0u32, 4u32);
+                done(WinHttpQueryHeaders(request.0, what | AS_NUMBER, null(), (&raw mut value).cast(), &mut size, null_mut())).map(|()| value)
+            };
+            let status = number(STATUS)?;
+            if !take(Part::Head { status: status as u16, later: number(RETRY_AFTER).ok().map(u64::from) }) {
+                return Ok(());
+            }
             loop {
+                // Reading alone would wait until the buffer is full, and an answer may come word by word.
+                let mut there = 0u32;
+                done(WinHttpQueryDataAvailable(request.0, &mut there))?;
+                if there == 0 {
+                    return Ok(());
+                }
+                let mut part = vec![0u8; there.min(64 * 1024) as usize];
                 let mut read = 0u32;
                 done(WinHttpReadData(request.0, part.as_mut_ptr().cast(), part.len() as u32, &mut read))?;
-                if read == 0 {
-                    break;
-                }
-                out.extend_from_slice(&part[..read as usize]);
-                if out.len() > 32 * 1024 * 1024 {
-                    return Err("the answer is too long".into());
+                part.truncate(read as usize);
+                if read == 0 || !take(Part::More(part)) {
+                    return Ok(());
                 }
             }
-            Ok(Reply { status: status as u16, body: out })
         }
     }
 }
 
 #[cfg(not(windows))]
 mod system {
+    use std::io::{Read, Write};
     use std::os::unix::fs::OpenOptionsExt;
-    use std::process::Command;
+    use std::path::PathBuf;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::mpsc::Sender;
+    use std::sync::{Arc, Mutex, PoisonError};
 
-    use super::{Address, Reply};
+    use super::{Address, Part, Reply};
+
+    /// What to send, in a file that no other user may look into. It goes away together with this.
+    struct Upload(PathBuf);
+
+    impl Upload {
+        fn new(body: &[u8]) -> Result<Self, String> {
+            let mut name = [0u8; 16];
+            getrandom::fill(&mut name).map_err(|e| e.to_string())?;
+            let file = std::env::temp_dir().join(format!("chevron upload {:x}", u128::from_le_bytes(name)));
+            let mut open = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&file).map_err(|e| e.to_string())?;
+            let upload = Self(file);
+            open.write_all(body).map_err(|e| e.to_string())?;
+            Ok(upload)
+        }
+    }
+
+    impl Drop for Upload {
+        fn drop(&mut self) {
+            _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// The headers go through the input, and the body through a file. Both may hold keys, and everybody on this
+    /// computer can see how a program was started.
+    fn curl(method: &str, address: &Address, headers: &[(&str, &str)], body: &[u8]) -> Result<(Command, String, Upload), String> {
+        let url = format!("{}://{}:{}{}", if address.secure { "https" } else { "http" }, address.host, address.port, address.path);
+        let upload = Upload::new(body)?;
+        let mut curl = Command::new("curl");
+        curl.args(["--silent", "--show-error", "--connect-timeout", "15", "--request", method, "--header", "@-"]);
+        if !body.is_empty() {
+            curl.arg("--data-binary").arg(format!("@{}", upload.0.display()));
+        }
+        curl.args(["--url", &url]);
+        Ok((curl, headers.iter().map(|(name, value)| format!("{name}: {value}\n")).collect(), upload))
+    }
 
     pub fn send(method: &str, address: &Address, headers: &[(&str, &str)], body: &[u8], seconds: u32) -> Result<Reply, String> {
-        let url = format!("{}://{}:{}{}", if address.secure { "https" } else { "http" }, address.host, address.port, address.path);
-        // The headers go through the input, and the body through a file. Both may hold keys, so no other user may
-        // look into the file.
-        let mut name = [0u8; 16];
-        getrandom::fill(&mut name).map_err(|e| e.to_string())?;
-        let file = std::env::temp_dir().join(format!("chevron upload {:x}", u128::from_le_bytes(name)));
-        let mut open = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&file).map_err(|e| e.to_string())?;
-        let written = std::io::Write::write_all(&mut open, body);
-        drop(open);
-        let mut curl = Command::new("curl");
-        curl.args(["--silent", "--show-error", "--connect-timeout", "15", "--max-time", &seconds.to_string(), "--request", method]);
-        curl.args(["--header", "@-", "--write-out", "\n%{http_code}"]);
-        if !body.is_empty() {
-            curl.arg("--data-binary").arg(format!("@{}", file.display()));
-        }
-        let lines: String = headers.iter().map(|(name, value)| format!("{name}: {value}\n")).collect();
-        let result = written.map_err(|e| e.to_string()).and_then(|()| crate::machine::run_local(curl.arg(&url), lines.as_bytes()));
-        _ = std::fs::remove_file(&file);
-        let mut body = result?;
+        let (mut curl, lines, _upload) = curl(method, address, headers, body)?;
+        curl.args(["--max-time", &seconds.to_string(), "--write-out", "\n%{http_code}"]);
+        let mut body = crate::machine::run_local(&mut curl, lines.as_bytes())?;
         let at = body.iter().rposition(|b| *b == b'\n').ok_or("curl gave no answer")?;
         let status = std::str::from_utf8(&body[at + 1..]).ok().and_then(|s| s.parse().ok()).ok_or("curl gave no answer")?;
         body.truncate(at);
         Ok(Reply { status, body })
+    }
+
+    /// The program that reads the answer. It ends when nobody wants the rest.
+    pub struct Line(Arc<Mutex<Option<Child>>>);
+
+    impl Drop for Line {
+        fn drop(&mut self) {
+            // Its thread waits for the end, so that nothing of it stays behind.
+            if let Some(child) = self.0.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+                _ = child.kill();
+            }
+        }
+    }
+
+    pub fn listen(method: &str, address: &Address, headers: &[(&str, &str)], body: &[u8], silence: u32, tell: Sender<Result<Part, String>>) -> Result<Line, String> {
+        let (mut curl, lines, upload) = curl(method, address, headers, body)?;
+        // The status comes before the answer this way. What a proxy says before that is left out.
+        curl.args(["--no-buffer", "--include", "--suppress-connect-headers", "--speed-limit", "1", "--speed-time", &silence.to_string()]);
+        let mut child = curl.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("Could not start curl: {e}"))?;
+        let (input, output, errors) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+        let child = Arc::new(Mutex::new(Some(child)));
+        let line = Line(child.clone());
+        std::thread::spawn(move || {
+            // All of these are short, so none of the pipes can fill up.
+            _ = input.map(|mut i| i.write_all(lines.as_bytes()));
+            let mut wanted = true;
+            let headed = output.is_some_and(|o| {
+                read(o, &mut |part| {
+                    wanted = tell.send(Ok(part)).is_ok();
+                    wanted
+                })
+            });
+            let hold = || child.lock().unwrap_or_else(PoisonError::into_inner);
+            if !wanted {
+                _ = hold().as_mut().map(Child::kill);
+            }
+            let mut said = String::new();
+            _ = errors.map(|e| e.take(4_000).read_to_string(&mut said));
+            let ended = hold().take().map(|mut c| c.wait());
+            drop(upload);
+            if !headed || !matches!(ended, Some(Ok(status)) if status.success()) {
+                let said = said.trim();
+                _ = tell.send(Err(if said.is_empty() { "the server ended the connection".into() } else { said.to_owned() }));
+            }
+        });
+        Ok(line)
+    }
+
+    /// Take the headers apart, and pass on what follows them as it comes. Says whether it got as far as that.
+    fn read(mut output: impl Read, take: &mut dyn FnMut(Part) -> bool) -> bool {
+        let mut part = vec![0u8; 64 * 1024];
+        let mut head = Some(Vec::new());
+        loop {
+            let size = match output.read(&mut part) {
+                Ok(0) => return head.is_none(),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return false,
+                Ok(size) => size,
+            };
+            let mut more = part[..size].to_vec();
+            if let Some(all) = &mut head {
+                all.extend(more);
+                let Some((status, later, rest)) = headers(all) else { continue };
+                more = rest;
+                head = None;
+                if !take(Part::Head { status, later }) {
+                    return true;
+                }
+            }
+            if !more.is_empty() && !take(Part::More(more)) {
+                return true;
+            }
+        }
+    }
+
+    /// The status, the seconds to wait, and what comes after the headers. `None` while some are missing.
+    fn headers(mut all: &[u8]) -> Option<(u16, Option<u64>, Vec<u8>)> {
+        loop {
+            let end = all.windows(4).position(|w| w == b"\r\n\r\n")?;
+            let text = String::from_utf8_lossy(&all[..end]).into_owned();
+            all = &all[end + 4..];
+            let status: u16 = text.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+            // “Go on” is not the answer yet.
+            if !(100..200).contains(&status) {
+                let later = text.lines().find_map(|l| l.to_lowercase().strip_prefix("retry-after:")?.trim().parse().ok());
+                return Some((status, later, all.to_vec()));
+            }
+        }
     }
 }
 
 // ---- Keys
 
 /// Where keys are kept, in words for the user.
-pub const KEEPER: &str = if cfg!(windows) { "Windows keeps the key in its Credential Manager, not in a file." } else { "Chevron forgets the key when you close it." };
+pub const KEEPER: &str = if cfg!(windows) {
+    "Windows keeps the key in its Credential Manager, not in a file."
+} else if cfg!(target_os = "macos") {
+    "Your Mac keeps the key in its keychain, not in a file."
+} else {
+    "Chevron forgets the key when you close it."
+};
 
 pub const CONNECT: &str = "Posit Connect";
 
@@ -216,13 +453,17 @@ fn target(service: &str, server: &str) -> String {
 }
 
 /// Windows keeps no more than this in one entry. Longer keys take several.
+#[cfg(any(test, feature = "shot", not(target_os = "macos")))]
 const PART: usize = 5 * 512;
+#[cfg(any(test, feature = "shot", not(target_os = "macos")))]
 const PARTS: usize = 16;
 
+#[cfg(any(test, feature = "shot", not(target_os = "macos")))]
 fn part_of(target: &str, i: usize) -> String {
     if i == 0 { target.to_owned() } else { format!("{target} ({})", i + 1) }
 }
 
+#[cfg(any(test, feature = "shot", not(target_os = "macos")))]
 fn keep_in_parts(target: &str, key: &str, write: impl Fn(&str, &[u8]) -> Result<(), String>, forget: impl Fn(&str) -> bool) -> Result<(), String> {
     let parts: Vec<&[u8]> = if key.is_empty() { vec![b""] } else { key.as_bytes().chunks(PART).collect() };
     if parts.len() > PARTS {
@@ -236,6 +477,7 @@ fn keep_in_parts(target: &str, key: &str, write: impl Fn(&str, &[u8]) -> Result<
     Ok(())
 }
 
+#[cfg(any(test, feature = "shot", not(target_os = "macos")))]
 fn find_in_parts(target: &str, read: impl Fn(&str) -> Option<Vec<u8>>) -> Option<String> {
     let mut out = read(target)?;
     for i in 1..PARTS {
@@ -250,7 +492,7 @@ fn find_in_parts(target: &str, read: impl Fn(&str) -> Option<Vec<u8>>) -> Option
 }
 
 /// Only in memory: for systems without a keeper of their own, and for tests and pictures, which must not touch the real one.
-#[cfg(any(test, feature = "shot", not(windows)))]
+#[cfg(any(test, feature = "shot", not(any(windows, target_os = "macos"))))]
 mod keys {
     use std::collections::HashMap;
     use std::sync::{LazyLock, Mutex};
@@ -277,6 +519,9 @@ mod keys {
 
 #[cfg(all(windows, not(any(test, feature = "shot"))))]
 use credentials as keys;
+
+#[cfg(all(target_os = "macos", not(any(test, feature = "shot"))))]
+use crate::keychain as keys;
 
 #[cfg(windows)]
 #[cfg_attr(any(test, feature = "shot"), allow(dead_code))]
@@ -391,6 +636,7 @@ pub mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
+    use std::time::Instant;
 
     use super::*;
 
@@ -433,6 +679,81 @@ pub mod tests {
             }
         });
         (url, all)
+    }
+
+    /// A pretend server that sends each piece when `next` says so, and keeps the line open until then.
+    fn slow(pieces: &'static [&'static str]) -> (String, std::sync::mpsc::Sender<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}/x", listener.local_addr().unwrap().port());
+        let (next, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 && !line.trim().is_empty() {
+                line.clear();
+            }
+            for piece in pieces {
+                if stream.write_all(piece.as_bytes()).and_then(|()| stream.flush()).is_err() || wait.recv().is_err() {
+                    return;
+                }
+            }
+        });
+        (url, next)
+    }
+
+    const HEAD: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+
+    #[test]
+    fn an_answer_arrives_piece_by_piece() {
+        let (url, next) = slow(&["HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\none\n", "two\n", "three\n"]);
+        // The first piece comes with the headers, because curl keeps those back until there is something to read.
+        let mut stream = stream("GET", &url, &[], &[], 30, &Arc::default()).unwrap();
+        assert_eq!((stream.status, stream.later), (200, None));
+        for piece in ["one\n", "two\n", "three\n"] {
+            assert_eq!(stream.more().unwrap().as_deref(), Some(piece.as_bytes()));
+            // The server waits for this before it goes on, so nobody has collected the pieces on the way.
+            next.send(()).unwrap();
+        }
+        assert_eq!(stream.more(), Ok(None));
+    }
+
+    #[test]
+    fn an_answer_can_be_stopped_at_any_time() {
+        // Before the server says anything, and in the middle.
+        for pieces in [&[""][..], &[HEAD]] {
+            let (url, _next) = slow(pieces);
+            let stop: Arc<AtomicBool> = Arc::default();
+            let later = stop.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                later.store(true, Ordering::Relaxed);
+            });
+            let start = Instant::now();
+            let end = stream("GET", &url, &[], &[], 60, &stop).and_then(|mut s| s.more());
+            assert_eq!(end, Err(Cut::Stopped));
+            assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
+        }
+    }
+
+    #[test]
+    fn a_silent_server_is_given_up() {
+        let (url, _next) = slow(&[HEAD]);
+        let start = Instant::now();
+        let end = stream("GET", &url, &[], &[], 2, &Arc::default()).and_then(|mut s| s.more());
+        assert!(matches!(end, Err(Cut::Broken(_))), "{end:?}");
+        assert!(start.elapsed() < Duration::from_secs(30), "{:?}", start.elapsed());
+        let gone = stream("GET", "http://127.0.0.1:9/", &[], &[], 5, &Arc::default()).map(|_| ());
+        assert!(matches!(gone, Err(Cut::Broken(_))), "{gone:?}");
+    }
+
+    #[test]
+    fn a_busy_server_says_when_to_come_back() {
+        let (url, next) = slow(&["HTTP/1.1 429 Too Many\r\nRetry-After: 7\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy"]);
+        let mut stream = stream("GET", &url, &[], &[], 30, &Arc::default()).unwrap();
+        assert_eq!((stream.status, stream.later), (429, Some(7)));
+        next.send(()).unwrap();
+        assert_eq!(stream.rest().unwrap(), b"busy");
     }
 
     #[test]

@@ -22,6 +22,8 @@ U7a-request-example example
 E2-integrations integrations
 K5a-upload upload
 E8a-foundry foundry
+EM2-connect-model connect-model
+EM8-own-agent-works own-agent
 K8a-some-need-you servers
 KA-connect-github github
 93-deploy-files deploy

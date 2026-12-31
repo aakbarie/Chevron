@@ -12,6 +12,7 @@ use crate::agent::Agent;
 use crate::audit::Book;
 use crate::explorer::moved;
 use crate::foundry::Foundry;
+use crate::models::Model;
 use crate::hub::Hub;
 use crate::integrations::{self, Integration};
 use crate::history::History;
@@ -66,6 +67,9 @@ pub struct Settings {
     pub hubs: Vec<Hub>,
     /// Where agents in the window get their models, if that is not the user's own account.
     pub foundry: Option<Foundry>,
+    /// The models for Chevron's own agent, and which of them it uses. The keys are never in this file.
+    pub models: Vec<Model>,
+    pub model: usize,
     pub font_size: f32,
     pub animations: bool,
     /// Open projects with the files that were open the last time.
@@ -143,6 +147,8 @@ impl Default for Settings {
             steady: Vec::new(),
             hubs: Vec::new(),
             foundry: None,
+            models: Vec::new(),
+            model: 0,
             font_size: 14.0,
             animations: true,
             reopen: true,

@@ -28,6 +28,9 @@ mod debug_view;
 mod deploy;
 mod deploy_view;
 mod desk;
+// Pictures and tests keep their keys in memory, and only one test looks at the real keychain.
+#[cfg(all(target_os = "macos", any(test, not(feature = "shot"))))]
+mod keychain;
 mod locked;
 mod lsp;
 #[cfg(target_os = "macos")]
@@ -73,8 +76,11 @@ mod hub;
 mod hub_view;
 mod network;
 mod network_view;
+mod models;
+mod models_view;
 mod oauth;
 mod outside;
+mod own;
 mod overview;
 mod overview_view;
 mod places;
@@ -117,6 +123,7 @@ mod table;
 mod table_view;
 mod terminal;
 mod terminal_view;
+mod talk;
 mod tdx;
 mod team;
 mod theme;

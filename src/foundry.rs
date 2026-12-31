@@ -44,7 +44,7 @@ pub struct Places {
 }
 
 /// Read a name, or an address as the portal shows it.
-fn resource(text: &str) -> Result<String, String> {
+pub fn resource(text: &str) -> Result<String, String> {
     let text = text.trim().to_lowercase();
     let text = text.strip_prefix("https://").unwrap_or(&text);
     let host = text.split(['/', '?']).next().unwrap_or_default();
@@ -77,6 +77,8 @@ impl Foundry {
         let name = match agent {
             Agent::Claude => &self.claude,
             Agent::Copilot => &self.copilot,
+            // It has models of its own, see `models`.
+            Agent::Own => return None,
         };
         Some(name.as_str()).filter(|n| !n.is_empty())
     }
@@ -100,6 +102,7 @@ impl Foundry {
         let others: &[&str] = match agent {
             Agent::Claude => &["ANTHROPIC_", "CLAUDE_CODE_USE_", "CLAUDE_CODE_SKIP_"],
             Agent::Copilot => &["COPILOT_PROVIDER", "COPILOT_MODEL"],
+            Agent::Own => &[],
         };
         for (name, _) in std::env::vars_os() {
             let upper = name.to_string_lossy().to_uppercase();
@@ -133,6 +136,7 @@ impl Foundry {
                     command.env("COPILOT_PROVIDER_API_KEY", key);
                 }
             }
+            Agent::Own => {}
         }
     }
 

@@ -13,7 +13,7 @@ use dataflow::Flow;
 use eframe::egui::Context;
 use serde_json::{Value, json};
 
-use crate::agent::{Entry as Said, Kind, Message, Who, compare};
+use crate::agent::{Agent, Entry as Said, Kind, Message, Planned, Progress, Who, compare};
 use crate::app::{App, Command, Event, Purpose};
 use crate::audit::{Book, Checked, Found, Log, Note, Outcome, Question, Sort, how_many};
 use crate::board::Item;
@@ -24,6 +24,7 @@ use crate::foundry::{self, Foundry};
 use crate::history::{self, Decision};
 use crate::mail::{Letter, What};
 use crate::machine::{Fault, Machine};
+use crate::models::Model;
 use crate::repo::Act;
 use crate::requests::Work;
 use crate::session::{Output, STOPPED, Scope, State as RunState, gone};
@@ -399,6 +400,8 @@ impl App {
             },
             // It only counts once the key is in its place. `witness_foundry` writes that down.
             Event::Foundry(_) => nothing(),
+            // The same, with `witness_model`.
+            Event::Model(_) => nothing(),
             Event::Deployed => {
                 let Some(deploy) = &self.deploy else { return nothing() };
                 let end = deploy.running.as_ref().and_then(|p| p.lock().ok()?.end.clone());
@@ -680,7 +683,10 @@ impl App {
     /// The user has asked an agent something, and this is what it gets.
     pub fn witness_question(&self, id: u64, text: &str, context: Vec<String>) {
         let Some(task) = self.agents.tasks.iter().find(|t| t.id == id) else { return };
-        let models = if let Who::Inside(agent) = &task.who { self.foundry_for(*agent).map(|f| format!("{} in {} ({})", f.for_agent(*agent).unwrap_or_default(), foundry::NAME, f.resource)) } else { None };
+        let models = if let Who::Inside(agent) = &task.who { match agent {
+            Agent::Own => self.settings.model_in_use().map(|m| format!("{} in {}", m.name, m.place())),
+            agent => self.foundry_for(*agent).map(|f| format!("{} in {} ({})", f.for_agent(*agent).unwrap_or_default(), foundry::NAME, f.resource)),
+        } } else { None };
         self.record(Note::new(Sort::Agents, "Asked an agent").about(&task.title).of(&task.root).with("agent", task.who.name()).with("task", task.card.as_deref()).with("conversation", id).with("models from", models).text("question", text).list("from Memory Alpha", context));
     }
 
@@ -700,6 +706,11 @@ impl App {
         self.record(Note::new(Sort::Settings, format!("Connected {}", foundry::NAME)).about(&foundry.resource).list("for", foundry.agents().into_iter().map(str::to_owned)).ended(Outcome::of(result)));
     }
 
+    /// The same for a model that Chevron's own agent works with.
+    pub fn witness_model(&self, what: &str, model: &Model, result: &Result<(), String>) {
+        self.record(Note::new(Sort::Settings, what).about(&model.name).with("place", model.place()).ended(Outcome::of(result)));
+    }
+
     /// Write down what an agent in the window says. It arrives in many small pieces, so its answer waits until it is done.
     pub fn witness_agent(&self, id: u64, message: &Message) {
         let Some(task) = self.agents.tasks.iter().find(|t| t.id == id) else { return };
@@ -711,6 +722,10 @@ impl App {
         match message {
             Message::Say(_) => {}
             Message::Step(text) => self.record(about("Did a step", text)),
+            Message::Steps(steps) => {
+                let line = |s: &Planned| format!("{}: {}", match s.state { Progress::Waiting => "to do", Progress::Doing => "doing", Progress::Done => "done" }, s.text);
+                self.record(about("Planned its steps", &task.title).list("steps", steps.iter().map(line)));
+            }
             Message::Done => self.record(answered()),
             Message::Failed(why) => self.record(answered().ended(Outcome::Failed(why.clone()))),
         }

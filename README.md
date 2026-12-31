@@ -344,7 +344,7 @@ Agents can work in the window, you can start them elsewhere on this computer, or
 
 ### In the window
 
-GitHub Copilot and Claude Code can work here. They have to be installed, and they use your own account, or [models from Microsoft Foundry](#models-from-microsoft-foundry).
+Three agents can work here. GitHub Copilot and Claude Code have to be installed, and they use your own account, or [models from Microsoft Foundry](#models-from-microsoft-foundry). [Chevron Agent](#chevron-agent) is a part of Chevron, and works with a model that you connect.
 
 1. Choose **Connect Agents…** and switch one on under **In this window**. The sheet shows the program that Chevron will start. **Ask an Agent…** (Ctrl+L) opens the same sheet if none is switched on yet.
 2. Write what you want in the agents' column and press Enter. The agent also learns which file is open and which lines you selected. The column shows what it is told, what it does and what it says.
@@ -367,9 +367,32 @@ The ring above the box where you write shows how the agent in this conversation 
 
 The lights are soft, and the brightness of the whole cloud stays nearly the same, because quick flashes hurt some people. **Turn Animations On or Off** in the list of commands stops all movement. The words beside the ring say the same either way. Agents outside the window have no cloud, as Chevron doesn't hear them talk. The cloud has no voice: nothing is read aloud.
 
+#### Chevron Agent
+
+Chevron's own agent runs inside the window, with your model. **Connect a Model…** connects one, and asks it one short question to see whether it works.
+
+| Place | You enter | How Chevron asks |
+|---|---|---|
+| Microsoft Foundry | The resource, a key, the name of a deployment with a Claude model | `https://<resource>.services.ai.azure.com/anthropic/v1/messages` |
+| Amazon Bedrock | The region, an API key for Bedrock, the name of a Claude model, such as `anthropic.claude-opus-5-5` | `https://bedrock-mantle.<region>.api.aws/anthropic/v1/messages` |
+| Ollama 0.14 or newer | The name of a model that can use tools. The address only if it isn't on this computer, and then with `https://` | `<address>/v1/messages` |
+
+All three speak Anthropic's Messages API, so other models in Foundry and Bedrock don't work here. In Bedrock, not every Claude model is available this way.
+
+- **What it can do.** It has the [tools below](#what-agents-can-do) and one more, for the list of its steps. There is no tool to run a command, to save a file or to open a web page.
+- **Plan First**, below the box where you write, keeps it from proposing changes until you have read its plan.
+- **Several models.** Click the name of the model to use another one, also in the middle of a conversation. The new one gets what was said so far.
+- **Long conversations.** From 160,000 tokens on, the model writes a summary, and goes on with that. With Ollama, this happens at three quarters of what it lets the model read. Set its context length to 32,000 or more (`OLLAMA_CONTEXT_LENGTH`), or it forgets the beginning without saying so.
+- **Costs.** A grey line says how many tokens each question took, but not what they cost. Chevron marks what the service can keep for the next step, which makes long work much cheaper. One question can take up to 60 steps.
+- **If the service is busy**, Chevron asks up to five times, with longer pauses each time. It doesn't switch to another model by itself.
+- **The key** is where the other keys are, see [Integrations](#integrations). It goes only to the service, never to another agent, and never on a command line.
+- **Models in Ollama whose names end with “cloud”** run on Ollama's servers. What the agent reads goes there. The conversation then says “in the cloud of Ollama”.
+
+**How far this is tested:** a pretend server on the same computer plays the model, from the first question to an accepted change, also with wrong keys, busy servers, broken connections and conversations that get too long. With a real model of 9 billion parameters in Ollama 0.40 on a Mac, it read a small file, proposed the right change, answered a question about it, and stopped when it was told to: `cargo test a_real_model -- --ignored`, with the name of a model in `CHEVRON_TEST_MODEL`. It has not been tried with a real resource in Microsoft Foundry or a real account of Amazon Bedrock.
+
 #### Models from Microsoft Foundry
 
-**Connect Microsoft Foundry…** gives the two agents models from your organisation's own resource instead of those of your account. The programs stay the same, and so does everything around them: Chevron's tools, the data rules and your decision about each change.
+**Connect Microsoft Foundry…** gives Claude Code and GitHub Copilot models from your organisation's own resource instead of those of your account. The programs stay the same, and so does everything around them: Chevron's tools, the data rules and your decision about each change.
 
 | You enter | What Chevron does with it |
 |---|---|
@@ -587,7 +610,7 @@ Agents that you start elsewhere can propose plans, too. The tests for all of thi
 | TeamDynamix | Project plans, card walls | A token from your company account, which lasts one day. For longer, a service account, or the BEID and key from your administrator. |
 | Wrike | Projects, folders, spaces | A permanent access token |
 
-Windows keeps these keys in the Credential Manager. On a Mac and on Linux, Chevron forgets them when you close it.
+Windows keeps these keys in the Credential Manager, and a Mac in the keychain. On Linux, Chevron forgets them when you close it.
 
 **What it becomes.** Work becomes tasks. What holds tasks together becomes an epic, or a milestone if it holds epics. Finished work comes along if it is not older than 90 days, or all of it if you like.
 
@@ -628,7 +651,7 @@ key = os.environ["REDCAP_API_KEY"]      # Python
 
 A change reaches R and Python with the next run, and they keep running.
 
-**Where the keys are.** Windows keeps them in the Credential Manager, under your account. Chevron's own settings hold only the names. On a Mac and on Linux, Chevron forgets the keys when you close it. It doesn't use the Keychain of a Mac yet.
+**Where the keys are.** Windows keeps them in the Credential Manager, and a Mac in the keychain, both under your account. Chevron's own settings hold only the names. On Linux, Chevron forgets the keys when you close it. After an update, a Mac may ask once for each key whether Chevron may use it, because Chevron isn't signed by a developer whom Apple knows.
 
 **OAuth.** Register `http://localhost:17010/callback` with the provider, as a redirect for a desktop app. Chevron uses PKCE. It gets a new token before your code runs if the old one has run out or is about to. During a run the token stays the same. **Sign in as the app, and not as a person** is for scripts that run without a person, if the provider allows it.
 
@@ -645,7 +668,7 @@ A change reaches R and Python with the next run, and they keep running.
 - A key with fewer than six characters can't be told apart from ordinary text, so Chevron doesn't look for it.
 - On a Mac and on Linux, agents talk to a program of their own that doesn't know your keys. It only takes out lines that look like a password or a key.
 
-**How far this is tested:** OAuth has only been tried with a pretend provider on the same computer, not with Microsoft, Google, GitHub or any other. The tests keep keys in memory. One test uses the real Credential Manager with a made-up key, and it has not been run yet: `cargo test a_key_is_really_kept -- --ignored`.
+**How far this is tested:** OAuth has only been tried with a pretend provider on the same computer, not with Microsoft, Google, GitHub or any other. The tests keep keys in memory. `cargo test a_key_is_really_kept -- --ignored` uses the real keeper with a made-up key, and takes it out again. That has passed on a Mac, and has not been run on Windows yet.
 
 ## What may leave this computer
 
@@ -672,11 +695,11 @@ If somebody may ask later who did what and when, turn on the audit log: select *
 |---|---|
 | Files | Opened, saved, created, moved, copied, binned, shared, searched, replaced in many files. Uploads and downloads, with what didn't come along and why. What was opened or saved has its size and SHA-256, and saving also the number of changed lines. |
 | Code | What ran, with its text, the program and the file, and whether it worked, failed or was stopped. Which terminals and programs in them were started. Tests of what an agent proposed. |
-| Agents | What they were asked, answered, did and proposed, each use of a tool of Chevron, and what you decided. Which model they used, if it is one from Microsoft Foundry. Why one was not asked. |
+| Agents | What they were asked, answered, did and proposed, each use of a tool of Chevron, and what you decided. Which model they used, if it is one from Microsoft Foundry or one of Chevron Agent. Why one was not asked. |
 | What left this computer | The same as under [What may leave this computer](#what-may-leave-this-computer), also what was refused |
 | Git | Commits with their number, message and files, pulls, pushes and switches |
 | Boards and requests | What changed on a board, specifications that you started, requests, decisions, approvals and plans |
-| Settings and sign-ins | Each setting with its old and its new value, and where you signed in: also GitHub with a key, and Microsoft Foundry |
+| Settings and sign-ins | Each setting with its old and its new value, and where you signed in: also GitHub with a key, Microsoft Foundry, and models for Chevron Agent |
 | Commands and projects | Every command, projects that were opened or closed, connections to servers that were made or lost, the start and the end of Chevron |
 
 Each entry also has the time to the millisecond, the user or the agent, the account, the computer and the version of Chevron. Click an entry to see all of it. You can search, choose one kind of entry or a time, and **Export…** saves everything that fits as a table for Excel.
@@ -915,7 +938,7 @@ The **Deploy** button appears at the top as soon as a project has something that
 
 Notebooks can't be deployed yet.
 
-1. The first time, enter the address of your server and an API key. You make the key on the server, under your name. Windows keeps it in the Credential Manager. On a Mac and on Linux, Chevron forgets it when you close it.
+1. The first time, enter the address of your server and an API key. You make the key on the server, under your name. Windows keeps it in the Credential Manager, and a Mac in the keychain. On Linux, Chevron forgets it when you close it.
 2. Chevron lists every file with a tick if it goes. Code goes. Files that may hold data stay until you tick them, and files with passwords or keys never go. A list below the files says what could go wrong, such as code that reads a file which stays behind.
 3. Nothing leaves this computer before you press **Deploy**. A new app can only be opened by you, until you decide otherwise on the server. The next time, the button says **Update** and replaces the same app.
 
@@ -1007,7 +1030,7 @@ Tests that start real programs, such as R, Python or a shell, are left out of a 
 
 ## When Chevron uses the network
 
-Only for Posit Connect, GitHub, Microsoft Foundry, Azure DevOps, TeamDynamix, Wrike, your servers and the OAuth providers you enter, and only once you connect them. Servers that stay connected are the only ones that Chevron goes to by itself when it starts. Cargo fetches the libraries of a Rust project from crates.io when you build or test it, and when code help reads it. Installing code help uses the network too, after you choose Install. Agents use it by themselves. Drafting requirements uses a model on this computer and no network.
+Only for Posit Connect, GitHub, Microsoft Foundry, Amazon Bedrock, Azure DevOps, TeamDynamix, Wrike, your servers and the OAuth providers you enter, and only once you connect them. Servers that stay connected are the only ones that Chevron goes to by itself when it starts. Cargo fetches the libraries of a Rust project from crates.io when you build or test it, and when code help reads it. Installing code help uses the network too, after you choose Install. Agents use it by themselves. Drafting requirements uses a model on this computer and no network.
 
 ## Licence
 
